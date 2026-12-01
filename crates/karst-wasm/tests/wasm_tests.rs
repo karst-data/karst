@@ -1,8 +1,8 @@
 use std::path::PathBuf;
 
 use karst_core::{
-    build_dry_run_plan, build_dry_run_plan_with_plugins, load_project, sha256_hex, LoadedModel,
-    LoadedProject, MacroContext, MacroRegistry, ProjectConfig,
+    build_dry_run_plan, build_dry_run_plan_with_plugins, inject_virtual_model, load_project,
+    sha256_hex, LoadedModel, LoadedProject, MacroContext, MacroRegistry, ProjectConfig,
 };
 use karst_semantics::{CanonicalTableRef, CatalogSnapshot};
 use karst_syntax::ast::FileItem;
@@ -220,4 +220,35 @@ SELECT @custom_wasm_metric(10) AS metric_val;
         plan1.models[0].fingerprints.snapshot_id,
         plan2.models[0].fingerprints.snapshot_id
     );
+}
+
+#[test]
+fn wasm_plugin_generate_models_injects_into_project_and_plans() {
+    let gen_json = r#"{"models":[{"virtual_path":"virtual/generated_dim.sql","sql":"MODEL (name lakehouse.gold.generated_dim, kind FULL); SELECT 42 AS answer;"}]}"#;
+    let plugin = WasmPlugin::from_bytes(build_static_abi_v1_plugin(
+        ABI_VERSION,
+        None,
+        Some(gen_json),
+        None,
+    ))
+    .unwrap();
+    let set = WasmPluginSet::new(vec![plugin]);
+
+    let lakehouse = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/lakehouse");
+    let mut project = load_project(&lakehouse).expect("lakehouse project loads");
+    let generated = set
+        .generate_all(&project.config.project_name, "dev", "{}")
+        .expect("generate_all succeeds");
+    assert_eq!(generated.len(), 1);
+
+    inject_virtual_model(&mut project, &generated[0].virtual_path, &generated[0].sql)
+        .expect("inject_virtual_model succeeds");
+
+    let ctx = MacroContext::default_for_env("dev", "");
+    let plan = build_dry_run_plan_with_plugins(&project, "dev", &ctx, Some(&set))
+        .expect("plan with generated model succeeds");
+    assert!(plan
+        .models
+        .iter()
+        .any(|m| m.name == "prod_ml.lakehouse.gold.generated_dim"));
 }

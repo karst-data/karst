@@ -12,21 +12,21 @@ use karst_adapter_doris::{
 use karst_catalog_gravitino::{GravitinoClient, HttpAuth};
 use karst_core::{
     build_dag, build_dry_run_plan, build_dry_run_plan_with_plugins, build_project_lineage,
-    expand_query, load_project, render_catalog_toml, render_plan_sql, trace_column_lineage,
-    validate_project, ExternalMacroEvaluator, MacroContext, PlannedModel,
+    expand_query, inject_virtual_model, load_project, render_catalog_toml, render_plan_sql,
+    trace_column_lineage, validate_project, ExternalMacroEvaluator, MacroContext, PlannedModel,
 };
 use karst_dialects::{transpile_sql, SourceDialect};
 use karst_exec::{
-    execute_plan_locally, execute_temporal_step, extract_temporal_step_requests,
-    load_project_tests, render_model_test_sql, run_model_test, EnvStrategyKind, ExecutionConfig,
-    StepStatus, TemporalStepRequest,
+    cancel_temporal_step, execute_plan_locally, execute_temporal_step,
+    extract_temporal_step_requests, load_project_tests, render_model_test_sql, run_model_test,
+    EnvStrategyKind, ExecutionConfig, StepStatus, TemporalStepRequest,
 };
 use karst_semantics::{
     classify_hint, classify_model_diff, extract_file_dependencies, parse_data_type,
     validate_type_for_storage, ColumnMeta, DataType, HintClass, ModelSnapshotSummary,
     StorageTarget,
 };
-use karst_state::{EnvBindingRecord, SqliteStateStore, StateStore};
+use karst_state::{open_state_store, EnvBindingRecord};
 use karst_syntax::ast::{
     Expr, FileItem, Hint, ModelDef, Query, SetExpr, Statement, StorageSpec, TableWithJoins,
 };
@@ -53,6 +53,14 @@ fn main() {
     }
     if subcmd == "exec-step" {
         cmd_exec_step(&args[1..]);
+        return;
+    }
+    if subcmd == "gc" {
+        cmd_gc(&args[1..]);
+        return;
+    }
+    if subcmd == "cancel-step" {
+        cmd_cancel_step(&args[1..]);
         return;
     }
     if subcmd == "plugin" {
@@ -138,16 +146,18 @@ fn print_usage() {
            karst deps    <file>\n  \
            karst check   <file>\n  \
            karst dag     <project_dir>\n  \
-           karst plan    <project_dir> [--env <env>] [--state <db>] [--start <ts>] [--end <ts>] [--plugin <file.wasm>] [--json]\n  \
-           karst apply   <project_dir> [--env <env>] --state <db> [--start <ts>] [--end <ts>] --dry-run\n  \
-           karst status  --state <db> [--env <env>]\n  \
+           karst plan    <project_dir> [--env <env>] [--state <db|postgres://...>] [--start <ts>] [--end <ts>] [--plugin <file.wasm>] [--json]\n  \
+           karst apply   <project_dir> [--env <env>] --state <db|postgres://...> [--start <ts>] [--end <ts>] --dry-run\n  \
+           karst status  --state <db|postgres://...> [--env <env>]\n  \
            karst lineage      <project_dir> <model>.<column>\n  \
            karst render       <project_dir> [--env <env>] [--cutoff <ts>]\n  \
            karst catalog-sync --gravitino <url> --metalake <ml> --catalog <cat> --schema <sch> [--iceberg <url>] [--iceberg-prefix <pfx>] [--user <u>] [--token <t>] [--out <catalog.toml>]\n  \
            karst drift        <project_dir> --model <name> --live-ddl <sql_file>\n  \
            karst test         <project_dir> [--test <name>] [--render-only | --doris-host <h> ...]\n  \
            karst export-steps <project_dir> [--env <env>] [--workflow-id <id>] [--cutoff <ts>] [--task-queue <q>]\n  \
-           karst exec-step    --payload <json_file> [--state <db>] [--dry-run | --doris-host <h> ...]\n  \
+           karst exec-step    --payload <json_file> [--state <db|postgres://...>] [--dry-run | --doris-host <h> ...]\n  \
+           karst gc           --state <db|postgres://...> [--keep-recent <n>] [--dry-run | --doris-host <h> ...]\n  \
+           karst cancel-step  --connection-id <id> [--dry-run | --doris-host <h> ...]\n  \
            karst transpile    <file> --from <spark|hive|postgres|trino|doris> [--explain] [--out <file>]\n  \
            karst plugin       <inspect|lint|eval-macro|init-sample> [options]"
     );
@@ -894,7 +904,7 @@ fn cmd_dag(root: &Path) {
 }
 
 fn cmd_plan(root: &Path, flags: &[String]) {
-    let project = match load_project(root) {
+    let mut project = match load_project(root) {
         Ok(p) => p,
         Err(errs) => {
             for e in errs {
@@ -985,6 +995,23 @@ fn cmd_plan(root: &Path, flags: &[String]) {
         }
         Some(WasmPluginSet::new(plugins))
     };
+    if let Some(ref set) = plugin_set {
+        let generated = set
+            .generate_all(&project.config.project_name, &env_name, "{}")
+            .unwrap_or_else(|e| {
+                eprintln!("plugin generate_models error: {e}");
+                process::exit(1);
+            });
+        for gm in generated {
+            if let Err(errs) = inject_virtual_model(&mut project, &gm.virtual_path, &gm.sql) {
+                for err in errs {
+                    eprintln!("generated model error: {err}");
+                }
+                process::exit(1);
+            }
+        }
+    }
+
     let plugin_eval: Option<&dyn ExternalMacroEvaluator> = plugin_set
         .as_ref()
         .map(|s| s as &dyn ExternalMacroEvaluator);
@@ -997,7 +1024,7 @@ fn cmd_plan(root: &Path, flags: &[String]) {
                 print!("{}", plan.render_summary());
             }
             if let Some(db_path) = state_path {
-                let store = SqliteStateStore::open(Path::new(&db_path)).unwrap_or_else(|e| {
+                let store = open_state_store(&db_path).unwrap_or_else(|e| {
                     eprintln!("state error: {e}");
                     process::exit(1);
                 });
@@ -1207,7 +1234,7 @@ fn cmd_apply(root: &Path, flags: &[String]) {
         }
     };
 
-    let store = SqliteStateStore::open(Path::new(&db_path)).unwrap_or_else(|e| {
+    let store = open_state_store(&db_path).unwrap_or_else(|e| {
         eprintln!("state error: {e}");
         process::exit(1);
     });
@@ -1226,8 +1253,8 @@ fn cmd_apply(root: &Path, flags: &[String]) {
     };
 
     let mut exec = open_executor(dry_run, &doris);
-    let report =
-        execute_plan_locally(&project, &plan, exec.as_mut(), &store, &cfg).unwrap_or_else(|e| {
+    let report = execute_plan_locally(&project, &plan, exec.as_mut(), store.as_ref(), &cfg)
+        .unwrap_or_else(|e| {
             eprintln!("apply error: {e}");
             process::exit(1);
         });
@@ -1531,7 +1558,7 @@ fn cmd_exec_step(flags: &[String]) {
     });
 
     let store = state_path.map(|p| {
-        SqliteStateStore::open(Path::new(&p)).unwrap_or_else(|e| {
+        open_state_store(&p).unwrap_or_else(|e| {
             eprintln!("state error: {e}");
             process::exit(1);
         })
@@ -1541,17 +1568,154 @@ fn cmd_exec_step(flags: &[String]) {
         .map_or(0, |d| d.as_secs() as i64);
 
     let mut exec = open_executor(dry_run, &doris);
-    let resp = execute_temporal_step(
-        &req,
-        exec.as_mut(),
-        store.as_ref().map(|s| s as &dyn StateStore),
-        &[],
-        now_ts,
-    );
+    let resp = execute_temporal_step(&req, exec.as_mut(), store.as_deref(), &[], now_ts);
     println!("{}", resp.to_json());
     if resp.status != "ok" {
         process::exit(1);
     }
+}
+
+fn cmd_gc(flags: &[String]) {
+    let mut state_path: Option<String> = None;
+    let mut keep_recent: usize = 3;
+    let mut dry_run = false;
+    let mut doris = DorisCliOpts::default();
+
+    let mut i = 0;
+    while i < flags.len() {
+        let flag = flags[i].as_str();
+        if let Some(consumed) = doris.try_consume(flag, &flags[i..]) {
+            i += consumed;
+            continue;
+        }
+        match flag {
+            "--state" => {
+                if let Some(v) = flags.get(i + 1) {
+                    state_path = Some(v.clone());
+                    i += 2;
+                } else {
+                    eprintln!("error: `--state` requires a value");
+                    process::exit(2);
+                }
+            }
+            "--keep-recent" => {
+                if let Some(v) = flags.get(i + 1).and_then(|s| s.parse::<usize>().ok()) {
+                    keep_recent = v;
+                    i += 2;
+                } else {
+                    eprintln!("error: `--keep-recent` requires a non-negative integer");
+                    process::exit(2);
+                }
+            }
+            "--dry-run" => {
+                dry_run = true;
+                i += 1;
+            }
+            other => {
+                eprintln!("error: unknown flag `{other}`");
+                process::exit(2);
+            }
+        }
+    }
+
+    let Some(db_spec) = state_path else {
+        eprintln!("error: `gc` requires `--state <db|postgres://...>`");
+        process::exit(2);
+    };
+    if !dry_run && doris.host.is_none() {
+        eprintln!("error: `gc` requires either `--dry-run` or `--doris-host <host>`");
+        process::exit(2);
+    }
+
+    let store = open_state_store(&db_spec).unwrap_or_else(|e| {
+        eprintln!("state error: {e}");
+        process::exit(1);
+    });
+    let now_ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64);
+
+    let req = TemporalStepRequest {
+        plan_id: format!("gc-{now_ts}"),
+        workflow_id: "cli-gc".to_string(),
+        env_name: "global".to_string(),
+        expected_env_epoch: 0,
+        step_id: format!("gc-sweep-{now_ts}"),
+        step_kind: "gc_sweep".to_string(),
+        model: String::new(),
+        doris_profile: None,
+        compute_group: None,
+        task_queue: "karst-env-apply".to_string(),
+        write_semantics: "ddl".to_string(),
+        retry_safe: true,
+        sql: String::new(),
+        physical_table: None,
+        audit_expr: None,
+        tier: Some(keep_recent.to_string()),
+        start_ts: None,
+        end_ts: None,
+        snapshot_id: None,
+    };
+
+    let mut exec = open_executor(dry_run, &doris);
+    let resp = execute_temporal_step(&req, exec.as_mut(), Some(store.as_ref()), &[], now_ts);
+    println!("{}", resp.to_json());
+    if resp.status != "ok" {
+        process::exit(1);
+    }
+}
+
+fn cmd_cancel_step(flags: &[String]) {
+    let mut connection_id: Option<u32> = None;
+    let mut dry_run = false;
+    let mut doris = DorisCliOpts::default();
+
+    let mut i = 0;
+    while i < flags.len() {
+        let flag = flags[i].as_str();
+        if let Some(consumed) = doris.try_consume(flag, &flags[i..]) {
+            i += consumed;
+            continue;
+        }
+        match flag {
+            "--connection-id" => {
+                if let Some(v) = flags.get(i + 1).and_then(|s| s.parse::<u32>().ok()) {
+                    connection_id = Some(v);
+                    i += 2;
+                } else {
+                    eprintln!("error: `--connection-id` requires a valid u32 integer");
+                    process::exit(2);
+                }
+            }
+            "--dry-run" => {
+                dry_run = true;
+                i += 1;
+            }
+            other => {
+                eprintln!("error: unknown flag `{other}`");
+                process::exit(2);
+            }
+        }
+    }
+
+    let Some(conn_id) = connection_id else {
+        eprintln!("error: `cancel-step` requires `--connection-id <id>`");
+        process::exit(2);
+    };
+    if !dry_run && doris.host.is_none() {
+        eprintln!("error: `cancel-step` requires either `--dry-run` or `--doris-host <host>`");
+        process::exit(2);
+    }
+
+    let mut exec = open_executor(dry_run, &doris);
+    if let Err(e) = cancel_temporal_step(exec.as_mut(), conn_id) {
+        eprintln!("cancel-step error: {e}");
+        process::exit(1);
+    }
+    println!(
+        "Cancelled query connection {conn_id} ({})",
+        if dry_run { "dry-run" } else { "live" }
+    );
 }
 
 #[derive(Default)]
@@ -1657,11 +1821,11 @@ fn cmd_status(flags: &[String]) {
     }
 
     let Some(db_path) = state_path else {
-        eprintln!("error: `status` requires `--state <db_path>`");
+        eprintln!("error: `status` requires `--state <db|postgres://...>`");
         process::exit(2);
     };
 
-    let store = SqliteStateStore::open(Path::new(&db_path)).unwrap_or_else(|e| {
+    let store = open_state_store(&db_path).unwrap_or_else(|e| {
         eprintln!("state error: {e}");
         process::exit(1);
     });

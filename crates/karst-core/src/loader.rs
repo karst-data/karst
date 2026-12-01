@@ -93,54 +93,16 @@ pub fn load_project(root: &Path) -> Result<LoadedProject, Vec<String>> {
             errors.push(format!("failed to read `{}`", path.display()));
             continue;
         };
-        let parsed = parse_file(&source);
-        let display_path = path.display().to_string();
-        for diag in &parsed.diagnostics {
-            if diag.severity == Severity::Error {
-                errors.push(diag.render(&display_path, &source));
-            }
-        }
-
-        for item in parsed.value {
-            match item {
-                FileItem::Macro(m) => {
-                    if let Err(err) = macros.insert(*m) {
-                        errors.push(format!("{}: {err}", path.display()));
-                    }
-                }
-                FileItem::Audit(a) => audits.push(*a),
-                FileItem::Model(m) => {
-                    let Some(canonical_name) = CanonicalTableRef::resolve(
-                        &m.header.name,
-                        config.default_metalake.as_deref(),
-                        config.default_catalog.as_deref(),
-                        config.default_schema.as_deref(),
-                    ) else {
-                        errors.push(format!(
-                            "{}: invalid model name `{}`",
-                            path.display(),
-                            m.header.name.display_name()
-                        ));
-                        continue;
-                    };
-                    if !seen_models.insert(canonical_name.clone()) {
-                        errors.push(format!(
-                            "{}: duplicate model `{}`",
-                            path.display(),
-                            canonical_name.display_fqn()
-                        ));
-                        continue;
-                    }
-                    models.push(LoadedModel {
-                        path: path.clone(),
-                        canonical_name,
-                        def: *m,
-                        source: source.clone(),
-                    });
-                }
-                FileItem::Statement(_) | FileItem::Error(_) => {}
-            }
-        }
+        ingest_file_source(
+            &path,
+            &source,
+            &config,
+            &mut macros,
+            &mut models,
+            &mut audits,
+            &mut seen_models,
+            &mut errors,
+        );
     }
 
     if errors.is_empty() {
@@ -154,6 +116,95 @@ pub fn load_project(root: &Path) -> Result<LoadedProject, Vec<String>> {
         })
     } else {
         Err(errors)
+    }
+}
+
+/// Parse and inject a generated virtual model/macro/audit snippet (e.g. from WASM `generate_models`)
+/// into an already-loaded project.
+pub fn inject_virtual_model(
+    project: &mut LoadedProject,
+    virtual_path: &str,
+    sql: &str,
+) -> Result<(), Vec<String>> {
+    let mut seen_models: BTreeSet<CanonicalTableRef> = project
+        .models
+        .iter()
+        .map(|m| m.canonical_name.clone())
+        .collect();
+    let mut errors = Vec::new();
+    ingest_file_source(
+        Path::new(virtual_path),
+        sql,
+        &project.config,
+        &mut project.macros,
+        &mut project.models,
+        &mut project.audits,
+        &mut seen_models,
+        &mut errors,
+    );
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ingest_file_source(
+    path: &Path,
+    source: &str,
+    config: &ProjectConfig,
+    macros: &mut MacroRegistry,
+    models: &mut Vec<LoadedModel>,
+    audits: &mut Vec<AuditDef>,
+    seen_models: &mut BTreeSet<CanonicalTableRef>,
+    errors: &mut Vec<String>,
+) {
+    let parsed = parse_file(source);
+    let display_path = path.display().to_string();
+    for diag in &parsed.diagnostics {
+        if diag.severity == Severity::Error {
+            errors.push(diag.render(&display_path, source));
+        }
+    }
+
+    for item in parsed.value {
+        match item {
+            FileItem::Macro(m) => {
+                if let Err(err) = macros.insert(*m) {
+                    errors.push(format!("{display_path}: {err}"));
+                }
+            }
+            FileItem::Audit(a) => audits.push(*a),
+            FileItem::Model(m) => {
+                let Some(canonical_name) = CanonicalTableRef::resolve(
+                    &m.header.name,
+                    config.default_metalake.as_deref(),
+                    config.default_catalog.as_deref(),
+                    config.default_schema.as_deref(),
+                ) else {
+                    errors.push(format!(
+                        "{display_path}: invalid model name `{}`",
+                        m.header.name.display_name()
+                    ));
+                    continue;
+                };
+                if !seen_models.insert(canonical_name.clone()) {
+                    errors.push(format!(
+                        "{display_path}: duplicate model `{}`",
+                        canonical_name.display_fqn()
+                    ));
+                    continue;
+                }
+                models.push(LoadedModel {
+                    path: path.to_path_buf(),
+                    canonical_name,
+                    def: *m,
+                    source: source.to_string(),
+                });
+            }
+            FileItem::Statement(_) | FileItem::Error(_) => {}
+        }
     }
 }
 

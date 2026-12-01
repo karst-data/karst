@@ -438,6 +438,74 @@ pub fn execute_temporal_step(
     );
     let conn_id = sql_exec.connection_id();
 
+    if req.step_kind == "gc_sweep" || req.step_kind == "GcSweep" {
+        let Some(st) = state else {
+            return TemporalStepResponse {
+                step_id: req.step_id.clone(),
+                status: "non_retryable".to_string(),
+                rows_affected: 0,
+                connection_id: conn_id,
+                task_queue: req.task_queue.clone(),
+                audit_passed: None,
+                error: Some("gc_sweep requires state store (--state)".to_string()),
+            };
+        };
+        let keep_recent = req
+            .tier
+            .as_deref()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(3);
+        let candidates = match st.find_gc_candidates(keep_recent, now_ts) {
+            Ok(c) => c,
+            Err(e) => {
+                return TemporalStepResponse {
+                    step_id: req.step_id.clone(),
+                    status: "failed".to_string(),
+                    rows_affected: 0,
+                    connection_id: conn_id,
+                    task_queue: req.task_queue.clone(),
+                    audit_passed: None,
+                    error: Some(e.to_string()),
+                };
+            }
+        };
+        let mut dropped: u64 = 0;
+        let mut last_conn_id = conn_id;
+        for snap in candidates {
+            for fqn in extract_physical_table_fqns(&snap.physical_targets_json) {
+                let drop_sql = format!("{comment}\nDROP TABLE IF EXISTS {fqn};");
+                match sql_exec.execute(&drop_sql) {
+                    Ok(res) => {
+                        dropped += 1;
+                        if res.connection_id.is_some() {
+                            last_conn_id = res.connection_id;
+                        }
+                    }
+                    Err(e) => {
+                        return TemporalStepResponse {
+                            step_id: req.step_id.clone(),
+                            status: "failed".to_string(),
+                            rows_affected: dropped,
+                            connection_id: last_conn_id,
+                            task_queue: req.task_queue.clone(),
+                            audit_passed: None,
+                            error: Some(e),
+                        };
+                    }
+                }
+            }
+        }
+        return TemporalStepResponse {
+            step_id: req.step_id.clone(),
+            status: "ok".to_string(),
+            rows_affected: dropped,
+            connection_id: last_conn_id,
+            task_queue: req.task_queue.clone(),
+            audit_passed: None,
+            error: None,
+        };
+    }
+
     if req.step_kind == "RunAudit" {
         let Some(audit_expr) = req.audit_expr.as_deref() else {
             return TemporalStepResponse {
@@ -550,6 +618,46 @@ pub fn cancel_temporal_step(
     connection_id: u32,
 ) -> Result<(), String> {
     sql_exec.kill_query(connection_id)
+}
+
+fn extract_physical_table_fqns(raw: &str) -> Vec<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    if trimmed.starts_with('[') {
+        if let Ok(JsonValue::Array(items)) = parse_json(trimmed) {
+            for item in items {
+                let tbl = item
+                    .get("table_fqn")
+                    .or_else(|| item.get("table_ref"))
+                    .and_then(JsonValue::as_str);
+                if let Some(t) = tbl {
+                    let t = t.trim();
+                    if !t.is_empty() {
+                        out.push(t.to_string());
+                    }
+                }
+            }
+        }
+        return out;
+    }
+
+    for entry in trimmed.split(',') {
+        let entry = entry.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        let mut parts = entry.splitn(3, ':');
+        let _tier = parts.next();
+        let _kind = parts.next();
+        let fqn = parts.next().unwrap_or(entry).trim();
+        if !fqn.is_empty() {
+            out.push(fqn.to_string());
+        }
+    }
+    out
 }
 
 fn opt_str_json(v: &Option<String>) -> JsonValue {

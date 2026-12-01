@@ -17,3 +17,15 @@ pub use store::{
     EnvBindingRecord, EnvironmentRecord, PlanRecord, SnapshotRecord, SqliteStateStore, StateError,
     StateStore,
 };
+
+/// Open a persistent `StateStore` from a SQLite path or a `postgres://` / `postgresql://` URL.
+pub fn open_state_store(spec: &str) -> Result<Box<dyn StateStore>, StateError> {
+    if spec.starts_with("postgres://") || spec.starts_with("postgresql://") {
+        let cfg = PgConfig::from_url(spec).map_err(StateError::Db)?;
+        let store = PostgresStateStore::connect(&cfg)?;
+        Ok(Box::new(store))
+    } else {
+        let store = SqliteStateStore::open(std::path::Path::new(spec))?;
+        Ok(Box::new(store))
+    }
+}

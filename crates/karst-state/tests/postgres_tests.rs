@@ -216,3 +216,85 @@ fn postgres_wire_md5_auth_snapshot_and_epoch_fencing() {
     assert!(log.iter().any(|s| s == "BEGIN"));
     assert!(log.iter().any(|s| s == "ROLLBACK"));
 }
+
+#[test]
+fn pg_config_from_url_parses_defaults_credentials_and_errors() {
+    let full = PgConfig::from_url(
+        "postgresql://karst_user:p%40ss%3Aword@db.internal:15432/karst_prod?sslmode=disable&connect_timeout=7",
+    )
+    .expect("parses full postgresql URL");
+    assert_eq!(full.host, "db.internal");
+    assert_eq!(full.port, 15432);
+    assert_eq!(full.user, "karst_user");
+    assert_eq!(full.password, "p@ss:word");
+    assert_eq!(full.database, "karst_prod");
+    assert_eq!(full.timeout_secs, 7);
+
+    let defaults = PgConfig::from_url("postgres://localhost").expect("parses minimal postgres URL");
+    assert_eq!(defaults.host, "localhost");
+    assert_eq!(defaults.port, 5432);
+    assert_eq!(defaults.user, "postgres");
+    assert_eq!(defaults.password, "");
+    assert_eq!(defaults.database, "karst");
+    assert_eq!(defaults.timeout_secs, 30);
+
+    assert!(PgConfig::from_url("mysql://localhost/karst").is_err());
+    assert!(PgConfig::from_url("postgres:///karst").is_err());
+    assert!(PgConfig::from_url("postgres://localhost:notaport/karst").is_err());
+    assert!(PgConfig::from_url("postgres://localhost/karst?connect_timeout=abc").is_err());
+}
+
+#[test]
+fn open_state_store_routes_sqlite_and_postgres_urls() {
+    let tmp =
+        std::env::temp_dir().join(format!("karst_open_state_store_{}.db", std::process::id()));
+    let _ = std::fs::remove_file(&tmp);
+    let sqlite =
+        karst_state::open_state_store(tmp.to_str().unwrap()).expect("opens SQLite via path");
+    assert!(sqlite.get_environment("dev").unwrap().is_none());
+    drop(sqlite);
+    let _ = std::fs::remove_file(&tmp);
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let _ = read_pg_startup(&mut stream);
+        write_pg_msg(&mut stream, b'R', &0i32.to_be_bytes());
+        write_pg_msg(&mut stream, b'Z', b"I");
+        stream.flush().unwrap();
+
+        for _ in 0..2 {
+            let Ok((tag, payload)) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                read_pg_frontend_msg(&mut stream)
+            })) else {
+                break;
+            };
+            assert_eq!(tag, b'Q');
+            let sql = String::from_utf8_lossy(&payload[..payload.len() - 1]).to_string();
+            if sql.contains("SELECT env_name") {
+                send_pg_rows(
+                    &mut stream,
+                    &[
+                        "env_name",
+                        "env_epoch",
+                        "active_plan_id",
+                        "expires_at",
+                        "updated_at",
+                    ],
+                    &[],
+                );
+            } else {
+                write_pg_msg(&mut stream, b'C', b"OK\0");
+                write_pg_msg(&mut stream, b'Z', b"I");
+                stream.flush().unwrap();
+            }
+        }
+    });
+
+    let pg_url = format!("postgres://karst_user@{}:{}/karst", addr.ip(), addr.port());
+    let pg_store = karst_state::open_state_store(&pg_url).expect("opens Postgres via URL");
+    assert!(pg_store.get_environment("dev").unwrap().is_none());
+    drop(pg_store);
+    srv.join().unwrap();
+}

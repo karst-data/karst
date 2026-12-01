@@ -8,7 +8,7 @@ use karst_exec::{
     run_model_test, task_queue_for_step, EnvStrategyKind, ExecutionConfig, StepStatus,
     TemporalStepRequest,
 };
-use karst_state::{SqliteStateStore, StateStore};
+use karst_state::{SnapshotRecord, SqliteStateStore, StateStore};
 use karst_syntax::parse_file;
 
 fn lakehouse_root() -> PathBuf {
@@ -249,4 +249,55 @@ fn custom_audit_definition_compiles_with_this_model() {
     )
     .unwrap();
     assert!(built_in.contains("status NOT IN ('ok', 'paid')"));
+}
+
+#[test]
+fn temporal_gc_sweep_drops_expired_unreferenced_snapshots() {
+    let state = SqliteStateStore::open_in_memory().expect("in-memory sqlite");
+    state
+        .put_snapshot(&SnapshotRecord {
+            snapshot_id: "deadbeef_old".to_string(),
+            model_name: "gold.old_tbl".to_string(),
+            data_hash: "d0".to_string(),
+            physical_hash: "p0".to_string(),
+            meta_hash: "m0".to_string(),
+            storage_kind: "doris_internal".to_string(),
+            physical_targets_json: "primary:doris_internal:internal.mesh__gold.old_tbl__deadbeef"
+                .to_string(),
+            schema_json: String::new(),
+            upstream_ids_json: String::new(),
+            created_at: 1_000,
+        })
+        .unwrap();
+
+    let mut mock_sql = MockSqlExecutor::new();
+    let req = TemporalStepRequest {
+        plan_id: "gc_plan".to_string(),
+        workflow_id: "wf-gc-dev".to_string(),
+        env_name: "dev".to_string(),
+        expected_env_epoch: 0,
+        step_id: "gc-dev".to_string(),
+        step_kind: "gc_sweep".to_string(),
+        model: String::new(),
+        doris_profile: None,
+        compute_group: None,
+        task_queue: "karst-env-apply".to_string(),
+        write_semantics: "ddl".to_string(),
+        retry_safe: true,
+        sql: String::new(),
+        physical_table: None,
+        audit_expr: None,
+        tier: Some("3".to_string()),
+        start_ts: None,
+        end_ts: None,
+        snapshot_id: None,
+    };
+
+    let resp = execute_temporal_step(&req, &mut mock_sql, Some(&state), &[], 1_793_404_800);
+    assert_eq!(resp.status, "ok");
+    assert_eq!(resp.rows_affected, 1);
+    let executed = mock_sql.executed_sql();
+    assert!(executed
+        .iter()
+        .any(|s| s.contains("DROP TABLE IF EXISTS internal.mesh__gold.old_tbl__deadbeef;")));
 }

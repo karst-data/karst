@@ -40,6 +40,7 @@ func RunWorker() error {
 	w.RegisterWorkflow(EnvApplyWorkflow)
 	w.RegisterWorkflow(EnvGcWorkflow)
 	w.RegisterActivity(ExecStepActivity)
+	w.RegisterActivity(CancelStepActivity)
 
 	return w.Run(worker.InterruptCh())
 }

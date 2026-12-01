@@ -48,9 +48,10 @@ cargo run -q -p karst-cli -- plan examples/lakehouse --plugin /path/to/plugin.wa
 cargo run -q -p karst-cli -- lineage examples/lakehouse <model>.<column>
 cargo run -q -p karst-cli -- render examples/lakehouse
 
-# Execute, apply, and inspect state
+# Execute, apply, cancel, garbage-collect, and inspect state (--state accepts SQLite path or postgres:// URL)
 cargo run -q -p karst-cli -- apply examples/lakehouse --state karst.db --dry-run
-cargo run -q -p karst-cli -- status --state karst.db
+cargo run -q -p karst-cli -- status --state postgres://postgres:secret@127.0.0.1:5432/karst
+cargo run -q -p karst-cli -- gc --state karst.db --keep-recent 3 --dry-run
 cargo run -q -p karst-cli -- test examples/lakehouse --render-only
 
 # Catalog sync, drift, dialects, Temporal steps, and WASM plugins
@@ -60,4 +61,5 @@ cargo run -q -p karst-cli -- transpile query.sql --from postgres --explain
 cargo run -q -p karst-cli -- plugin inspect /path/to/plugin.wasm
 cargo run -q -p karst-cli -- export-steps examples/lakehouse --env prod --workflow-id env-apply-prod
 cargo run -q -p karst-cli -- exec-step --payload step.json --dry-run
+cargo run -q -p karst-cli -- cancel-step --connection-id 42 --dry-run
 ```

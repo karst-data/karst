@@ -1,16 +1,16 @@
 # Karst Temporal Go Worker Template
 
-Reference Temporal Go SDK orchestration package wrapping Karst's deterministic plan export (`karst export-steps`) and zero-secret step runner (`karst exec-step`).
+Reference Temporal Go SDK orchestration package wrapping Karst's deterministic plan export (`karst export-steps`), zero-secret step runner (`karst exec-step`), and query cancellation (`karst cancel-step`).
 
 ## Structure
 
-- `workflows.go` — `EnvApplyWorkflow` (executes `TemporalStepRequest` steps sequentially, honors per-step `TaskQueue` routing, sets `MaximumAttempts = 1` when `!RetrySafe`, and halts before promotion on error) and `EnvGcWorkflow`.
-- `activities.go` — `ExecStepActivity` (writes `TemporalStepRequest` JSON payloads to a temp file, emits heartbeats every 15s, and invokes `karst exec-step --payload`).
+- `workflows.go` — `EnvApplyWorkflow` (executes `TemporalStepRequest` steps sequentially, honors per-step `TaskQueue` routing, sets `MaximumAttempts = 1` when `!RetrySafe`, and halts before promotion on error) and `EnvGcWorkflow` (dispatches a `gc_sweep` step).
+- `activities.go` — `ExecStepActivity` (writes `TemporalStepRequest` JSON payloads to a temp file, emits heartbeats every 15s, and invokes `karst exec-step --payload`) and `CancelStepActivity` (invokes `karst cancel-step --connection-id <id>` to issue Doris `KILL QUERY`).
 - `worker.go` — `RunWorker` (`TEMPORAL_ADDRESS`, `TEMPORAL_NAMESPACE`, `KARST_TASK_QUEUE`, defaulting to `karst-env-apply`).
 
 ## Zero-Secret Payloads & Worker Env Vars
 
-Workflow histories carry zero database credentials. When `DryRun` is `false`, `ExecStepActivity` reads Apache Doris connection settings strictly from worker environment variables and passes them via CLI flags:
+Workflow histories carry zero database credentials. State stores can be local SQLite paths or `postgres://` / `postgresql://` URLs via `StatePath` (`--state`). When `DryRun` is `false`, `ExecStepActivity` and `CancelStepActivity` read Apache Doris connection settings strictly from worker environment variables and pass them via CLI flags:
 
 - `KARST_DORIS_HOST` -> `--doris-host`
 - `KARST_DORIS_PORT` -> `--doris-port`

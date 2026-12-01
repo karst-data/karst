@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"strconv"
 	"time"
 
 	"go.temporal.io/sdk/activity"
@@ -24,6 +25,28 @@ type ExecStepInput struct {
 type ExecStepResult struct {
 	StepID string `json:"step_id"`
 	Stdout string `json:"stdout"`
+}
+
+func appendDorisEnvArgs(args []string, dryRun bool) []string {
+	if dryRun {
+		return append(args, "--dry-run")
+	}
+	if dorisHost := os.Getenv("KARST_DORIS_HOST"); dorisHost != "" {
+		args = append(args, "--doris-host", dorisHost)
+		if dorisPort := os.Getenv("KARST_DORIS_PORT"); dorisPort != "" {
+			args = append(args, "--doris-port", dorisPort)
+		}
+		if dorisUser := os.Getenv("KARST_DORIS_USER"); dorisUser != "" {
+			args = append(args, "--doris-user", dorisUser)
+		}
+		if dorisPass := os.Getenv("KARST_DORIS_PASSWORD"); dorisPass != "" {
+			args = append(args, "--doris-password", dorisPass)
+		}
+		if dorisDB := os.Getenv("KARST_DORIS_DB"); dorisDB != "" {
+			args = append(args, "--doris-db", dorisDB)
+		}
+	}
+	return args
 }
 
 // ExecStepActivity writes `input.Step` directly to a temporary JSON file and
@@ -60,23 +83,7 @@ func ExecStepActivity(ctx context.Context, input ExecStepInput) (ExecStepResult,
 	if input.StatePath != "" {
 		args = append(args, "--state", input.StatePath)
 	}
-	if input.DryRun {
-		args = append(args, "--dry-run")
-	} else if dorisHost := os.Getenv("KARST_DORIS_HOST"); dorisHost != "" {
-		args = append(args, "--doris-host", dorisHost)
-		if dorisPort := os.Getenv("KARST_DORIS_PORT"); dorisPort != "" {
-			args = append(args, "--doris-port", dorisPort)
-		}
-		if dorisUser := os.Getenv("KARST_DORIS_USER"); dorisUser != "" {
-			args = append(args, "--doris-user", dorisUser)
-		}
-		if dorisPass := os.Getenv("KARST_DORIS_PASSWORD"); dorisPass != "" {
-			args = append(args, "--doris-password", dorisPass)
-		}
-		if dorisDB := os.Getenv("KARST_DORIS_DB"); dorisDB != "" {
-			args = append(args, "--doris-db", dorisDB)
-		}
-	}
+	args = appendDorisEnvArgs(args, input.DryRun)
 
 	done := make(chan struct{})
 	go func() {
@@ -109,4 +116,24 @@ func ExecStepActivity(ctx context.Context, input ExecStepInput) (ExecStepResult,
 		StepID: input.Step.StepID,
 		Stdout: stdout.String(),
 	}, nil
+}
+
+// CancelStepActivity invokes `karst cancel-step --connection-id <id>` so Temporal
+// workflow cancellation or cleanup can issue `KILL QUERY` against Doris FE.
+func CancelStepActivity(ctx context.Context, connectionID uint32, dryRun bool) error {
+	karstBin := os.Getenv("KARST_BIN")
+	if karstBin == "" {
+		karstBin = "karst"
+	}
+
+	args := []string{"cancel-step", "--connection-id", strconv.FormatUint(uint64(connectionID), 10)}
+	args = appendDorisEnvArgs(args, dryRun)
+
+	cmd := exec.CommandContext(ctx, karstBin, args...)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("karst cancel-step failed (%w): %s", err, stderr.String())
+	}
+	return nil
 }

@@ -28,6 +28,121 @@ impl Default for PgConfig {
     }
 }
 
+impl PgConfig {
+    /// Parse a PostgreSQL connection URL:
+    /// `postgres[ql]://[user[:password]@]host[:port][/database][?connect_timeout=N]`.
+    pub fn from_url(url: &str) -> Result<Self, String> {
+        let rest = url
+            .strip_prefix("postgres://")
+            .or_else(|| url.strip_prefix("postgresql://"))
+            .ok_or_else(|| {
+                "Postgres URL must start with `postgres://` or `postgresql://`".to_string()
+            })?;
+
+        let (before_query, query_opt) = match rest.split_once('?') {
+            Some((a, q)) => (a, Some(q)),
+            None => (rest, None),
+        };
+        let (authority, db_part) = match before_query.split_once('/') {
+            Some((auth, db)) => (auth, Some(db)),
+            None => (before_query, None),
+        };
+
+        let mut cfg = Self::default();
+        if let Some(db) = db_part {
+            if !db.is_empty() {
+                cfg.database = percent_decode(db)?;
+            }
+        }
+
+        let host_port = if let Some((userinfo, hp)) = authority.rsplit_once('@') {
+            let (u, p) = match userinfo.split_once(':') {
+                Some((u, p)) => (u, Some(p)),
+                None => (userinfo, None),
+            };
+            if !u.is_empty() {
+                cfg.user = percent_decode(u)?;
+            }
+            if let Some(pw) = p {
+                cfg.password = percent_decode(pw)?;
+            }
+            hp
+        } else {
+            authority
+        };
+
+        let (host, port_opt) = if let Some(after_bracket) = host_port.strip_prefix('[') {
+            let (h, rem) = after_bracket
+                .split_once(']')
+                .ok_or_else(|| "invalid IPv6 host in Postgres URL".to_string())?;
+            let port_part = if let Some(p) = rem.strip_prefix(':') {
+                Some(p)
+            } else if rem.is_empty() {
+                None
+            } else {
+                return Err(format!("invalid host/port in Postgres URL `{host_port}`"));
+            };
+            (h, port_part)
+        } else {
+            match host_port.split_once(':') {
+                Some((h, p)) => (h, Some(p)),
+                None => (host_port, None),
+            }
+        };
+
+        if host.is_empty() {
+            return Err("Postgres URL missing host".to_string());
+        }
+        cfg.host = host.to_string();
+
+        if let Some(port_str) = port_opt {
+            if port_str.is_empty() {
+                return Err("Postgres URL has empty port".to_string());
+            }
+            cfg.port = port_str
+                .parse::<u16>()
+                .map_err(|_| format!("invalid Postgres port `{port_str}`"))?;
+        }
+
+        if let Some(query) = query_opt {
+            for pair in query.split('&').filter(|s| !s.is_empty()) {
+                let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+                if k == "connect_timeout" {
+                    cfg.timeout_secs = v
+                        .parse::<u64>()
+                        .map_err(|_| format!("invalid `connect_timeout` value `{v}`"))?;
+                }
+            }
+        }
+
+        Ok(cfg)
+    }
+}
+
+fn percent_decode(input: &str) -> Result<String, String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err(format!("incomplete percent-encoding in `{input}`"));
+            }
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3])
+                .map_err(|_| format!("invalid UTF-8 escape in `{input}`"))?;
+            let val = u8::from_str_radix(hex, 16)
+                .map_err(|_| format!("invalid percent-encoding `%{hex}` in `{input}`"))?;
+            out.push(val);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out)
+        .map_err(|_| format!("decoded Postgres URL field is not UTF-8: `{input}`"))
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PgQueryResult {
     pub columns: Vec<String>,

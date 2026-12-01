@@ -355,6 +355,32 @@ impl WasmPluginSet {
         }
     }
 
+    pub fn generate_all(
+        &self,
+        project: &str,
+        env: &str,
+        config_json: &str,
+    ) -> Result<Vec<GeneratedModel>, WasmError> {
+        let mut out = Vec::new();
+        for p in &self.plugins {
+            if matches!(
+                p.module.exports.get("generate_models"),
+                Some((ExportKind::Func, _))
+            ) {
+                let mut res = p.generate_models(
+                    &GenerateRequest {
+                        project: project.to_string(),
+                        env: env.to_string(),
+                        config_json: config_json.to_string(),
+                    },
+                    self.fuel,
+                )?;
+                out.append(&mut res.models);
+            }
+        }
+        Ok(out)
+    }
+
     pub fn lint_all(&self, plan: &ExecutionPlan) -> Result<Vec<LintDiagnostic>, WasmError> {
         let mut out = Vec::new();
         for p in &self.plugins {
