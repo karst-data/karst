@@ -1651,6 +1651,33 @@ impl Parser {
                 continue;
             }
 
+            // Postfix Postgres/Snowflake cast: `expr::TYPE[(...)][[]]`
+            if self.eat(&TokenKind::DoubleColon) {
+                let head = self.parse_attr_ident()?.value;
+                let mut data_type = head.clone();
+                if head.eq_ignore_ascii_case("DOUBLE") && self.is_ident_named("PRECISION") {
+                    self.advance();
+                    data_type.push_str(" PRECISION");
+                }
+                if self.eat(&TokenKind::LParen) {
+                    let params = self.consume_raw_until_rparen();
+                    self.expect(&TokenKind::RParen)?;
+                    data_type.push('(');
+                    data_type.push_str(&params);
+                    data_type.push(')');
+                }
+                if self.eat(&TokenKind::LBracket) {
+                    self.expect(&TokenKind::RBracket)?;
+                    data_type.push_str("[]");
+                }
+                lhs = Expr::Cast {
+                    expr: Box::new(lhs),
+                    data_type,
+                    try_cast: false,
+                };
+                continue;
+            }
+
             // `IS [NOT] NULL`
             if self.at_keyword(Keyword::Is) && 15 >= min_bp {
                 self.advance();
@@ -2368,6 +2395,8 @@ impl Parser {
             TokenKind::Gt => ">".to_string(),
             TokenKind::LParen => "(".to_string(),
             TokenKind::RParen => ")".to_string(),
+            TokenKind::LBracket => "[".to_string(),
+            TokenKind::RBracket => "]".to_string(),
             other => other.describe(),
         }
     }
@@ -2621,9 +2650,12 @@ fn format_type_tokens(parts: &[String]) -> String {
         if i > 0
             && p != "("
             && p != ")"
+            && p != "["
+            && p != "]"
             && p != ","
             && p != "."
             && !parts[i - 1].ends_with('(')
+            && !parts[i - 1].ends_with('[')
             && !parts[i - 1].ends_with('.')
         {
             out.push(' ');

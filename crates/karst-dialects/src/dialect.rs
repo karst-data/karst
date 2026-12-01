@@ -1,0 +1,71 @@
+//! Core dialect types and pluggable `RewritePass` trait.
+
+use karst_syntax::ast::{CreateTableStmt, Query};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SourceDialect {
+    Doris,
+    Spark,
+    Hive,
+    Postgres,
+    Trino,
+}
+
+impl SourceDialect {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "doris" | "doris4" => Ok(Self::Doris),
+            "spark" | "sparksql" => Ok(Self::Spark),
+            "hive" | "hiveql" => Ok(Self::Hive),
+            "postgres" | "postgresql" | "pg" => Ok(Self::Postgres),
+            "trino" | "presto" => Ok(Self::Trino),
+            other => Err(format!(
+                "unknown source dialect `{other}` (expected doris, spark, hive, postgres, or trino)"
+            )),
+        }
+    }
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Doris => "doris",
+            Self::Spark => "spark",
+            Self::Hive => "hive",
+            Self::Postgres => "postgres",
+            Self::Trino => "trino",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RewriteNote {
+    pub rule: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TranspileResult {
+    pub source_dialect: SourceDialect,
+    pub sql: String,
+    pub notes: Vec<RewriteNote>,
+    pub warnings: Vec<String>,
+}
+
+pub trait RewritePass {
+    fn name(&self) -> &'static str;
+
+    fn rewrite_query(
+        &self,
+        query: &mut Query,
+        notes: &mut Vec<RewriteNote>,
+        warnings: &mut Vec<String>,
+    );
+
+    fn rewrite_create_table(
+        &self,
+        _stmt: &mut CreateTableStmt,
+        _notes: &mut Vec<RewriteNote>,
+        _warnings: &mut Vec<String>,
+    ) {
+    }
+}

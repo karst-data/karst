@@ -15,6 +15,7 @@ use karst_core::{
     render_catalog_toml, render_plan_sql, trace_column_lineage, validate_project, MacroContext,
     PlannedModel,
 };
+use karst_dialects::{transpile_sql, SourceDialect};
 use karst_exec::{
     execute_plan_locally, execute_temporal_step, extract_temporal_step_requests,
     load_project_tests, render_model_test_sql, run_model_test, EnvStrategyKind, ExecutionConfig,
@@ -112,6 +113,7 @@ fn main() {
         "fmt" => cmd_fmt(path, &source),
         "deps" => cmd_deps(path, &source),
         "check" => cmd_check(path, &source),
+        "transpile" => cmd_transpile(path, &source, &args[2..]),
         other => {
             eprintln!("error: unknown subcommand `{other}`");
             print_usage();
@@ -138,8 +140,87 @@ fn print_usage() {
            karst drift        <project_dir> --model <name> --live-ddl <sql_file>\n  \
            karst test         <project_dir> [--test <name>] [--render-only | --doris-host <h> ...]\n  \
            karst export-steps <project_dir> [--env <env>] [--workflow-id <id>] [--cutoff <ts>] [--task-queue <q>]\n  \
-           karst exec-step    --payload <json_file> [--state <db>] [--dry-run | --doris-host <h> ...]"
+           karst exec-step    --payload <json_file> [--state <db>] [--dry-run | --doris-host <h> ...]\n  \
+           karst transpile    <file> --from <spark|hive|postgres|trino|doris> [--explain] [--out <file>]"
     );
+}
+
+fn cmd_transpile(_path: &str, source: &str, flags: &[String]) {
+    let mut from_raw: Option<String> = None;
+    let mut explain = false;
+    let mut out_path: Option<String> = None;
+
+    let mut i = 0;
+    while i < flags.len() {
+        match flags[i].as_str() {
+            "--from" => {
+                if let Some(v) = flags.get(i + 1) {
+                    from_raw = Some(v.clone());
+                    i += 2;
+                } else {
+                    eprintln!("error: `--from` requires a value");
+                    process::exit(2);
+                }
+            }
+            "--explain" => {
+                explain = true;
+                i += 1;
+            }
+            "--out" => {
+                if let Some(v) = flags.get(i + 1) {
+                    out_path = Some(v.clone());
+                    i += 2;
+                } else {
+                    eprintln!("error: `--out` requires a value");
+                    process::exit(2);
+                }
+            }
+            other => {
+                eprintln!("error: unknown flag `{other}`");
+                process::exit(2);
+            }
+        }
+    }
+
+    let Some(dialect_str) = from_raw else {
+        eprintln!("error: `transpile` requires `--from <spark|hive|postgres|trino|doris>`");
+        process::exit(2);
+    };
+    let source_dialect = SourceDialect::parse(&dialect_str).unwrap_or_else(|e| {
+        eprintln!("error: {e}");
+        process::exit(2);
+    });
+
+    let res = transpile_sql(source, source_dialect).unwrap_or_else(|errs| {
+        for e in errs {
+            eprintln!("{e}");
+        }
+        process::exit(1);
+    });
+
+    if let Some(out) = &out_path {
+        fs::write(out, &res.sql).unwrap_or_else(|e| {
+            eprintln!("error writing `{out}`: {e}");
+            process::exit(1);
+        });
+        println!("Transpiled ({}) -> {out}", res.source_dialect.as_str());
+    } else {
+        print!("{}", res.sql);
+    }
+
+    if explain {
+        eprintln!(
+            "-- Rewrite notes ({}, {} -> doris):",
+            res.notes.len(),
+            res.source_dialect.as_str()
+        );
+        for note in &res.notes {
+            eprintln!("--   [{}] {}", note.rule, note.message);
+        }
+        for w in &res.warnings {
+            eprintln!("--   [warning] {w}");
+        }
+    }
 }
 
 fn cmd_catalog_sync(flags: &[String]) {

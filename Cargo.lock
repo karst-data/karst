@@ -25,6 +25,7 @@ dependencies = [
  "karst-adapter-doris",
  "karst-catalog-gravitino",
  "karst-core",
+ "karst-dialects",
  "karst-exec",
  "karst-semantics",
  "karst-state",
@@ -36,6 +37,13 @@ name = "karst-core"
 version = "0.1.0"
 dependencies = [
  "karst-semantics",
+ "karst-syntax",
+]
+
+[[package]]
+name = "karst-dialects"
+version = "0.1.0"
+dependencies = [
  "karst-syntax",
 ]
 

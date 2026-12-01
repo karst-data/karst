@@ -8,6 +8,7 @@ members = [
   "crates/karst-catalog-gravitino",
   "crates/karst-adapter-doris",
   "crates/karst-exec",
+  "crates/karst-dialects",
   "crates/karst-cli",
 ]
 

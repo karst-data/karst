@@ -1,0 +1,106 @@
+//! Composable `TranspilePipeline` orchestrating AST passes and preserving comments.
+
+use karst_syntax::ast::{FileItem, Statement};
+use karst_syntax::{format_file, parse_file, Severity};
+
+use crate::dialect::{RewriteNote, RewritePass, SourceDialect, TranspileResult};
+use crate::postgres::PostgresPass;
+use crate::spark_hive::SparkHivePass;
+use crate::trino::TrinoPass;
+use crate::types::TypeMappingPass;
+
+pub struct TranspilePipeline {
+    source: SourceDialect,
+    passes: Vec<Box<dyn RewritePass>>,
+}
+
+impl TranspilePipeline {
+    #[must_use]
+    pub fn for_source(source: SourceDialect) -> Self {
+        let mut passes: Vec<Box<dyn RewritePass>> = Vec::new();
+        match source {
+            SourceDialect::Doris => {}
+            SourceDialect::Spark | SourceDialect::Hive => {
+                passes.push(Box::new(SparkHivePass));
+                passes.push(Box::new(TypeMappingPass { source }));
+            }
+            SourceDialect::Postgres => {
+                passes.push(Box::new(PostgresPass));
+                passes.push(Box::new(TypeMappingPass { source }));
+            }
+            SourceDialect::Trino => {
+                passes.push(Box::new(TrinoPass));
+                passes.push(Box::new(TypeMappingPass { source }));
+            }
+        }
+        Self { source, passes }
+    }
+
+    #[must_use]
+    pub fn with_pass(mut self, pass: Box<dyn RewritePass>) -> Self {
+        self.passes.push(pass);
+        self
+    }
+
+    pub fn transpile_sql(&self, sql: &str) -> Result<TranspileResult, Vec<String>> {
+        let parsed = parse_file(sql);
+        let errors: Vec<String> = parsed
+            .diagnostics
+            .iter()
+            .filter(|d| d.severity == Severity::Error)
+            .map(|d| d.render("<input>", sql))
+            .collect();
+        if !errors.is_empty() {
+            return Err(errors);
+        }
+
+        let mut items = parsed.value;
+        let mut notes: Vec<RewriteNote> = Vec::new();
+        let mut warnings: Vec<String> = Vec::new();
+
+        for pass in &self.passes {
+            for item in &mut items {
+                match item {
+                    FileItem::Model(m) => {
+                        if let Some(q) = &mut m.query {
+                            pass.rewrite_query(q, &mut notes, &mut warnings);
+                        }
+                    }
+                    FileItem::Audit(a) => {
+                        pass.rewrite_query(&mut a.query, &mut notes, &mut warnings);
+                    }
+                    FileItem::Statement(stmt) => match stmt {
+                        Statement::Query(q) => pass.rewrite_query(q, &mut notes, &mut warnings),
+                        Statement::CreateTable(ct) => {
+                            pass.rewrite_create_table(ct, &mut notes, &mut warnings);
+                        }
+                        Statement::CreateView(cv) => {
+                            pass.rewrite_query(&mut cv.query, &mut notes, &mut warnings);
+                        }
+                        Statement::CreateMaterializedView(cmv) => {
+                            pass.rewrite_query(&mut cmv.query, &mut notes, &mut warnings);
+                        }
+                        Statement::Insert(ins) => {
+                            pass.rewrite_query(&mut ins.source, &mut notes, &mut warnings);
+                        }
+                        _ => {}
+                    },
+                    FileItem::Macro(_) | FileItem::Error(_) => {}
+                }
+            }
+        }
+
+        let out_sql = format_file(&items, &parsed.trivia);
+        Ok(TranspileResult {
+            source_dialect: self.source,
+            sql: out_sql,
+            notes,
+            warnings,
+        })
+    }
+}
+
+/// Transpile source SQL from `from` dialect into Apache Doris 4.x Nereids SQL.
+pub fn transpile_sql(sql: &str, from: SourceDialect) -> Result<TranspileResult, Vec<String>> {
+    TranspilePipeline::for_source(from).transpile_sql(sql)
+}

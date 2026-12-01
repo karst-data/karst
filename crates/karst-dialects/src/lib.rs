@@ -1,0 +1,16 @@
+//! Composable AST-level source dialect transpilation passes (Spark/Hive, Postgres, Trino -> Doris 4.x).
+
+pub mod dialect;
+pub mod pipeline;
+pub mod postgres;
+pub mod spark_hive;
+pub mod trino;
+pub mod types;
+pub mod walk;
+
+pub use dialect::{RewriteNote, RewritePass, SourceDialect, TranspileResult};
+pub use pipeline::{transpile_sql, TranspilePipeline};
+pub use postgres::PostgresPass;
+pub use spark_hive::SparkHivePass;
+pub use trino::TrinoPass;
+pub use types::{map_type_to_doris, TypeMappingPass};

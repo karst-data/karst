@@ -1,0 +1,157 @@
+use karst_dialects::{transpile_sql, SourceDialect};
+use karst_syntax::parse_file;
+
+fn assert_clean_doris_parse(sql: &str) {
+    let parsed = parse_file(sql);
+    assert!(
+        parsed.diagnostics.is_empty(),
+        "transpiled SQL had parse errors:\n{sql}\nDiagnostics: {:?}",
+        parsed.diagnostics
+    );
+}
+
+#[test]
+fn spark_to_doris_rewrites_and_round_trips() {
+    let spark_sql = r#"
+SELECT
+  DATE_TRUNC('day', event_ts) AS dt,
+  NVL(country, 'US') AS country_code,
+  COLLECT_LIST(item_id) AS items,
+  COLLECT_SET(category) AS uniq_cats,
+  GET_JSON_OBJECT(payload, '$.device.os') AS os_name,
+  SIZE(tags) AS tag_cnt,
+  SPLIT(raw_csv, ',') AS parts,
+  CAST(user_id AS LONG) AS uid
+FROM bronze.events
+GROUP BY DATE_TRUNC('day', event_ts), NVL(country, 'US'), GET_JSON_OBJECT(payload, '$.device.os'), SIZE(tags), SPLIT(raw_csv, ','), CAST(user_id AS LONG);
+"#;
+
+    let res = transpile_sql(spark_sql, SourceDialect::Spark).expect("spark transpile succeeds");
+    assert!(res.sql.contains("DATE_TRUNC(event_ts, 'day')"));
+    assert!(res.sql.contains("COALESCE(country, 'US')"));
+    assert!(res.sql.contains("ARRAY_AGG(item_id)"));
+    assert!(res.sql.contains("ARRAY_AGG(DISTINCT category)"));
+    assert!(res
+        .sql
+        .contains("JSON_EXTRACT_STRING(payload, '$.device.os')"));
+    assert!(res.sql.contains("ARRAY_SIZE(tags)"));
+    assert!(res.sql.contains("SPLIT_BY_REGEXP(raw_csv, ',')"));
+    assert!(res.sql.contains("CAST(user_id AS BIGINT)"));
+    assert!(!res.notes.is_empty());
+
+    assert_clean_doris_parse(&res.sql);
+
+    // Idempotent when passed through Doris target
+    let idem = transpile_sql(&res.sql, SourceDialect::Doris).expect("doris idempotent");
+    assert_clean_doris_parse(&idem.sql);
+}
+
+#[test]
+fn postgres_to_doris_rewrites_and_round_trips() {
+    let pg_sql = r#"
+CREATE TABLE pg_orders (
+  order_id UUID NOT NULL,
+  user_notes TEXT NULL,
+  raw_blob BYTEA NULL,
+  extra JSONB NULL,
+  created_at TIMESTAMPTZ NOT NULL,
+  labels TEXT[] NULL
+);
+
+SELECT
+  order_id::VARCHAR(36) AS oid,
+  amount::NUMERIC(18, 2) AS amt,
+  labels::TEXT[] AS lbls,
+  DATE_TRUNC('month', created_at) AS mth,
+  STRING_AGG(sku, ',') AS skus,
+  TO_CHAR(created_at, 'YYYY-MM-DD HH24:MI:SS') AS formatted_ts,
+  DATE_PART('year', created_at) AS yr,
+  STRPOS(email, '@') AS at_pos,
+  BTRIM(name) AS clean_name,
+  first_name || ' ' || last_name AS full_name
+FROM pg_orders;
+"#;
+
+    let res = transpile_sql(pg_sql, SourceDialect::Postgres).expect("postgres transpile succeeds");
+    assert!(res.sql.contains("order_id VARCHAR(36)"));
+    assert!(res.sql.contains("user_notes STRING"));
+    assert!(res.sql.contains("raw_blob VARBINARY"));
+    assert!(res.sql.contains("extra JSON"));
+    assert!(res.sql.contains("created_at DATETIME(6)"));
+    assert!(res.sql.contains("labels ARRAY<STRING>"));
+
+    assert!(res.sql.contains("CAST(amount AS DECIMAL(18, 2))"));
+    assert!(res.sql.contains("CAST(labels AS ARRAY<STRING>)"));
+    assert!(res.sql.contains("DATE_TRUNC(created_at, 'month')"));
+    assert!(res.sql.contains("GROUP_CONCAT(sku, ',')"));
+    assert!(res
+        .sql
+        .contains("DATE_FORMAT(created_at, '%Y-%m-%d %H:%i:%s')"));
+    assert!(res.sql.contains("EXTRACT(YEAR FROM created_at)"));
+    assert!(res.sql.contains("INSTR(email, '@')"));
+    assert!(res.sql.contains("TRIM(name)"));
+    assert!(res.sql.contains("CONCAT(first_name, ' ', last_name)"));
+
+    assert_clean_doris_parse(&res.sql);
+}
+
+#[test]
+fn trino_to_doris_rewrites_and_round_trips() {
+    let trino_sql = r#"
+SELECT
+  DATE_TRUNC('day', ts) AS dt,
+  DATE_ADD('day', 7, ts) AS next_week,
+  DATE_DIFF('day', start_dt, end_dt) AS days_elapsed,
+  CARDINALITY(items) AS n_items,
+  CONTAINS(items, 'book') AS has_book,
+  JSON_EXTRACT_SCALAR(meta, '$.tier') AS tier,
+  ARBITRARY(country) AS any_country,
+  APPROX_DISTINCT(user_id) AS uv,
+  a || b AS ab
+FROM trino_events
+WHERE REGEXP_LIKE(path, '^/api/v1');
+"#;
+
+    let res = transpile_sql(trino_sql, SourceDialect::Trino).expect("trino transpile succeeds");
+    assert!(res.sql.contains("DATE_TRUNC(ts, 'day')"));
+    assert!(res.sql.contains("DATE_ADD(ts, INTERVAL 7 DAY)"));
+    assert!(res.sql.contains("DATEDIFF(end_dt, start_dt)"));
+    assert!(res.sql.contains("ARRAY_SIZE(items)"));
+    assert!(res.sql.contains("ARRAY_CONTAINS(items, 'book')"));
+    assert!(res.sql.contains("JSON_EXTRACT_STRING(meta, '$.tier')"));
+    assert!(res.sql.contains("ANY_VALUE(country)"));
+    assert!(res.sql.contains("APPROX_COUNT_DISTINCT(user_id)"));
+    assert!(res.sql.contains("CONCAT(a, b)"));
+    assert!(res.sql.contains("path REGEXP '^/api/v1'"));
+
+    assert_clean_doris_parse(&res.sql);
+}
+
+#[test]
+fn transpiles_karst_model_file_preserving_header() {
+    let model_sql = r#"
+-- Migrated from Spark SQL
+MODEL (
+  name lakehouse.silver.sessions,
+  kind FULL,
+  storage ICEBERG (
+    partition_by (days(session_day))
+  )
+);
+
+SELECT
+  DATE_TRUNC('day', started_at) AS session_day,
+  NVL(channel, 'direct') AS channel,
+  COLLECT_SET(page) AS pages_visited
+FROM lakehouse.bronze.pageviews
+GROUP BY DATE_TRUNC('day', started_at), NVL(channel, 'direct');
+"#;
+
+    let res = transpile_sql(model_sql, SourceDialect::Spark).expect("model transpile succeeds");
+    assert!(res.sql.contains("MODEL ("));
+    assert!(res.sql.contains("lakehouse.silver.sessions"));
+    assert!(res.sql.contains("DATE_TRUNC(started_at, 'day')"));
+    assert!(res.sql.contains("COALESCE(channel, 'direct')"));
+    assert!(res.sql.contains("ARRAY_AGG(DISTINCT page)"));
+    assert_clean_doris_parse(&res.sql);
+}

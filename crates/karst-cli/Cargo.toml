@@ -16,3 +16,4 @@ karst-state = { path = "../karst-state" }
 karst-catalog-gravitino = { path = "../karst-catalog-gravitino" }
 karst-adapter-doris = { path = "../karst-adapter-doris" }
 karst-exec = { path = "../karst-exec" }
+karst-dialects = { path = "../karst-dialects" }
