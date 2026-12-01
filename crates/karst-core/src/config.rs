@@ -1,0 +1,155 @@
+//! Project configuration (`karst.toml`) parser.
+
+use std::collections::BTreeMap;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnvConfig {
+    pub virtual_strategy: String,
+    pub doris_profile: Option<String>,
+    pub gravitino_profile: Option<String>,
+}
+
+impl Default for EnvConfig {
+    fn default() -> Self {
+        Self {
+            virtual_strategy: "doris_view".to_string(),
+            doris_profile: None,
+            gravitino_profile: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectConfig {
+    pub project_name: String,
+    pub default_metalake: Option<String>,
+    pub default_catalog: Option<String>,
+    pub default_schema: Option<String>,
+    pub models_dir: String,
+    pub macros_dir: String,
+    pub audits_dir: String,
+    pub default_env: String,
+    pub environments: BTreeMap<String, EnvConfig>,
+}
+
+impl Default for ProjectConfig {
+    fn default() -> Self {
+        let mut environments = BTreeMap::new();
+        environments.insert("dev".to_string(), EnvConfig::default());
+        Self {
+            project_name: "karst_project".to_string(),
+            default_metalake: None,
+            default_catalog: None,
+            default_schema: None,
+            models_dir: "models".to_string(),
+            macros_dir: "macros".to_string(),
+            audits_dir: "audits".to_string(),
+            default_env: "dev".to_string(),
+            environments,
+        }
+    }
+}
+
+/// Parse a `karst.toml` configuration file.
+pub fn parse_karst_toml(source: &str) -> Result<ProjectConfig, String> {
+    let mut cfg = ProjectConfig {
+        environments: BTreeMap::new(),
+        ..ProjectConfig::default()
+    };
+    let mut section = String::new();
+
+    for (line_idx, raw_line) in source.lines().enumerate() {
+        let line = strip_toml_comment(raw_line).trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            section = line[1..line.len() - 1].trim().to_string();
+            if let Some(env_name) = section.strip_prefix("environments.") {
+                cfg.environments.entry(env_name.to_string()).or_default();
+            }
+            continue;
+        }
+        let Some((raw_key, raw_val)) = line.split_once('=') else {
+            return Err(format!(
+                "karst.toml line {}: expected `key = value` or `[section]`",
+                line_idx + 1
+            ));
+        };
+        let key = raw_key.trim();
+        let val = parse_toml_string(raw_val.trim())
+            .map_err(|e| format!("karst.toml line {} (`{key}`): {e}", line_idx + 1))?;
+
+        match section.as_str() {
+            "project" => match key {
+                "name" => cfg.project_name = val,
+                "default_env" => cfg.default_env = val,
+                _ => {}
+            },
+            "defaults" => match key {
+                "metalake" => cfg.default_metalake = Some(val),
+                "catalog" => cfg.default_catalog = Some(val),
+                "schema" => cfg.default_schema = Some(val),
+                _ => {}
+            },
+            "paths" => match key {
+                "models" => cfg.models_dir = val,
+                "macros" => cfg.macros_dir = val,
+                "audits" => cfg.audits_dir = val,
+                _ => {}
+            },
+            s if s.starts_with("environments.") => {
+                let env_name = &s["environments.".len()..];
+                let env_cfg = cfg.environments.entry(env_name.to_string()).or_default();
+                match key {
+                    "virtual_strategy" => env_cfg.virtual_strategy = val,
+                    "doris_profile" => env_cfg.doris_profile = Some(val),
+                    "gravitino_profile" => env_cfg.gravitino_profile = Some(val),
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if cfg.environments.is_empty() {
+        cfg.environments
+            .insert(cfg.default_env.clone(), EnvConfig::default());
+    }
+
+    Ok(cfg)
+}
+
+fn strip_toml_comment(line: &str) -> &str {
+    let mut in_single = false;
+    let mut in_double = false;
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' if in_double => {
+                i += 2;
+                continue;
+            }
+            b'"' if !in_single => in_double = !in_double,
+            b'\'' if !in_double => in_single = !in_single,
+            b'#' if !in_single && !in_double => return &line[..i],
+            _ => {}
+        }
+        i += 1;
+    }
+    line
+}
+
+fn parse_toml_string(raw: &str) -> Result<String, String> {
+    if raw.len() >= 2
+        && ((raw.starts_with('"') && raw.ends_with('"'))
+            || (raw.starts_with('\'') && raw.ends_with('\'')))
+    {
+        Ok(raw[1..raw.len() - 1].to_string())
+    } else if !raw.is_empty() {
+        Ok(raw.to_string())
+    } else {
+        Err("empty value".to_string())
+    }
+}

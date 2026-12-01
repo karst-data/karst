@@ -1,7 +1,9 @@
 use std::env;
 use std::fs;
+use std::path::Path;
 use std::process;
 
+use karst_core::{build_dag, build_dry_run_plan, load_project, validate_project, MacroContext};
 use karst_semantics::{
     classify_hint, extract_file_dependencies, validate_type_for_storage, DataType, HintClass,
     StorageTarget, TimestampTz,
@@ -20,10 +22,22 @@ fn main() {
 
     let subcmd = args[0].as_str();
     let Some(path) = args.get(1) else {
-        eprintln!("error: missing <file> argument for `{subcmd}`");
+        eprintln!("error: missing path argument for `{subcmd}`");
         print_usage();
         process::exit(2);
     };
+
+    match subcmd {
+        "dag" => {
+            cmd_dag(Path::new(path));
+            return;
+        }
+        "plan" => {
+            cmd_plan(Path::new(path), &args[2..]);
+            return;
+        }
+        _ => {}
+    }
 
     let source = match fs::read_to_string(path) {
         Ok(s) => s,
@@ -53,8 +67,134 @@ fn print_usage() {
            karst parse <file>\n  \
            karst fmt   <file>\n  \
            karst deps  <file>\n  \
-           karst check <file>"
+           karst check <file>\n  \
+           karst dag   <project_dir>\n  \
+           karst plan  <project_dir> [--env <env>] [--start <ts>] [--end <ts>] [--json]"
     );
+}
+
+fn cmd_dag(root: &Path) {
+    let project = match load_project(root) {
+        Ok(p) => p,
+        Err(errs) => {
+            for e in errs {
+                eprintln!("{e}");
+            }
+            process::exit(1);
+        }
+    };
+
+    let dag = match build_dag(&project) {
+        Ok(d) => d,
+        Err(errs) => {
+            for e in errs {
+                eprintln!("dag error: {e}");
+            }
+            process::exit(1);
+        }
+    };
+
+    let val_errors = validate_project(&project);
+    for e in &val_errors {
+        eprintln!("validation error: {e}");
+    }
+
+    println!(
+        "Project `{}` ({} model(s), {} macro(s)):",
+        project.config.project_name,
+        project.models.len(),
+        project.macros.len()
+    );
+    for (idx, name) in dag.topo_order.iter().enumerate() {
+        let node = &dag.nodes[name];
+        println!("  {}. {}", idx + 1, name.display_fqn());
+        for up in &node.upstream_models {
+            println!("      <- model: {}", up.display_fqn());
+        }
+        for ext in &node.external_sources {
+            println!("      <- external: {}", ext.display_fqn());
+        }
+    }
+
+    if !val_errors.is_empty() {
+        process::exit(1);
+    }
+}
+
+fn cmd_plan(root: &Path, flags: &[String]) {
+    let project = match load_project(root) {
+        Ok(p) => p,
+        Err(errs) => {
+            for e in errs {
+                eprintln!("{e}");
+            }
+            process::exit(1);
+        }
+    };
+
+    let mut env_name = project.config.default_env.clone();
+    let mut json_output = false;
+    let mut ctx = MacroContext::default_for_env(&env_name, "");
+
+    let mut i = 0;
+    while i < flags.len() {
+        match flags[i].as_str() {
+            "--env" => {
+                if let Some(v) = flags.get(i + 1) {
+                    env_name = v.clone();
+                    ctx.env = env_name.clone();
+                    i += 2;
+                } else {
+                    eprintln!("error: `--env` requires a value");
+                    process::exit(2);
+                }
+            }
+            "--start" => {
+                if let Some(v) = flags.get(i + 1) {
+                    ctx.start_ts = v.clone();
+                    ctx.start_ds = v.chars().take(10).collect();
+                    i += 2;
+                } else {
+                    eprintln!("error: `--start` requires a value");
+                    process::exit(2);
+                }
+            }
+            "--end" => {
+                if let Some(v) = flags.get(i + 1) {
+                    ctx.end_ts = v.clone();
+                    ctx.end_ds = v.chars().take(10).collect();
+                    i += 2;
+                } else {
+                    eprintln!("error: `--end` requires a value");
+                    process::exit(2);
+                }
+            }
+            "--json" => {
+                json_output = true;
+                i += 1;
+            }
+            other => {
+                eprintln!("error: unknown flag `{other}`");
+                process::exit(2);
+            }
+        }
+    }
+
+    match build_dry_run_plan(&project, &env_name, &ctx) {
+        Ok(plan) => {
+            if json_output {
+                println!("{}", plan.to_json());
+            } else {
+                print!("{}", plan.render_summary());
+            }
+        }
+        Err(errs) => {
+            for e in errs {
+                eprintln!("plan error: {e}");
+            }
+            process::exit(1);
+        }
+    }
 }
 
 fn report_diagnostics(path: &str, source: &str, diags: &[Diagnostic]) -> bool {

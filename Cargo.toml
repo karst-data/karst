@@ -3,6 +3,7 @@ resolver = "2"
 members = [
   "crates/karst-syntax",
   "crates/karst-semantics",
+  "crates/karst-core",
   "crates/karst-cli",
 ]
 

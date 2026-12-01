@@ -1,0 +1,164 @@
+//! Project loader walking `karst.toml`, `macros/`, `models/`, and `audits/`.
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use karst_semantics::CanonicalTableRef;
+use karst_syntax::ast::{AuditDef, FileItem, ModelDef};
+use karst_syntax::{parse_file, Severity};
+
+use crate::config::{parse_karst_toml, ProjectConfig};
+use crate::macros::MacroRegistry;
+
+#[derive(Debug, Clone)]
+pub struct LoadedModel {
+    pub path: PathBuf,
+    pub canonical_name: CanonicalTableRef,
+    pub def: ModelDef,
+    pub source: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct LoadedProject {
+    pub root: PathBuf,
+    pub config: ProjectConfig,
+    pub macros: MacroRegistry,
+    pub models: Vec<LoadedModel>,
+    pub audits: Vec<AuditDef>,
+}
+
+/// Load a `karst` project directory into parsed models, macros, and audits.
+pub fn load_project(root: &Path) -> Result<LoadedProject, Vec<String>> {
+    let mut errors = Vec::new();
+
+    let toml_path = root.join("karst.toml");
+    let config = if toml_path.exists() {
+        match fs::read_to_string(&toml_path) {
+            Ok(raw) => match parse_karst_toml(&raw) {
+                Ok(c) => c,
+                Err(err) => {
+                    errors.push(err);
+                    return Err(errors);
+                }
+            },
+            Err(err) => {
+                errors.push(format!("failed to read `{}`: {err}", toml_path.display()));
+                return Err(errors);
+            }
+        }
+    } else {
+        ProjectConfig::default()
+    };
+
+    let mut macros = MacroRegistry::default();
+    let mut models = Vec::new();
+    let mut audits = Vec::new();
+    let mut seen_models = BTreeSet::new();
+
+    let macro_files = collect_sql_files(&root.join(&config.macros_dir), &mut errors);
+    let model_files = collect_sql_files(&root.join(&config.models_dir), &mut errors);
+    let audit_files = collect_sql_files(&root.join(&config.audits_dir), &mut errors);
+
+    for path in macro_files
+        .into_iter()
+        .chain(model_files)
+        .chain(audit_files)
+    {
+        let Ok(source) = fs::read_to_string(&path) else {
+            errors.push(format!("failed to read `{}`", path.display()));
+            continue;
+        };
+        let parsed = parse_file(&source);
+        let display_path = path.display().to_string();
+        for diag in &parsed.diagnostics {
+            if diag.severity == Severity::Error {
+                errors.push(diag.render(&display_path, &source));
+            }
+        }
+
+        for item in parsed.value {
+            match item {
+                FileItem::Macro(m) => {
+                    if let Err(err) = macros.insert(*m) {
+                        errors.push(format!("{}: {err}", path.display()));
+                    }
+                }
+                FileItem::Audit(a) => audits.push(*a),
+                FileItem::Model(m) => {
+                    let Some(canonical_name) = CanonicalTableRef::resolve(
+                        &m.header.name,
+                        config.default_metalake.as_deref(),
+                        config.default_catalog.as_deref(),
+                        config.default_schema.as_deref(),
+                    ) else {
+                        errors.push(format!(
+                            "{}: invalid model name `{}`",
+                            path.display(),
+                            m.header.name.display_name()
+                        ));
+                        continue;
+                    };
+                    if !seen_models.insert(canonical_name.clone()) {
+                        errors.push(format!(
+                            "{}: duplicate model `{}`",
+                            path.display(),
+                            canonical_name.display_fqn()
+                        ));
+                        continue;
+                    }
+                    models.push(LoadedModel {
+                        path: path.clone(),
+                        canonical_name,
+                        def: *m,
+                        source: source.clone(),
+                    });
+                }
+                FileItem::Statement(_) | FileItem::Error(_) => {}
+            }
+        }
+    }
+
+    if errors.is_empty() {
+        Ok(LoadedProject {
+            root: root.to_path_buf(),
+            config,
+            macros,
+            models,
+            audits,
+        })
+    } else {
+        Err(errors)
+    }
+}
+
+fn collect_sql_files(dir: &Path, errors: &mut Vec<String>) -> Vec<PathBuf> {
+    if !dir.exists() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    collect_recursive(dir, &mut out, errors);
+    out.sort();
+    out
+}
+
+fn collect_recursive(dir: &Path, out: &mut Vec<PathBuf>, errors: &mut Vec<String>) {
+    let entries = match fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(err) => {
+            errors.push(format!(
+                "failed to read directory `{}`: {err}",
+                dir.display()
+            ));
+            return;
+        }
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_recursive(&path, out, errors);
+        } else if path.extension().is_some_and(|e| e == "sql") {
+            out.push(path);
+        }
+    }
+}

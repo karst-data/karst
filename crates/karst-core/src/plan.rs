@@ -1,0 +1,895 @@
+//! Dry-run `ExecutionPlan` builder and JSON serializer.
+
+use std::collections::BTreeMap;
+use std::fmt::Write;
+
+use karst_semantics::CanonicalTableRef;
+use karst_syntax::ast::{
+    DorisKeyType, Expr, FileItem, HotTierSpec, HybridWriteMode, ModelKind, Statement, StorageSpec,
+};
+use karst_syntax::format_file;
+use karst_syntax::token::TriviaStore;
+
+use crate::dag::{build_dag, validate_project};
+use crate::fingerprint::{compute_fingerprints, sha256_hex, ModelFingerprints};
+use crate::loader::{LoadedModel, LoadedProject};
+use crate::macros::{expand_query, MacroContext};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WriteSemantics {
+    OverwritePartition,
+    UpsertMoW,
+    AppendMerge,
+    RefreshMtmv,
+    FullReplace,
+    ViewOnly,
+}
+
+impl WriteSemantics {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::OverwritePartition => "overwrite_partition",
+            Self::UpsertMoW => "upsert_mow",
+            Self::AppendMerge => "append_merge",
+            Self::RefreshMtmv => "refresh_mtmv",
+            Self::FullReplace => "full_replace",
+            Self::ViewOnly => "view_only",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PhysicalTarget {
+    pub tier: String,
+    pub storage_kind: String,
+    pub table_fqn: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlannedModel {
+    pub name: String,
+    pub kind: String,
+    pub write_semantics: WriteSemantics,
+    pub fingerprints: ModelFingerprints,
+    pub physical_targets: Vec<PhysicalTarget>,
+    pub upstream_models: Vec<String>,
+    pub external_sources: Vec<String>,
+    pub compute_group: Option<String>,
+    pub expanded_sql: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FullRefreshStep {
+    pub step_id: String,
+    pub model: String,
+    pub physical_table: String,
+    pub write_semantics: WriteSemantics,
+    pub sql: String,
+    pub compute_group: Option<String>,
+    pub depends_on: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IntervalBatchStep {
+    pub step_id: String,
+    pub model: String,
+    pub tier: String,
+    pub physical_table: String,
+    pub write_semantics: WriteSemantics,
+    pub start_ts: String,
+    pub end_ts: String,
+    pub sql: String,
+    pub compute_group: Option<String>,
+    pub depends_on: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PlanStep {
+    CreatePhysicalTable {
+        step_id: String,
+        model: String,
+        tier: String,
+        storage_kind: String,
+        physical_table: String,
+        depends_on: Vec<String>,
+    },
+    RunFullRefresh(Box<FullRefreshStep>),
+    RunIntervalBatch(Box<IntervalBatchStep>),
+    OffloadHotToCold {
+        step_id: String,
+        model: String,
+        hot_table: String,
+        cold_table: String,
+        offload_after: Option<String>,
+        depends_on: Vec<String>,
+    },
+    RefreshMaterializedView {
+        step_id: String,
+        model: String,
+        mv_table: String,
+        refresh_mode: String,
+        depends_on: Vec<String>,
+    },
+    RunAudit {
+        step_id: String,
+        model: String,
+        audit_expr: String,
+        depends_on: Vec<String>,
+    },
+    PromoteEnvironment {
+        step_id: String,
+        env: String,
+        binding_count: usize,
+        depends_on: Vec<String>,
+    },
+}
+
+impl PlanStep {
+    #[must_use]
+    pub fn step_id(&self) -> &str {
+        match self {
+            Self::CreatePhysicalTable { step_id, .. }
+            | Self::OffloadHotToCold { step_id, .. }
+            | Self::RefreshMaterializedView { step_id, .. }
+            | Self::RunAudit { step_id, .. }
+            | Self::PromoteEnvironment { step_id, .. } => step_id,
+            Self::RunFullRefresh(s) => &s.step_id,
+            Self::RunIntervalBatch(s) => &s.step_id,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExecutionPlan {
+    pub plan_id: String,
+    pub env: String,
+    pub topo_order: Vec<String>,
+    pub models: Vec<PlannedModel>,
+    pub steps: Vec<PlanStep>,
+}
+
+impl ExecutionPlan {
+    #[must_use]
+    pub fn render_summary(&self) -> String {
+        let mut out = String::new();
+        let _ = writeln!(out, "ExecutionPlan {} (env: {})", self.plan_id, self.env);
+        let _ = writeln!(out, "Models ({}):", self.models.len());
+        for m in &self.models {
+            let _ = writeln!(
+                out,
+                "  - {} [{}] write={} snapshot={}..",
+                m.name,
+                m.kind,
+                m.write_semantics.as_str(),
+                &m.fingerprints.snapshot_id[..12]
+            );
+            for pt in &m.physical_targets {
+                let _ = writeln!(
+                    out,
+                    "      tier={} ({}) -> {}",
+                    pt.tier, pt.storage_kind, pt.table_fqn
+                );
+            }
+        }
+        let _ = writeln!(out, "Steps ({}):", self.steps.len());
+        for s in &self.steps {
+            let _ = writeln!(out, "  - {}", describe_step(s));
+        }
+        out
+    }
+
+    #[must_use]
+    pub fn to_json(&self) -> String {
+        let mut out = String::new();
+        out.push_str("{\n");
+        let _ = writeln!(out, "  \"plan_id\": \"{}\",", json_escape(&self.plan_id));
+        let _ = writeln!(out, "  \"env\": \"{}\",", json_escape(&self.env));
+
+        out.push_str("  \"topo_order\": [");
+        for (i, m) in self.topo_order.iter().enumerate() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            let _ = write!(out, "\"{}\"", json_escape(m));
+        }
+        out.push_str("],\n");
+
+        out.push_str("  \"models\": [\n");
+        for (i, m) in self.models.iter().enumerate() {
+            if i > 0 {
+                out.push_str(",\n");
+            }
+            write_planned_model_json(m, &mut out);
+        }
+        out.push_str("\n  ],\n");
+
+        out.push_str("  \"steps\": [\n");
+        for (i, s) in self.steps.iter().enumerate() {
+            if i > 0 {
+                out.push_str(",\n");
+            }
+            write_step_json(s, &mut out);
+        }
+        out.push_str("\n  ]\n}");
+        out
+    }
+}
+
+/// Build a dry-run `ExecutionPlan` for `project` targeting `env`.
+pub fn build_dry_run_plan(
+    project: &LoadedProject,
+    env: &str,
+    base_ctx: &MacroContext,
+) -> Result<ExecutionPlan, Vec<String>> {
+    let dag = build_dag(project)?;
+    let val_errors = validate_project(project);
+    if !val_errors.is_empty() {
+        return Err(val_errors);
+    }
+
+    let model_by_name: BTreeMap<&CanonicalTableRef, &LoadedModel> = project
+        .models
+        .iter()
+        .map(|m| (&m.canonical_name, m))
+        .collect();
+
+    let mut data_hashes: BTreeMap<CanonicalTableRef, String> = BTreeMap::new();
+    let mut terminal_step_by_model: BTreeMap<CanonicalTableRef, String> = BTreeMap::new();
+    let mut planned_models = Vec::new();
+    let mut steps = Vec::new();
+    let mut audit_step_ids = Vec::new();
+    let mut step_seq = 0usize;
+
+    let mut next_step_id = |prefix: &str| {
+        step_seq += 1;
+        format!("{prefix}_{step_seq:03}")
+    };
+
+    for name in &dag.topo_order {
+        let model = model_by_name[name];
+        let node = &dag.nodes[name];
+        let model_fqn = name.display_fqn();
+
+        let mut model_ctx = base_ctx.clone();
+        model_ctx.env = env.to_string();
+        model_ctx.this_model = model_fqn.clone();
+
+        let (expanded_query, used_macros) = match &model.def.query {
+            Some(q) => {
+                let (eq, used) = expand_query(q, &project.macros, &model_ctx)?;
+                (Some(eq), used)
+            }
+            None => (None, Vec::new()),
+        };
+
+        let mut upstream_hashes = BTreeMap::new();
+        for up in &node.upstream_models {
+            if let Some(h) = data_hashes.get(up) {
+                upstream_hashes.insert(up.clone(), h.clone());
+            }
+        }
+
+        let fingerprints = compute_fingerprints(
+            model,
+            expanded_query.as_ref(),
+            &used_macros,
+            &project.macros,
+            &upstream_hashes,
+        );
+        data_hashes.insert(name.clone(), fingerprints.data_hash.clone());
+
+        let write_semantics = determine_write_semantics(model);
+        let physical_targets = derive_physical_targets(model, &fingerprints.snapshot_id);
+        let compute_group = extract_compute_group(model);
+        let expanded_sql = expanded_query.as_ref().map(|q| {
+            format_file(
+                &[FileItem::Statement(Statement::Query(Box::new(q.clone())))],
+                &TriviaStore::default(),
+            )
+            .trim()
+            .to_string()
+        });
+
+        let upstream_deps: Vec<String> = node
+            .upstream_models
+            .iter()
+            .filter_map(|u| terminal_step_by_model.get(u).cloned())
+            .collect();
+
+        let mut model_exec_deps = Vec::new();
+        if write_semantics != WriteSemantics::ViewOnly {
+            for pt in &physical_targets {
+                if pt.storage_kind == "external_doris" {
+                    continue;
+                }
+                let create_id = next_step_id("create");
+                steps.push(PlanStep::CreatePhysicalTable {
+                    step_id: create_id.clone(),
+                    model: model_fqn.clone(),
+                    tier: pt.tier.clone(),
+                    storage_kind: pt.storage_kind.clone(),
+                    physical_table: pt.table_fqn.clone(),
+                    depends_on: upstream_deps.clone(),
+                });
+                model_exec_deps.push(create_id);
+            }
+        } else {
+            model_exec_deps.extend(upstream_deps);
+        }
+
+        let sql_text = expanded_sql.clone().unwrap_or_default();
+        let main_step_id = match (&model.def.header.kind, &model.def.header.storage) {
+            (ModelKind::MaterializedView { refresh, .. }, _) => {
+                let id = next_step_id("refresh_mv");
+                let mv_table = physical_targets
+                    .first()
+                    .map(|p| p.table_fqn.clone())
+                    .unwrap_or_else(|| model_fqn.clone());
+                steps.push(PlanStep::RefreshMaterializedView {
+                    step_id: id.clone(),
+                    model: model_fqn.clone(),
+                    mv_table,
+                    refresh_mode: refresh.clone(),
+                    depends_on: model_exec_deps,
+                });
+                Some(id)
+            }
+            (_, Some(StorageSpec::HybridTiered(hyb))) => {
+                let hot_target = &physical_targets[0];
+                let cold_target = &physical_targets[1];
+                let write_id = next_step_id("interval");
+                let write_tier = match hyb.write_mode {
+                    HybridWriteMode::HotFirst | HybridWriteMode::DualWrite => &hot_target.tier,
+                    HybridWriteMode::ColdFirst => &cold_target.tier,
+                };
+                let write_table = match hyb.write_mode {
+                    HybridWriteMode::HotFirst | HybridWriteMode::DualWrite => &hot_target.table_fqn,
+                    HybridWriteMode::ColdFirst => &cold_target.table_fqn,
+                };
+                steps.push(PlanStep::RunIntervalBatch(Box::new(IntervalBatchStep {
+                    step_id: write_id.clone(),
+                    model: model_fqn.clone(),
+                    tier: write_tier.clone(),
+                    physical_table: write_table.clone(),
+                    write_semantics,
+                    start_ts: model_ctx.start_ts.clone(),
+                    end_ts: model_ctx.end_ts.clone(),
+                    sql: sql_text,
+                    compute_group: compute_group.clone(),
+                    depends_on: model_exec_deps,
+                })));
+
+                if matches!(
+                    hyb.write_mode,
+                    HybridWriteMode::HotFirst | HybridWriteMode::DualWrite
+                ) {
+                    let offload_id = next_step_id("offload");
+                    steps.push(PlanStep::OffloadHotToCold {
+                        step_id: offload_id.clone(),
+                        model: model_fqn.clone(),
+                        hot_table: hot_target.table_fqn.clone(),
+                        cold_table: cold_target.table_fqn.clone(),
+                        offload_after: hyb.offload_after.clone(),
+                        depends_on: vec![write_id],
+                    });
+                    Some(offload_id)
+                } else {
+                    Some(write_id)
+                }
+            }
+            (ModelKind::IncrementalByTimeRange { .. }, _) => {
+                let id = next_step_id("interval");
+                let target = physical_targets
+                    .first()
+                    .map(|p| p.table_fqn.clone())
+                    .unwrap_or_else(|| model_fqn.clone());
+                steps.push(PlanStep::RunIntervalBatch(Box::new(IntervalBatchStep {
+                    step_id: id.clone(),
+                    model: model_fqn.clone(),
+                    tier: "primary".to_string(),
+                    physical_table: target,
+                    write_semantics,
+                    start_ts: model_ctx.start_ts.clone(),
+                    end_ts: model_ctx.end_ts.clone(),
+                    sql: sql_text,
+                    compute_group: compute_group.clone(),
+                    depends_on: model_exec_deps,
+                })));
+                Some(id)
+            }
+            (
+                ModelKind::Full
+                | ModelKind::IncrementalByUniqueKey { .. }
+                | ModelKind::ScdType2 { .. },
+                _,
+            ) => {
+                let id = next_step_id("refresh");
+                let target = physical_targets
+                    .first()
+                    .map(|p| p.table_fqn.clone())
+                    .unwrap_or_else(|| model_fqn.clone());
+                steps.push(PlanStep::RunFullRefresh(Box::new(FullRefreshStep {
+                    step_id: id.clone(),
+                    model: model_fqn.clone(),
+                    physical_table: target,
+                    write_semantics,
+                    sql: sql_text,
+                    compute_group: compute_group.clone(),
+                    depends_on: model_exec_deps,
+                })));
+                Some(id)
+            }
+            (ModelKind::View | ModelKind::Seed | ModelKind::External, _) => {
+                model_exec_deps.last().cloned()
+            }
+        };
+
+        let mut model_terminal = main_step_id.clone();
+        for audit_expr in &model.def.header.audits {
+            let audit_id = next_step_id("audit");
+            let rendered_audit = format_expr_inline(audit_expr);
+            steps.push(PlanStep::RunAudit {
+                step_id: audit_id.clone(),
+                model: model_fqn.clone(),
+                audit_expr: rendered_audit,
+                depends_on: main_step_id.iter().cloned().collect(),
+            });
+            audit_step_ids.push(audit_id.clone());
+            model_terminal = Some(audit_id);
+        }
+
+        if let Some(term) = model_terminal {
+            terminal_step_by_model.insert(name.clone(), term);
+        }
+
+        planned_models.push(PlannedModel {
+            name: model_fqn,
+            kind: model_kind_label(&model.def.header.kind).to_string(),
+            write_semantics,
+            fingerprints,
+            physical_targets,
+            upstream_models: node
+                .upstream_models
+                .iter()
+                .map(CanonicalTableRef::display_fqn)
+                .collect(),
+            external_sources: node
+                .external_sources
+                .iter()
+                .map(CanonicalTableRef::display_fqn)
+                .collect(),
+            compute_group,
+            expanded_sql,
+        });
+    }
+
+    let mut promote_deps: Vec<String> = terminal_step_by_model.values().cloned().collect();
+    for a_id in audit_step_ids {
+        if !promote_deps.contains(&a_id) {
+            promote_deps.push(a_id);
+        }
+    }
+    let promote_id = next_step_id("promote");
+    steps.push(PlanStep::PromoteEnvironment {
+        step_id: promote_id,
+        env: env.to_string(),
+        binding_count: planned_models.len(),
+        depends_on: promote_deps,
+    });
+
+    let mut plan_seed = format!("env:{env}");
+    for m in &planned_models {
+        let _ = write!(plan_seed, "|{}:{}", m.name, m.fingerprints.snapshot_id);
+    }
+    let plan_id = format!("plan_{}", &sha256_hex(plan_seed.as_bytes())[..12]);
+
+    Ok(ExecutionPlan {
+        plan_id,
+        env: env.to_string(),
+        topo_order: dag
+            .topo_order
+            .iter()
+            .map(CanonicalTableRef::display_fqn)
+            .collect(),
+        models: planned_models,
+        steps,
+    })
+}
+
+fn determine_write_semantics(model: &LoadedModel) -> WriteSemantics {
+    match &model.def.header.kind {
+        ModelKind::View | ModelKind::External => WriteSemantics::ViewOnly,
+        ModelKind::Full | ModelKind::Seed => WriteSemantics::FullReplace,
+        ModelKind::MaterializedView { .. } => WriteSemantics::RefreshMtmv,
+        ModelKind::IncrementalByUniqueKey { .. } | ModelKind::ScdType2 { .. } => {
+            WriteSemantics::UpsertMoW
+        }
+        ModelKind::IncrementalByTimeRange { .. } => {
+            if let Some(StorageSpec::Doris(d)) = &model.def.header.storage {
+                if let Some(km) = &d.key_model {
+                    return match km.key_type {
+                        DorisKeyType::Aggregate => WriteSemantics::AppendMerge,
+                        DorisKeyType::Unique => WriteSemantics::UpsertMoW,
+                        DorisKeyType::Duplicate => WriteSemantics::OverwritePartition,
+                    };
+                }
+            }
+            WriteSemantics::OverwritePartition
+        }
+    }
+}
+
+fn derive_physical_targets(model: &LoadedModel, snapshot_id: &str) -> Vec<PhysicalTarget> {
+    let short = &snapshot_id[..8];
+    let c = &model.canonical_name;
+    let prefix = match (&c.metalake, &c.catalog, &c.schema) {
+        (Some(ml), Some(cat), Some(sch)) => format!("{ml}.{cat}.mesh__{sch}"),
+        (None, Some(cat), Some(sch)) => format!("{cat}.mesh__{sch}"),
+        (_, _, Some(sch)) => format!("mesh__{sch}"),
+        _ => "mesh__default".to_string(),
+    };
+    let base = format!("{prefix}.{}", c.table);
+
+    match &model.def.header.storage {
+        Some(StorageSpec::Doris(_)) => vec![PhysicalTarget {
+            tier: "primary".to_string(),
+            storage_kind: "doris_internal".to_string(),
+            table_fqn: format!("{base}__{short}"),
+        }],
+        Some(StorageSpec::Iceberg(ice)) => {
+            let cat = ice
+                .catalog
+                .as_ref()
+                .map(|id| id.value.as_str())
+                .or(c.catalog.as_deref())
+                .unwrap_or("lakehouse");
+            let sch = c.schema.as_deref().unwrap_or("default");
+            vec![PhysicalTarget {
+                tier: "primary".to_string(),
+                storage_kind: "iceberg".to_string(),
+                table_fqn: format!("{cat}.mesh__{sch}.{}__{short}", c.table),
+            }]
+        }
+        Some(StorageSpec::HybridTiered(hyb)) => {
+            let hot_target = match &hyb.hot {
+                HotTierSpec::Managed(_) => PhysicalTarget {
+                    tier: "hot".to_string(),
+                    storage_kind: "doris_internal".to_string(),
+                    table_fqn: format!(
+                        "internal.mesh__{}.{}__{short}_hot",
+                        c.schema.as_deref().unwrap_or("default"),
+                        c.table
+                    ),
+                },
+                HotTierSpec::External { table } => PhysicalTarget {
+                    tier: "hot".to_string(),
+                    storage_kind: "external_doris".to_string(),
+                    table_fqn: table.display_name(),
+                },
+            };
+            let cold_cat = hyb
+                .cold
+                .catalog
+                .as_ref()
+                .map(|id| id.value.as_str())
+                .unwrap_or("lakehouse");
+            let cold_target = PhysicalTarget {
+                tier: "cold".to_string(),
+                storage_kind: "iceberg".to_string(),
+                table_fqn: format!(
+                    "{cold_cat}.mesh__{}.{}__{short}_cold",
+                    c.schema.as_deref().unwrap_or("default"),
+                    c.table
+                ),
+            };
+            vec![hot_target, cold_target]
+        }
+        None => Vec::new(),
+    }
+}
+
+fn extract_compute_group(model: &LoadedModel) -> Option<String> {
+    for (k, v) in &model.def.header.session {
+        if k.value.eq_ignore_ascii_case("compute_group")
+            || k.value.eq_ignore_ascii_case("workload_group")
+        {
+            return match v {
+                Expr::String(s) | Expr::Number(s) => Some(s.clone()),
+                Expr::Ident(id) => Some(id.value.clone()),
+                _ => None,
+            };
+        }
+    }
+    None
+}
+
+const fn model_kind_label(kind: &ModelKind) -> &'static str {
+    match kind {
+        ModelKind::View => "VIEW",
+        ModelKind::Full => "FULL",
+        ModelKind::IncrementalByTimeRange { .. } => "INCREMENTAL_BY_TIME_RANGE",
+        ModelKind::IncrementalByUniqueKey { .. } => "INCREMENTAL_BY_UNIQUE_KEY",
+        ModelKind::MaterializedView { .. } => "MATERIALIZED_VIEW",
+        ModelKind::ScdType2 { .. } => "SCD_TYPE_2",
+        ModelKind::Seed => "SEED",
+        ModelKind::External => "EXTERNAL",
+    }
+}
+
+fn format_expr_inline(expr: &Expr) -> String {
+    match expr {
+        Expr::Function { name, args, .. } => {
+            let rendered_args: Vec<String> = args.iter().map(format_expr_inline).collect();
+            format!("{}({})", name.display_name(), rendered_args.join(", "))
+        }
+        Expr::Ident(id) => id.value.clone(),
+        Expr::CompoundIdent(parts) => parts
+            .iter()
+            .map(|p| p.value.as_str())
+            .collect::<Vec<_>>()
+            .join("."),
+        Expr::String(s) => format!("'{s}'"),
+        Expr::Number(n) => n.clone(),
+        _ => format!("{expr:?}"),
+    }
+}
+
+fn describe_step(step: &PlanStep) -> String {
+    match step {
+        PlanStep::CreatePhysicalTable {
+            step_id,
+            model,
+            tier,
+            storage_kind,
+            physical_table,
+            ..
+        } => format!("{step_id}: CREATE {storage_kind} [{tier}] {physical_table} (for {model})"),
+        PlanStep::RunFullRefresh(s) => {
+            format!(
+                "{}: FULL_REFRESH {} -> {} ({})",
+                s.step_id,
+                s.model,
+                s.physical_table,
+                s.write_semantics.as_str()
+            )
+        }
+        PlanStep::RunIntervalBatch(s) => {
+            format!(
+                "{}: INTERVAL_BATCH [{tier}] {model} [{start} .. {end}) -> {tbl} ({sem})",
+                s.step_id,
+                tier = s.tier,
+                model = s.model,
+                start = s.start_ts,
+                end = s.end_ts,
+                tbl = s.physical_table,
+                sem = s.write_semantics.as_str()
+            )
+        }
+        PlanStep::OffloadHotToCold {
+            step_id,
+            model,
+            hot_table,
+            cold_table,
+            offload_after,
+            ..
+        } => format!(
+            "{step_id}: OFFLOAD {model} ({hot_table} -> {cold_table}, after={})",
+            offload_after.as_deref().unwrap_or("default")
+        ),
+        PlanStep::RefreshMaterializedView {
+            step_id,
+            model,
+            mv_table,
+            refresh_mode,
+            ..
+        } => format!("{step_id}: REFRESH_MV {model} ({mv_table}, mode={refresh_mode})"),
+        PlanStep::RunAudit {
+            step_id,
+            model,
+            audit_expr,
+            ..
+        } => format!("{step_id}: AUDIT {model} :: {audit_expr}"),
+        PlanStep::PromoteEnvironment {
+            step_id,
+            env,
+            binding_count,
+            ..
+        } => format!("{step_id}: PROMOTE env={env} ({binding_count} binding(s))"),
+    }
+}
+
+fn write_planned_model_json(m: &PlannedModel, out: &mut String) {
+    out.push_str("    {\n");
+    let _ = writeln!(out, "      \"name\": \"{}\",", json_escape(&m.name));
+    let _ = writeln!(out, "      \"kind\": \"{}\",", json_escape(&m.kind));
+    let _ = writeln!(
+        out,
+        "      \"write_semantics\": \"{}\",",
+        m.write_semantics.as_str()
+    );
+    let _ = writeln!(
+        out,
+        "      \"snapshot_id\": \"{}\",",
+        json_escape(&m.fingerprints.snapshot_id)
+    );
+    let _ = writeln!(
+        out,
+        "      \"data_hash\": \"{}\",",
+        json_escape(&m.fingerprints.data_hash)
+    );
+    let _ = writeln!(
+        out,
+        "      \"physical_hash\": \"{}\",",
+        json_escape(&m.fingerprints.physical_hash)
+    );
+    let _ = writeln!(
+        out,
+        "      \"meta_hash\": \"{}\",",
+        json_escape(&m.fingerprints.meta_hash)
+    );
+    match &m.compute_group {
+        Some(cg) => {
+            let _ = writeln!(out, "      \"compute_group\": \"{}\",", json_escape(cg));
+        }
+        None => {
+            out.push_str("      \"compute_group\": null,\n");
+        }
+    }
+    out.push_str("      \"physical_targets\": [");
+    for (i, pt) in m.physical_targets.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        let _ = write!(
+            out,
+            "{{\"tier\": \"{}\", \"storage_kind\": \"{}\", \"table_fqn\": \"{}\"}}",
+            json_escape(&pt.tier),
+            json_escape(&pt.storage_kind),
+            json_escape(&pt.table_fqn)
+        );
+    }
+    out.push_str("]\n    }");
+}
+
+fn write_step_json(step: &PlanStep, out: &mut String) {
+    out.push_str("    {");
+    match step {
+        PlanStep::CreatePhysicalTable {
+            step_id,
+            model,
+            tier,
+            storage_kind,
+            physical_table,
+            depends_on,
+        } => {
+            let _ = write!(
+                out,
+                "\"step_id\": \"{}\", \"type\": \"CreatePhysicalTable\", \"model\": \"{}\", \"tier\": \"{}\", \"storage_kind\": \"{}\", \"physical_table\": \"{}\", \"depends_on\": {}",
+                json_escape(step_id),
+                json_escape(model),
+                json_escape(tier),
+                json_escape(storage_kind),
+                json_escape(physical_table),
+                json_str_array(depends_on)
+            );
+        }
+        PlanStep::RunFullRefresh(s) => {
+            let _ = write!(
+                out,
+                "\"step_id\": \"{}\", \"type\": \"RunFullRefresh\", \"model\": \"{}\", \"physical_table\": \"{}\", \"write_semantics\": \"{}\", \"depends_on\": {}",
+                json_escape(&s.step_id),
+                json_escape(&s.model),
+                json_escape(&s.physical_table),
+                s.write_semantics.as_str(),
+                json_str_array(&s.depends_on)
+            );
+        }
+        PlanStep::RunIntervalBatch(s) => {
+            let _ = write!(
+                out,
+                "\"step_id\": \"{}\", \"type\": \"RunIntervalBatch\", \"model\": \"{}\", \"tier\": \"{}\", \"physical_table\": \"{}\", \"write_semantics\": \"{}\", \"start_ts\": \"{}\", \"end_ts\": \"{}\", \"depends_on\": {}",
+                json_escape(&s.step_id),
+                json_escape(&s.model),
+                json_escape(&s.tier),
+                json_escape(&s.physical_table),
+                s.write_semantics.as_str(),
+                json_escape(&s.start_ts),
+                json_escape(&s.end_ts),
+                json_str_array(&s.depends_on)
+            );
+        }
+        PlanStep::OffloadHotToCold {
+            step_id,
+            model,
+            hot_table,
+            cold_table,
+            offload_after,
+            depends_on,
+        } => {
+            let off = offload_after
+                .as_deref()
+                .map(|v| format!("\"{}\"", json_escape(v)))
+                .unwrap_or_else(|| "null".to_string());
+            let _ = write!(
+                out,
+                "\"step_id\": \"{}\", \"type\": \"OffloadHotToCold\", \"model\": \"{}\", \"hot_table\": \"{}\", \"cold_table\": \"{}\", \"offload_after\": {off}, \"depends_on\": {}",
+                json_escape(step_id),
+                json_escape(model),
+                json_escape(hot_table),
+                json_escape(cold_table),
+                json_str_array(depends_on)
+            );
+        }
+        PlanStep::RefreshMaterializedView {
+            step_id,
+            model,
+            mv_table,
+            refresh_mode,
+            depends_on,
+        } => {
+            let _ = write!(
+                out,
+                "\"step_id\": \"{}\", \"type\": \"RefreshMaterializedView\", \"model\": \"{}\", \"mv_table\": \"{}\", \"refresh_mode\": \"{}\", \"depends_on\": {}",
+                json_escape(step_id),
+                json_escape(model),
+                json_escape(mv_table),
+                json_escape(refresh_mode),
+                json_str_array(depends_on)
+            );
+        }
+        PlanStep::RunAudit {
+            step_id,
+            model,
+            audit_expr,
+            depends_on,
+        } => {
+            let _ = write!(
+                out,
+                "\"step_id\": \"{}\", \"type\": \"RunAudit\", \"model\": \"{}\", \"audit_expr\": \"{}\", \"depends_on\": {}",
+                json_escape(step_id),
+                json_escape(model),
+                json_escape(audit_expr),
+                json_str_array(depends_on)
+            );
+        }
+        PlanStep::PromoteEnvironment {
+            step_id,
+            env,
+            binding_count,
+            depends_on,
+        } => {
+            let _ = write!(
+                out,
+                "\"step_id\": \"{}\", \"type\": \"PromoteEnvironment\", \"env\": \"{}\", \"binding_count\": {binding_count}, \"depends_on\": {}",
+                json_escape(step_id),
+                json_escape(env),
+                json_str_array(depends_on)
+            );
+        }
+    }
+    out.push('}');
+}
+
+fn json_str_array(items: &[String]) -> String {
+    let inner: Vec<String> = items
+        .iter()
+        .map(|s| format!("\"{}\"", json_escape(s)))
+        .collect();
+    format!("[{}]", inner.join(", "))
+}
+
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    out
+}

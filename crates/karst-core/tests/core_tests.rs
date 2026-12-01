@@ -1,0 +1,381 @@
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+use karst_core::{
+    build_dag, build_dry_run_plan, compute_fingerprints, expand_query, load_project, sha256_hex,
+    validate_project, LoadedModel, LoadedProject, MacroContext, MacroRegistry, PlanStep,
+    ProjectConfig, WriteSemantics,
+};
+use karst_semantics::CanonicalTableRef;
+use karst_syntax::ast::FileItem;
+use karst_syntax::{parse_file, parse_query};
+
+fn make_loaded_model(sql: &str, default_catalog: Option<&str>) -> LoadedModel {
+    let parsed = parse_file(sql);
+    assert!(
+        parsed.diagnostics.is_empty(),
+        "unexpected parse diagnostics: {:?}",
+        parsed.diagnostics
+    );
+    let FileItem::Model(def) = parsed.value.into_iter().next().expect("expected model") else {
+        panic!("expected FileItem::Model");
+    };
+    let canonical_name =
+        CanonicalTableRef::resolve(&def.header.name, Some("ml"), default_catalog, None).unwrap();
+    LoadedModel {
+        path: PathBuf::from("inline.sql"),
+        canonical_name,
+        def: *def,
+        source: sql.to_string(),
+    }
+}
+
+#[test]
+fn sha256_matches_nist_abc_vector() {
+    assert_eq!(
+        sha256_hex(b"abc"),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+}
+
+#[test]
+fn plans_lakehouse_example_end_to_end() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/lakehouse");
+    let project = load_project(&root).expect("example lakehouse should load cleanly");
+    assert_eq!(project.config.project_name, "lakehouse");
+    assert_eq!(project.models.len(), 3);
+    assert_eq!(project.macros.len(), 1);
+
+    let ctx = MacroContext::default_for_env("prod", "");
+    let plan = build_dry_run_plan(&project, "prod", &ctx).expect("dry run plan should succeed");
+
+    // Topological order: silver_orders must appear before orders_daily_mv
+    let silver_idx = plan
+        .topo_order
+        .iter()
+        .position(|n| n.ends_with("lakehouse.silver.orders"))
+        .expect("silver_orders in topo_order");
+    let mv_idx = plan
+        .topo_order
+        .iter()
+        .position(|n| n.ends_with("internal.gold.orders_daily_mv"))
+        .expect("orders_daily_mv in topo_order");
+    assert!(silver_idx < mv_idx);
+
+    // Macro @safe_div expanded inside silver_orders
+    let silver_model = plan
+        .models
+        .iter()
+        .find(|m| m.name.ends_with("lakehouse.silver.orders"))
+        .unwrap();
+    let expanded_sql = silver_model.expanded_sql.as_deref().unwrap();
+    assert!(expanded_sql.contains("CASE WHEN item_count = 0 OR item_count IS NULL"));
+    assert!(!expanded_sql.contains("@safe_div"));
+    assert!(!expanded_sql.contains("@start_ts"));
+    assert_eq!(silver_model.compute_group.as_deref(), Some("etl_cg"));
+
+    // Expected step types: OffloadHotToCold, RefreshMaterializedView, RunAudit before PromoteEnvironment
+    assert!(plan
+        .steps
+        .iter()
+        .any(|s| matches!(s, PlanStep::OffloadHotToCold { .. })));
+    assert!(plan
+        .steps
+        .iter()
+        .any(|s| matches!(s, PlanStep::RefreshMaterializedView { .. })));
+
+    let last_audit = plan
+        .steps
+        .iter()
+        .rposition(|s| matches!(s, PlanStep::RunAudit { .. }))
+        .expect("expected RunAudit step");
+    let promote_pos = plan
+        .steps
+        .iter()
+        .position(|s| matches!(s, PlanStep::PromoteEnvironment { .. }))
+        .expect("expected PromoteEnvironment step");
+    assert!(last_audit < promote_pos);
+
+    let json = plan.to_json();
+    assert!(json.contains("\"plan_id\":"));
+    assert!(json.contains("\"topo_order\":"));
+    assert!(json.contains("\"steps\":"));
+}
+
+#[test]
+fn execution_only_hint_leaves_data_hash_and_snapshot_unchanged() {
+    let base_sql = r#"
+MODEL (name lakehouse.silver.m, kind FULL, storage ICEBERG (partition_by (days(ts))));
+SELECT /*+ SET_VAR(exec_mem_limit = '4G') */ id, ts FROM raw.t;
+"#;
+    let tuned_sql = r#"
+MODEL (name lakehouse.silver.m, kind FULL, storage ICEBERG (partition_by (days(ts))));
+SELECT /*+ SET_VAR(exec_mem_limit = '16G'), BROADCAST */ id, ts FROM raw.t;
+"#;
+    let semantic_sql = r#"
+MODEL (name lakehouse.silver.m, kind FULL, storage ICEBERG (partition_by (days(ts))));
+SELECT /*+ SET_VAR(time_zone = 'UTC') */ id, ts FROM raw.t;
+"#;
+
+    let m_base = make_loaded_model(base_sql, Some("lakehouse"));
+    let m_tuned = make_loaded_model(tuned_sql, Some("lakehouse"));
+    let m_sem = make_loaded_model(semantic_sql, Some("lakehouse"));
+
+    let regs = MacroRegistry::default();
+    let up = BTreeMap::new();
+
+    let fp_base = compute_fingerprints(&m_base, m_base.def.query.as_ref(), &[], &regs, &up);
+    let fp_tuned = compute_fingerprints(&m_tuned, m_tuned.def.query.as_ref(), &[], &regs, &up);
+    let fp_sem = compute_fingerprints(&m_sem, m_sem.def.query.as_ref(), &[], &regs, &up);
+
+    assert_eq!(fp_base.data_hash, fp_tuned.data_hash);
+    assert_eq!(fp_base.snapshot_id, fp_tuned.snapshot_id);
+    assert_ne!(fp_base.meta_hash, fp_tuned.meta_hash);
+
+    assert_ne!(fp_base.data_hash, fp_sem.data_hash);
+    assert_ne!(fp_base.snapshot_id, fp_sem.snapshot_id);
+}
+
+#[test]
+fn transitive_upstream_hash_propagates_downstream() {
+    let m_up_v1 = make_loaded_model(
+        "MODEL (name lakehouse.bronze.up, kind FULL); SELECT 1 AS id;",
+        Some("lakehouse"),
+    );
+    let m_up_v2 = make_loaded_model(
+        "MODEL (name lakehouse.bronze.up, kind FULL); SELECT 2 AS id;",
+        Some("lakehouse"),
+    );
+    let m_down = make_loaded_model(
+        "MODEL (name lakehouse.silver.down, kind FULL); SELECT id FROM lakehouse.bronze.up;",
+        Some("lakehouse"),
+    );
+
+    let regs = MacroRegistry::default();
+    let fp_up1 = compute_fingerprints(
+        &m_up_v1,
+        m_up_v1.def.query.as_ref(),
+        &[],
+        &regs,
+        &BTreeMap::new(),
+    );
+    let fp_up2 = compute_fingerprints(
+        &m_up_v2,
+        m_up_v2.def.query.as_ref(),
+        &[],
+        &regs,
+        &BTreeMap::new(),
+    );
+
+    let mut map1 = BTreeMap::new();
+    map1.insert(m_up_v1.canonical_name.clone(), fp_up1.data_hash);
+    let mut map2 = BTreeMap::new();
+    map2.insert(m_up_v2.canonical_name.clone(), fp_up2.data_hash);
+
+    let fp_down1 = compute_fingerprints(&m_down, m_down.def.query.as_ref(), &[], &regs, &map1);
+    let fp_down2 = compute_fingerprints(&m_down, m_down.def.query.as_ref(), &[], &regs, &map2);
+
+    assert_ne!(fp_down1.data_hash, fp_down2.data_hash);
+    assert_ne!(fp_down1.snapshot_id, fp_down2.snapshot_id);
+}
+
+#[test]
+fn conditional_if_macro_expands_by_environment() {
+    let q = parse_query("SELECT @if(@env = 'prod', 100, 10) AS sample_pct FROM raw.events;")
+        .value
+        .unwrap();
+    let regs = MacroRegistry::default();
+
+    let (prod_q, _) = expand_query(&q, &regs, &MacroContext::default_for_env("prod", "m")).unwrap();
+    let (dev_q, _) = expand_query(&q, &regs, &MacroContext::default_for_env("dev", "m")).unwrap();
+
+    assert_ne!(prod_q, dev_q);
+}
+
+#[test]
+fn detects_dependency_cycles() {
+    let a = make_loaded_model(
+        "MODEL (name lakehouse.s.a, kind VIEW); SELECT * FROM lakehouse.s.b;",
+        Some("lakehouse"),
+    );
+    let b = make_loaded_model(
+        "MODEL (name lakehouse.s.b, kind VIEW); SELECT * FROM lakehouse.s.a;",
+        Some("lakehouse"),
+    );
+    let config = ProjectConfig {
+        default_metalake: Some("ml".to_string()),
+        default_catalog: Some("lakehouse".to_string()),
+        ..ProjectConfig::default()
+    };
+    let project = LoadedProject {
+        root: PathBuf::from("."),
+        config,
+        macros: MacroRegistry::default(),
+        models: vec![a, b],
+        audits: Vec::new(),
+    };
+    let err = build_dag(&project).unwrap_err();
+    assert!(err[0].contains("cycle"));
+}
+
+#[test]
+fn validates_iceberg_overwrite_alignment_and_hybrid_retention() {
+    let unsafe_iceberg = make_loaded_model(
+        r#"
+MODEL (
+  name lakehouse.s.bad_ice,
+  kind INCREMENTAL_BY_TIME_RANGE (time_column ts, batch_size 1 HOUR),
+  storage ICEBERG (partition_by (days(ts)))
+);
+SELECT ts FROM raw.t;
+"#,
+        Some("lakehouse"),
+    );
+    let safe_iceberg = make_loaded_model(
+        r#"
+MODEL (
+  name lakehouse.s.good_ice,
+  kind INCREMENTAL_BY_TIME_RANGE (time_column ts, batch_size 1 DAY),
+  storage ICEBERG (partition_by (days(ts)))
+);
+SELECT ts FROM raw.t;
+"#,
+        Some("lakehouse"),
+    );
+    let safe_hybrid = make_loaded_model(
+        r#"
+MODEL (
+  name lakehouse.s.good_hyb,
+  kind INCREMENTAL_BY_TIME_RANGE (time_column ts, batch_size 1 HOUR),
+  storage HYBRID_TIERED (
+    watermark_column ts,
+    write_mode HOT_FIRST,
+    offload_after 1 DAY,
+    retain_hot 30 DAYS,
+    hot DORIS (key DUPLICATE (ts), distributed_by HASH(ts) BUCKETS AUTO),
+    cold ICEBERG (partition_by (days(ts)))
+  )
+);
+SELECT ts FROM raw.t;
+"#,
+        Some("lakehouse"),
+    );
+    let bad_retention_hybrid = make_loaded_model(
+        r#"
+MODEL (
+  name lakehouse.s.bad_ret,
+  kind INCREMENTAL_BY_TIME_RANGE (time_column ts, batch_size 1 HOUR),
+  storage HYBRID_TIERED (
+    watermark_column ts,
+    write_mode HOT_FIRST,
+    offload_after 1 DAY,
+    retain_hot 12 HOURS,
+    hot DORIS (key DUPLICATE (ts), distributed_by HASH(ts) BUCKETS AUTO),
+    cold ICEBERG (partition_by (days(ts)))
+  )
+);
+SELECT ts FROM raw.t;
+"#,
+        Some("lakehouse"),
+    );
+
+    let p_bad = LoadedProject {
+        root: PathBuf::from("."),
+        config: ProjectConfig::default(),
+        macros: MacroRegistry::default(),
+        models: vec![unsafe_iceberg],
+        audits: Vec::new(),
+    };
+    assert!(!validate_project(&p_bad).is_empty());
+
+    let p_good = LoadedProject {
+        root: PathBuf::from("."),
+        config: ProjectConfig::default(),
+        macros: MacroRegistry::default(),
+        models: vec![safe_iceberg, safe_hybrid],
+        audits: Vec::new(),
+    };
+    assert!(validate_project(&p_good).is_empty());
+
+    let p_ret = LoadedProject {
+        root: PathBuf::from("."),
+        config: ProjectConfig::default(),
+        macros: MacroRegistry::default(),
+        models: vec![bad_retention_hybrid],
+        audits: Vec::new(),
+    };
+    assert!(!validate_project(&p_ret).is_empty());
+}
+
+#[test]
+fn validates_colocate_with_bucket_and_key_consistency() {
+    let m1 = make_loaded_model(
+        r#"
+MODEL (
+  name internal.gold.a,
+  kind FULL,
+  storage DORIS (
+    key DUPLICATE (user_id),
+    distributed_by HASH(user_id) BUCKETS 16,
+    colocate_with 'grp_user'
+  )
+);
+SELECT 1 AS user_id;
+"#,
+        Some("internal"),
+    );
+    let m2 = make_loaded_model(
+        r#"
+MODEL (
+  name internal.gold.b,
+  kind FULL,
+  storage DORIS (
+    key DUPLICATE (user_id),
+    distributed_by HASH(user_id) BUCKETS 32,
+    colocate_with 'grp_user'
+  )
+);
+SELECT 1 AS user_id;
+"#,
+        Some("internal"),
+    );
+
+    let project = LoadedProject {
+        root: PathBuf::from("."),
+        config: ProjectConfig::default(),
+        macros: MacroRegistry::default(),
+        models: vec![m1, m2],
+        audits: Vec::new(),
+    };
+    let errs = validate_project(&project);
+    assert_eq!(errs.len(), 1);
+    assert!(errs[0].contains("grp_user"));
+}
+
+#[test]
+fn aggregate_key_incremental_uses_append_merge_write_semantics() {
+    let agg = make_loaded_model(
+        r#"
+MODEL (
+  name internal.gold.metrics_agg,
+  kind INCREMENTAL_BY_TIME_RANGE (time_column dt, batch_size 1 DAY),
+  storage DORIS (
+    key AGGREGATE (dt, user_id),
+    distributed_by HASH(user_id) BUCKETS AUTO
+  )
+);
+SELECT dt, user_id, SUM(cnt) AS cnt FROM raw.events GROUP BY dt, user_id;
+"#,
+        Some("internal"),
+    );
+    let project = LoadedProject {
+        root: PathBuf::from("."),
+        config: ProjectConfig::default(),
+        macros: MacroRegistry::default(),
+        models: vec![agg],
+        audits: Vec::new(),
+    };
+    let plan =
+        build_dry_run_plan(&project, "dev", &MacroContext::default_for_env("dev", "")).unwrap();
+    assert_eq!(plan.models[0].write_semantics, WriteSemantics::AppendMerge);
+}

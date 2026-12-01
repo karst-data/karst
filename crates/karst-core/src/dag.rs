@@ -1,0 +1,340 @@
+//! Topological DAG builder and compile-time safety guards.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use karst_semantics::{extract_query_dependencies, CanonicalTableRef};
+use karst_syntax::ast::{
+    DorisBuckets, DorisDistribution, DorisStorageSpec, Expr, HotTierSpec, HybridWriteMode,
+    ModelKind, StorageSpec,
+};
+
+use crate::loader::{LoadedModel, LoadedProject};
+
+#[derive(Debug, Clone)]
+pub struct ModelNode {
+    pub name: CanonicalTableRef,
+    pub upstream_models: Vec<CanonicalTableRef>,
+    pub external_sources: Vec<CanonicalTableRef>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ProjectDag {
+    pub topo_order: Vec<CanonicalTableRef>,
+    pub nodes: BTreeMap<CanonicalTableRef, ModelNode>,
+}
+
+/// Build a deterministic topological DAG over all models in `project`.
+pub fn build_dag(project: &LoadedProject) -> Result<ProjectDag, Vec<String>> {
+    let model_set: BTreeSet<CanonicalTableRef> = project
+        .models
+        .iter()
+        .map(|m| m.canonical_name.clone())
+        .collect();
+
+    let mut nodes = BTreeMap::new();
+    let mut in_degree: BTreeMap<CanonicalTableRef, usize> = BTreeMap::new();
+    let mut dependents: BTreeMap<CanonicalTableRef, Vec<CanonicalTableRef>> = BTreeMap::new();
+
+    for model in &project.models {
+        let mut upstream_models = BTreeSet::new();
+        let mut external_sources = BTreeSet::new();
+
+        if let Some(q) = &model.def.query {
+            for dep in extract_query_dependencies(q) {
+                if let Some(resolved) = CanonicalTableRef::resolve(
+                    &dep,
+                    project.config.default_metalake.as_deref(),
+                    project.config.default_catalog.as_deref(),
+                    project.config.default_schema.as_deref(),
+                ) {
+                    if resolved == model.canonical_name {
+                        continue;
+                    }
+                    if model_set.contains(&resolved) {
+                        upstream_models.insert(resolved);
+                    } else {
+                        external_sources.insert(resolved);
+                    }
+                }
+            }
+        }
+
+        if let Some(StorageSpec::HybridTiered(hyb)) = &model.def.header.storage {
+            if let HotTierSpec::External { table } = &hyb.hot {
+                if let Some(resolved) = CanonicalTableRef::resolve(
+                    table,
+                    project.config.default_metalake.as_deref(),
+                    project.config.default_catalog.as_deref(),
+                    project.config.default_schema.as_deref(),
+                ) {
+                    if model_set.contains(&resolved) {
+                        upstream_models.insert(resolved);
+                    } else {
+                        external_sources.insert(resolved);
+                    }
+                }
+            }
+        }
+
+        in_degree.insert(model.canonical_name.clone(), upstream_models.len());
+        for up in &upstream_models {
+            dependents
+                .entry(up.clone())
+                .or_default()
+                .push(model.canonical_name.clone());
+        }
+
+        nodes.insert(
+            model.canonical_name.clone(),
+            ModelNode {
+                name: model.canonical_name.clone(),
+                upstream_models: upstream_models.into_iter().collect(),
+                external_sources: external_sources.into_iter().collect(),
+            },
+        );
+    }
+
+    let mut ready: BTreeSet<CanonicalTableRef> = in_degree
+        .iter()
+        .filter_map(|(name, &deg)| if deg == 0 { Some(name.clone()) } else { None })
+        .collect();
+
+    let mut topo_order = Vec::with_capacity(nodes.len());
+    while let Some(next) = ready.pop_first() {
+        topo_order.push(next.clone());
+        if let Some(children) = dependents.get(&next) {
+            for child in children {
+                if let Some(deg) = in_degree.get_mut(child) {
+                    *deg -= 1;
+                    if *deg == 0 {
+                        ready.insert(child.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    if topo_order.len() != nodes.len() {
+        let cyclic: Vec<String> = in_degree
+            .into_iter()
+            .filter_map(
+                |(k, deg)| {
+                    if deg > 0 {
+                        Some(k.display_fqn())
+                    } else {
+                        None
+                    }
+                },
+            )
+            .collect();
+        return Err(vec![format!(
+            "dependency cycle detected among model(s): {}",
+            cyclic.join(", ")
+        )]);
+    }
+
+    Ok(ProjectDag { topo_order, nodes })
+}
+
+/// Run compile-time project safety checks (Iceberg overwrite alignment, `colocate_with`, hybrid retention).
+#[must_use]
+pub fn validate_project(project: &LoadedProject) -> Vec<String> {
+    let mut errors = Vec::new();
+    let mut colocate_groups: BTreeMap<String, Vec<(&LoadedModel, &DorisStorageSpec)>> =
+        BTreeMap::new();
+
+    for model in &project.models {
+        let model_name = model.canonical_name.display_fqn();
+        match &model.def.header.storage {
+            Some(StorageSpec::Iceberg(ice)) => {
+                if let ModelKind::IncrementalByTimeRange {
+                    batch_size: Some(bs),
+                    ..
+                } = &model.def.header.kind
+                {
+                    check_iceberg_overwrite_alignment(
+                        &model_name,
+                        "batch_size",
+                        bs,
+                        &ice.partition_by,
+                        &mut errors,
+                    );
+                }
+            }
+            Some(StorageSpec::Doris(doris)) => {
+                if let Some(group) = &doris.colocate_with {
+                    colocate_groups
+                        .entry(group.clone())
+                        .or_default()
+                        .push((model, doris));
+                }
+            }
+            Some(StorageSpec::HybridTiered(hyb)) => {
+                if let HotTierSpec::Managed(doris) = &hyb.hot {
+                    if let Some(group) = &doris.colocate_with {
+                        colocate_groups
+                            .entry(group.clone())
+                            .or_default()
+                            .push((model, doris));
+                    }
+                }
+
+                match hyb.write_mode {
+                    HybridWriteMode::HotFirst => {
+                        if let Some(offload) = &hyb.offload_after {
+                            check_iceberg_overwrite_alignment(
+                                &model_name,
+                                "offload_after",
+                                offload,
+                                &hyb.cold.partition_by,
+                                &mut errors,
+                            );
+                            if let Some(retain) = &hyb.retain_hot {
+                                if let (Some(ret_h), Some(off_h)) =
+                                    (parse_duration_hours(retain), parse_duration_hours(offload))
+                                {
+                                    if ret_h < off_h {
+                                        errors.push(format!(
+                                            "model `{model_name}`: HYBRID_TIERED retain_hot ({retain}) cannot be shorter than offload_after ({offload})"
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    HybridWriteMode::ColdFirst | HybridWriteMode::DualWrite => {
+                        if let ModelKind::IncrementalByTimeRange {
+                            batch_size: Some(bs),
+                            ..
+                        } = &model.def.header.kind
+                        {
+                            check_iceberg_overwrite_alignment(
+                                &model_name,
+                                "batch_size",
+                                bs,
+                                &hyb.cold.partition_by,
+                                &mut errors,
+                            );
+                        }
+                    }
+                }
+            }
+            None => {}
+        }
+    }
+
+    for (group, members) in colocate_groups {
+        validate_colocate_group(&group, &members, &mut errors);
+    }
+
+    errors
+}
+
+fn check_iceberg_overwrite_alignment(
+    model_name: &str,
+    field_name: &str,
+    duration: &str,
+    partition_by: &[Expr],
+    errors: &mut Vec<String>,
+) {
+    let Some(batch_hours) = parse_duration_hours(duration) else {
+        return;
+    };
+    let Some(part_hours) = iceberg_partition_hours(partition_by) else {
+        return;
+    };
+    if batch_hours < part_hours {
+        errors.push(format!(
+            "model `{model_name}`: `{field_name}` ({duration} = {batch_hours}h) is finer than Iceberg partition granularity ({part_hours}h); dynamic INSERT OVERWRITE would erase sibling data"
+        ));
+    }
+}
+
+fn validate_colocate_group(
+    group: &str,
+    members: &[(&LoadedModel, &DorisStorageSpec)],
+    errors: &mut Vec<String>,
+) {
+    if members.len() < 2 {
+        return;
+    }
+    let Some((first_model, first_doris)) = members.first() else {
+        return;
+    };
+    let Some((first_buckets, first_cols)) = extract_hash_dist(first_doris) else {
+        errors.push(format!(
+            "colocate_with group `{group}`: model `{}` must use HASH(...) distribution",
+            first_model.canonical_name.display_fqn()
+        ));
+        return;
+    };
+
+    for (model, doris) in members.iter().skip(1) {
+        let name = model.canonical_name.display_fqn();
+        let Some((buckets, cols)) = extract_hash_dist(doris) else {
+            errors.push(format!(
+                "colocate_with group `{group}`: model `{name}` must use HASH(...) distribution"
+            ));
+            continue;
+        };
+        if buckets != first_buckets {
+            errors.push(format!(
+                "colocate_with group `{group}` mismatch: `{}` has {first_buckets:?} buckets but `{name}` has {buckets:?}",
+                first_model.canonical_name.display_fqn()
+            ));
+        }
+        if cols != first_cols {
+            errors.push(format!(
+                "colocate_with group `{group}` mismatch: `{}` has {first_cols} hash column(s) but `{name}` has {cols}",
+                first_model.canonical_name.display_fqn()
+            ));
+        }
+    }
+}
+
+fn extract_hash_dist(doris: &DorisStorageSpec) -> Option<(DorisBuckets, usize)> {
+    match &doris.distributed_by {
+        Some(DorisDistribution::Hash { columns, buckets }) => Some((*buckets, columns.len())),
+        _ => None,
+    }
+}
+
+/// Parse durations like `1 HOUR`, `1 DAY`, `30 DAYS`, `1 MONTH`, `1 YEAR` into hours.
+#[must_use]
+pub fn parse_duration_hours(raw: &str) -> Option<u64> {
+    let mut parts = raw.split_whitespace();
+    let count: u64 = parts.next()?.parse().ok()?;
+    let unit = parts.next()?.to_ascii_uppercase();
+    let mult = match unit.as_str() {
+        "HOUR" | "HOURS" => 1,
+        "DAY" | "DAYS" => 24,
+        "MONTH" | "MONTHS" => 24 * 30,
+        "YEAR" | "YEARS" => 24 * 365,
+        _ => return None,
+    };
+    Some(count * mult)
+}
+
+fn iceberg_partition_hours(partition_by: &[Expr]) -> Option<u64> {
+    let mut finest: Option<u64> = None;
+    for expr in partition_by {
+        if let Expr::Function { name, .. } = expr {
+            let fn_name = name
+                .parts
+                .last()
+                .map(|p| p.value.to_ascii_lowercase())
+                .unwrap_or_default();
+            let hours = match fn_name.as_str() {
+                "hour" | "hours" => Some(1),
+                "day" | "days" => Some(24),
+                "month" | "months" => Some(24 * 30),
+                "year" | "years" => Some(24 * 365),
+                _ => None,
+            };
+            if let Some(h) = hours {
+                finest = Some(finest.map_or(h, |cur| cur.min(h)));
+            }
+        }
+    }
+    finest
+}

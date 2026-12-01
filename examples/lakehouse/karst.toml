@@ -1,0 +1,22 @@
+[project]
+name = "lakehouse"
+default_env = "dev"
+
+[defaults]
+metalake = "prod_ml"
+catalog = "lakehouse"
+
+[paths]
+models = "models"
+macros = "macros"
+audits = "audits"
+
+[environments.dev]
+virtual_strategy = "doris_view"
+doris_profile = "doris_dev"
+gravitino_profile = "gravitino_dev"
+
+[environments.prod]
+virtual_strategy = "doris_view"
+doris_profile = "doris_prod"
+gravitino_profile = "gravitino_prod"
