@@ -68,6 +68,10 @@ fn main() {
         cmd_plugin(&args[1..]);
         return;
     }
+    if subcmd == "lsp" {
+        cmd_lsp();
+        return;
+    }
 
     let Some(path) = args.get(1) else {
         eprintln!("error: missing path argument for `{subcmd}`");
@@ -138,6 +142,13 @@ fn main() {
     }
 }
 
+fn cmd_lsp() {
+    if let Err(err) = karst_lsp::run_stdio_server() {
+        eprintln!("lsp error: {err}");
+        process::exit(1);
+    }
+}
+
 fn print_usage() {
     eprintln!(
         "karst — Doris 4.x + Gravitino Iceberg SQL compiler & transformation CLI\n\n\
@@ -160,7 +171,8 @@ fn print_usage() {
            karst gc           --state <db|postgres://...> [--keep-recent <n>] [--dry-run | --doris-host <h> ...]\n  \
            karst cancel-step  --connection-id <id> [--dry-run | --doris-host <h> ...]\n  \
            karst transpile    <file> --from <spark|hive|postgres|trino|doris> [--explain] [--out <file>]\n  \
-           karst plugin       <inspect|lint|eval-macro|init-sample> [options]"
+           karst plugin       <inspect|lint|eval-macro|init-sample> [options]\n  \
+           karst lsp          (run JSON-RPC 2.0 Language Server over stdio)"
     );
 }
 

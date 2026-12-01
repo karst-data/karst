@@ -17,7 +17,8 @@ A pure-Rust (`edition = "2021"`, zero external crates.io dependencies) SQL compi
 | `karst-adapter-doris` | Apache Doris 4.x DDL/DML SQL rendering, `drift` detection against live DDL, and execution helpers |
 | `karst-exec` | `LocalExecutor` step runner, data quality audit execution, and CTE unit test runner |
 | `karst-wasm` | Pure-Rust WASM 1.0 interpreter, ABI v1 host bindings (`WasmPlugin`, `WasmPluginSet`), Tier-1 plan linting (`lint_plan`), and Tier-2 macro evaluation (`eval_macro`) |
-| `karst-cli` | `karst` CLI binary exposing compilation, planning, execution, transpilation, and plugin subcommands |
+| `karst-lsp` | Pure-Rust Language Server Protocol server over stdio (diagnostics, formatting, hover, go-to-definition, completion) |
+| `karst-cli` | `karst` CLI binary exposing compilation, planning, execution, transpilation, LSP, and plugin subcommands |
 
 ### Temporal Orchestrator (`temporal/go/`)
 
@@ -62,4 +63,5 @@ cargo run -q -p karst-cli -- plugin inspect /path/to/plugin.wasm
 cargo run -q -p karst-cli -- export-steps examples/lakehouse --env prod --workflow-id env-apply-prod
 cargo run -q -p karst-cli -- exec-step --payload step.json --dry-run
 cargo run -q -p karst-cli -- cancel-step --connection-id 42 --dry-run
+cargo run -q -p karst-cli -- lsp
 ```

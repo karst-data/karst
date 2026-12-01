@@ -27,6 +27,7 @@ dependencies = [
  "karst-core",
  "karst-dialects",
  "karst-exec",
+ "karst-lsp",
  "karst-semantics",
  "karst-state",
  "karst-syntax",
@@ -57,6 +58,16 @@ dependencies = [
  "karst-core",
  "karst-semantics",
  "karst-state",
+ "karst-syntax",
+]
+
+[[package]]
+name = "karst-lsp"
+version = "0.1.0"
+dependencies = [
+ "karst-catalog-gravitino",
+ "karst-core",
+ "karst-semantics",
  "karst-syntax",
 ]
 

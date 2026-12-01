@@ -77,6 +77,10 @@ impl MacroRegistry {
     pub fn is_empty(&self) -> bool {
         self.macros.is_empty()
     }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&String, &MacroDef)> {
+        self.macros.iter()
+    }
 }
 
 /// Expand all `@var` and `@macro(...)` nodes inside `query`.

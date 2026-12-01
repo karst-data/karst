@@ -18,3 +18,4 @@ karst-adapter-doris = { path = "../karst-adapter-doris" }
 karst-exec = { path = "../karst-exec" }
 karst-dialects = { path = "../karst-dialects" }
 karst-wasm = { path = "../karst-wasm" }
+karst-lsp = { path = "../karst-lsp" }

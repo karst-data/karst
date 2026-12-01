@@ -1,0 +1,609 @@
+//! Language analysis backing diagnostics, formatting, hover, go-to-definition, and completion.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use karst_catalog_gravitino::JsonValue;
+use karst_core::{
+    build_dag, build_project_lineage, expand_query, load_project, validate_project, LoadedModel,
+    LoadedProject, MacroContext, ProjectLineage,
+};
+use karst_semantics::CanonicalTableRef;
+use karst_syntax::ast::{FileItem, MacroDef};
+use karst_syntax::{format_sql, parse_file, Severity};
+
+use crate::protocol::{
+    full_document_range, json_int, json_obj, json_str, lsp_pos_to_offset, path_to_uri,
+    span_to_lsp_range, uri_to_path,
+};
+
+const BUILTIN_MACROS: &[(&str, &str, &str)] = &[
+    (
+        "@start_ts",
+        "Interval start UTC timestamp",
+        "Injected batch window inclusive lower bound (`YYYY-MM-DD HH:MM:SS`).",
+    ),
+    (
+        "@end_ts",
+        "Interval end UTC timestamp",
+        "Injected batch window exclusive upper bound (`YYYY-MM-DD HH:MM:SS`).",
+    ),
+    (
+        "@start_ds",
+        "Interval start date string",
+        "Date prefix (`YYYY-MM-DD`) derived from `@start_ts`.",
+    ),
+    (
+        "@end_ds",
+        "Interval end date string",
+        "Date prefix (`YYYY-MM-DD`) derived from `@end_ts`.",
+    ),
+    (
+        "@env",
+        "Target virtual environment name",
+        "Active deployment environment name (`dev`, `prod`, `pr_*`, etc.).",
+    ),
+    (
+        "@this_model",
+        "Current canonical model FQN",
+        "Fully-qualified canonical name of the model currently being compiled.",
+    ),
+    (
+        "@if",
+        "@if(cond, then_expr, else_expr)",
+        "Tier-1 compile-time AST conditional macro.",
+    ),
+    (
+        "@each",
+        "@each(items, var, expr)",
+        "Tier-1 compile-time AST iteration macro.",
+    ),
+];
+
+/// Walk parent directories of `path` looking for `karst.toml`.
+#[must_use]
+pub fn find_project_root(path: &Path) -> Option<PathBuf> {
+    let mut cur = if path.is_file() || path.extension().is_some() {
+        path.parent()
+    } else {
+        Some(path)
+    };
+    while let Some(dir) = cur {
+        if dir.join("karst.toml").exists() {
+            return Some(dir.to_path_buf());
+        }
+        cur = dir.parent();
+    }
+    None
+}
+
+fn resolve_project_root(uri: &str, workspace_root: Option<&Path>) -> Option<PathBuf> {
+    uri_to_path(uri)
+        .and_then(|p| find_project_root(&p))
+        .or_else(|| workspace_root.and_then(find_project_root))
+}
+
+#[must_use]
+pub fn load_project_with_overrides(
+    root: &Path,
+    open_docs: &BTreeMap<String, String>,
+) -> Option<LoadedProject> {
+    let mut project = load_project(root).ok()?;
+    for (doc_uri, src) in open_docs {
+        let Some(doc_path) = uri_to_path(doc_uri) else {
+            continue;
+        };
+        let canon_doc = fs::canonicalize(&doc_path).unwrap_or_else(|_| doc_path.clone());
+        let parsed = parse_file(src);
+        for item in parsed.value {
+            if let FileItem::Model(m) = item {
+                let Some(cn) = CanonicalTableRef::resolve(
+                    &m.header.name,
+                    project.config.default_metalake.as_deref(),
+                    project.config.default_catalog.as_deref(),
+                    project.config.default_schema.as_deref(),
+                ) else {
+                    continue;
+                };
+                if let Some(existing) = project.models.iter_mut().find(|lm| {
+                    let lm_canon = fs::canonicalize(&lm.path).unwrap_or_else(|_| lm.path.clone());
+                    lm_canon == canon_doc || lm.canonical_name == cn
+                }) {
+                    existing.def = *m;
+                    existing.source = src.clone();
+                } else {
+                    project.models.push(LoadedModel {
+                        path: doc_path.clone(),
+                        canonical_name: cn,
+                        def: *m,
+                        source: src.clone(),
+                    });
+                }
+            }
+        }
+    }
+    Some(project)
+}
+
+fn compute_lineage_for_project(project: &LoadedProject, env: &str) -> Option<ProjectLineage> {
+    let dag = build_dag(project).ok()?;
+    let mut expanded = BTreeMap::new();
+    for m in &project.models {
+        if let Some(q) = &m.def.query {
+            let ctx = MacroContext::default_for_env(env, &m.canonical_name.display_fqn());
+            if let Ok((eq, _)) = expand_query(q, &project.macros, &ctx) {
+                expanded.insert(m.canonical_name.clone(), eq);
+            }
+        }
+    }
+    Some(build_project_lineage(project, &dag, &expanded))
+}
+
+#[must_use]
+pub fn compute_diagnostics(
+    uri: &str,
+    source: &str,
+    workspace_root: Option<&Path>,
+    open_docs: &BTreeMap<String, String>,
+) -> Vec<JsonValue> {
+    let parsed = parse_file(source);
+    let mut out = Vec::new();
+    for d in &parsed.diagnostics {
+        let severity = match d.severity {
+            Severity::Error => 1,
+            Severity::Warning => 2,
+        };
+        let msg = match &d.help {
+            Some(help) => format!("{} (help: {help})", d.message),
+            None => d.message.clone(),
+        };
+        out.push(json_obj(vec![
+            ("range", span_to_lsp_range(source, d.span)),
+            ("severity", json_int(severity)),
+            ("source", json_str("karst")),
+            ("message", json_str(msg)),
+        ]));
+    }
+
+    if let Some(root) = resolve_project_root(uri, workspace_root) {
+        if let Some(project) = load_project_with_overrides(&root, open_docs) {
+            let mut local_models: Vec<(String, karst_syntax::Span)> = Vec::new();
+            for item in &parsed.value {
+                if let FileItem::Model(m) = item {
+                    if let Some(cn) = CanonicalTableRef::resolve(
+                        &m.header.name,
+                        project.config.default_metalake.as_deref(),
+                        project.config.default_catalog.as_deref(),
+                        project.config.default_schema.as_deref(),
+                    ) {
+                        local_models.push((cn.display_fqn(), m.header.name.span));
+                    }
+                }
+            }
+            if !local_models.is_empty() {
+                for err in validate_project(&project) {
+                    if let Some((_, span)) = local_models
+                        .iter()
+                        .find(|(fqn, _)| err.contains(fqn.as_str()))
+                    {
+                        out.push(json_obj(vec![
+                            ("range", span_to_lsp_range(source, *span)),
+                            ("severity", json_int(1)),
+                            ("source", json_str("karst")),
+                            ("message", json_str(err)),
+                        ]));
+                    }
+                }
+            }
+        }
+    }
+
+    out
+}
+
+#[must_use]
+pub fn format_document(source: &str) -> Option<Vec<JsonValue>> {
+    let res = format_sql(source);
+    if res
+        .diagnostics
+        .iter()
+        .any(|d| d.severity == Severity::Error)
+    {
+        return None;
+    }
+    if res.value == source {
+        return Some(Vec::new());
+    }
+    Some(vec![json_obj(vec![
+        ("range", full_document_range(source)),
+        ("newText", json_str(res.value)),
+    ])])
+}
+
+#[must_use]
+pub fn hover_at(
+    uri: &str,
+    source: &str,
+    line: u32,
+    character: u32,
+    workspace_root: Option<&Path>,
+    open_docs: &BTreeMap<String, String>,
+) -> Option<JsonValue> {
+    let word = extract_word_at(source, line, character);
+    if word.is_empty() {
+        return None;
+    }
+
+    if let Some(macro_name) = word.strip_prefix('@') {
+        let lower = word.to_ascii_lowercase();
+        for (name, sig, desc) in BUILTIN_MACROS {
+            if *name == lower {
+                return Some(hover_markdown(&format!("`{sig}`\n\n{desc}")));
+            }
+        }
+
+        if let Some(def) = find_local_macro(source, macro_name) {
+            return Some(hover_markdown(&format_macro_signature(&def)));
+        }
+        if let Some(root) = resolve_project_root(uri, workspace_root) {
+            if let Some(project) = load_project_with_overrides(&root, open_docs) {
+                if let Some(def) = project.macros.get(macro_name) {
+                    return Some(hover_markdown(&format_macro_signature(def)));
+                }
+            }
+        }
+        return None;
+    }
+
+    let root = resolve_project_root(uri, workspace_root)?;
+    let project = load_project_with_overrides(&root, open_docs)?;
+    let lineage = compute_lineage_for_project(&project, &project.config.default_env)?;
+
+    if let Some(matched_model) = match_project_model(&project, &word) {
+        let fqn = matched_model.canonical_name.display_fqn();
+        let mut md = format!("**Model** `{fqn}`");
+        if let Some(mod_lin) = lineage.models.get(&matched_model.canonical_name) {
+            if !mod_lin.columns.is_empty() {
+                md.push_str("\n\nColumns:");
+                for col in &mod_lin.columns {
+                    let ty = col
+                        .data_type
+                        .as_ref()
+                        .map_or_else(|| "UNKNOWN".to_string(), |d| d.display_sql());
+                    md.push_str(&format!("\n- `{}`: `{ty}`", col.name));
+                }
+            }
+        }
+        return Some(hover_markdown(&md));
+    }
+
+    let doc_path = uri_to_path(uri);
+    let canon_doc = doc_path
+        .as_ref()
+        .map(|p| fs::canonicalize(p).unwrap_or_else(|_| p.clone()));
+    let col_needle = word.rsplit('.').next().unwrap_or(&word);
+
+    for m in &project.models {
+        let m_canon = fs::canonicalize(&m.path).unwrap_or_else(|_| m.path.clone());
+        let in_current = canon_doc.as_ref().is_some_and(|d| *d == m_canon);
+        if !in_current {
+            continue;
+        }
+        if let Some(mod_lin) = lineage.models.get(&m.canonical_name) {
+            if let Some(col) = mod_lin
+                .columns
+                .iter()
+                .find(|c| c.name.eq_ignore_ascii_case(col_needle))
+            {
+                let ty = col
+                    .data_type
+                    .as_ref()
+                    .map_or_else(|| "UNKNOWN".to_string(), |d| d.display_sql());
+                let null_str = if col.nullable { "NULL" } else { "NOT NULL" };
+                let mut md = format!(
+                    "**Column** `{}.{}`: `{ty} {null_str}`",
+                    m.canonical_name.display_fqn(),
+                    col.name
+                );
+                let hops = karst_core::trace_column_lineage(&lineage, &m.canonical_name, &col.name);
+                if !hops.is_empty() {
+                    md.push_str("\n\nUpstream lineage:");
+                    for hop in &hops {
+                        let kind = hop.transform.as_str();
+                        md.push_str(&format!(
+                            "\n- `{}.{}` -> `{}.{}` ({kind})",
+                            hop.from_table.display_fqn(),
+                            hop.from_column,
+                            hop.to_table.display_fqn(),
+                            hop.to_column
+                        ));
+                    }
+                }
+                return Some(hover_markdown(&md));
+            }
+        }
+    }
+
+    None
+}
+
+#[must_use]
+pub fn goto_definition(
+    uri: &str,
+    source: &str,
+    line: u32,
+    character: u32,
+    workspace_root: Option<&Path>,
+    open_docs: &BTreeMap<String, String>,
+) -> Option<JsonValue> {
+    let word = extract_word_at(source, line, character);
+    if word.is_empty() {
+        return None;
+    }
+
+    if let Some(macro_name) = word.strip_prefix('@') {
+        if let Some(def) = find_local_macro(source, macro_name) {
+            return Some(location_json(uri, source, def.name.span));
+        }
+        for (doc_uri, doc_src) in open_docs {
+            if let Some(def) = find_local_macro(doc_src, macro_name) {
+                return Some(location_json(doc_uri, doc_src, def.name.span));
+            }
+        }
+        if let Some(root) = resolve_project_root(uri, workspace_root) {
+            if let Ok(project) = load_project(&root) {
+                let macro_dir = root.join(&project.config.macros_dir);
+                if let Some(loc) = search_macro_in_dir(&macro_dir, macro_name) {
+                    return Some(loc);
+                }
+            }
+        }
+        return None;
+    }
+
+    let root = resolve_project_root(uri, workspace_root)?;
+    let project = load_project_with_overrides(&root, open_docs)?;
+    let matched = match_project_model(&project, &word)?;
+    let target_uri = path_to_uri(&matched.path);
+    Some(location_json(
+        &target_uri,
+        &matched.source,
+        matched.def.header.name.span,
+    ))
+}
+
+#[must_use]
+pub fn complete_at(
+    uri: &str,
+    source: &str,
+    line: u32,
+    character: u32,
+    workspace_root: Option<&Path>,
+    open_docs: &BTreeMap<String, String>,
+) -> Vec<JsonValue> {
+    let prefix = token_prefix_before_cursor(source, line, character);
+    let prefix_lc = prefix.to_ascii_lowercase();
+    let mut items = Vec::new();
+    let mut seen = BTreeSet::new();
+
+    let project = resolve_project_root(uri, workspace_root)
+        .and_then(|root| load_project_with_overrides(&root, open_docs));
+
+    if prefix.starts_with('@') {
+        for (name, sig, desc) in BUILTIN_MACROS {
+            if name.starts_with(&prefix_lc) && seen.insert((*name).to_string()) {
+                items.push(completion_item(name, 14, Some(sig), Some(desc)));
+            }
+        }
+        if let Some(ref proj) = project {
+            for (_, def) in proj.macros.iter() {
+                let label = format!("@{}", def.name.value);
+                if label.to_ascii_lowercase().starts_with(&prefix_lc) && seen.insert(label.clone())
+                {
+                    let params: Vec<&str> = def.params.iter().map(|p| p.value.as_str()).collect();
+                    let detail = format!("MACRO {}({})", def.name.value, params.join(", "));
+                    items.push(completion_item(&label, 3, Some(&detail), None));
+                }
+            }
+        }
+        for item in parse_file(source).value {
+            if let FileItem::Macro(def) = item {
+                let label = format!("@{}", def.name.value);
+                if label.to_ascii_lowercase().starts_with(&prefix_lc) && seen.insert(label.clone())
+                {
+                    let params: Vec<&str> = def.params.iter().map(|p| p.value.as_str()).collect();
+                    let detail = format!("MACRO {}({})", def.name.value, params.join(", "));
+                    items.push(completion_item(&label, 3, Some(&detail), None));
+                }
+            }
+        }
+        return items;
+    }
+
+    if let Some(ref proj) = project {
+        for m in &proj.models {
+            let fqn = m.canonical_name.display_fqn();
+            let short = m.def.header.name.display_name();
+            for candidate in [short, fqn] {
+                if (prefix_lc.is_empty() || candidate.to_ascii_lowercase().starts_with(&prefix_lc))
+                    && seen.insert(candidate.clone())
+                {
+                    items.push(completion_item(&candidate, 7, Some("karst model"), None));
+                }
+            }
+        }
+        for (tbl_ref, meta) in &proj.catalog.tables {
+            let fqn = tbl_ref.display_fqn();
+            if (prefix_lc.is_empty() || fqn.to_ascii_lowercase().starts_with(&prefix_lc))
+                && seen.insert(fqn.clone())
+            {
+                items.push(completion_item(&fqn, 7, Some("catalog table"), None));
+            }
+            for col in &meta.columns {
+                if (prefix_lc.is_empty() || col.name.to_ascii_lowercase().starts_with(&prefix_lc))
+                    && seen.insert(col.name.clone())
+                {
+                    let detail = col.data_type.display_sql();
+                    items.push(completion_item(&col.name, 5, Some(&detail), None));
+                }
+            }
+        }
+        if let Some(lineage) = compute_lineage_for_project(proj, &proj.config.default_env) {
+            for mod_lin in lineage.models.values() {
+                for col in &mod_lin.columns {
+                    if (prefix_lc.is_empty()
+                        || col.name.to_ascii_lowercase().starts_with(&prefix_lc))
+                        && seen.insert(col.name.clone())
+                    {
+                        let detail = col
+                            .data_type
+                            .as_ref()
+                            .map_or_else(|| "column".to_string(), |d| d.display_sql());
+                        items.push(completion_item(&col.name, 5, Some(&detail), None));
+                    }
+                }
+            }
+        }
+    }
+
+    items
+}
+
+fn hover_markdown(md: &str) -> JsonValue {
+    json_obj(vec![(
+        "contents",
+        json_obj(vec![
+            ("kind", json_str("markdown")),
+            ("value", json_str(md)),
+        ]),
+    )])
+}
+
+fn location_json(uri: &str, source: &str, span: karst_syntax::Span) -> JsonValue {
+    json_obj(vec![
+        ("uri", json_str(uri)),
+        ("range", span_to_lsp_range(source, span)),
+    ])
+}
+
+fn completion_item(
+    label: &str,
+    kind: i64,
+    detail: Option<&str>,
+    documentation: Option<&str>,
+) -> JsonValue {
+    let mut entries = vec![("label", json_str(label)), ("kind", json_int(kind))];
+    if let Some(d) = detail {
+        entries.push(("detail", json_str(d)));
+    }
+    if let Some(doc) = documentation {
+        entries.push(("documentation", json_str(doc)));
+    }
+    json_obj(entries)
+}
+
+fn format_macro_signature(def: &MacroDef) -> String {
+    let params: Vec<&str> = def.params.iter().map(|p| p.value.as_str()).collect();
+    format!(
+        "```sql\nMACRO {}({})\n```",
+        def.name.value,
+        params.join(", ")
+    )
+}
+
+fn find_local_macro(source: &str, macro_name: &str) -> Option<MacroDef> {
+    for item in parse_file(source).value {
+        if let FileItem::Macro(def) = item {
+            if def.name.value.eq_ignore_ascii_case(macro_name) {
+                return Some(*def);
+            }
+        }
+    }
+    None
+}
+
+fn search_macro_in_dir(dir: &Path, macro_name: &str) -> Option<JsonValue> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return None;
+    };
+    let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    paths.sort();
+    for path in paths {
+        if path.is_dir() {
+            if let Some(loc) = search_macro_in_dir(&path, macro_name) {
+                return Some(loc);
+            }
+        } else if path.extension().is_some_and(|e| e == "sql") {
+            if let Ok(src) = fs::read_to_string(&path) {
+                if let Some(def) = find_local_macro(&src, macro_name) {
+                    let uri = path_to_uri(&path);
+                    return Some(location_json(&uri, &src, def.name.span));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn match_project_model<'a>(project: &'a LoadedProject, token: &str) -> Option<&'a LoadedModel> {
+    let needle = token.to_ascii_lowercase();
+    for m in &project.models {
+        let fqn = m.canonical_name.display_fqn().to_ascii_lowercase();
+        let declared = m.def.header.name.display_name().to_ascii_lowercase();
+        if fqn == needle || declared == needle || fqn.ends_with(&format!(".{needle}")) {
+            return Some(m);
+        }
+    }
+    None
+}
+
+fn is_token_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'.'
+}
+
+fn extract_word_at(source: &str, line: u32, character: u32) -> String {
+    let bytes = source.as_bytes();
+    if bytes.is_empty() {
+        return String::new();
+    }
+    let mut pos = lsp_pos_to_offset(source, line, character).min(bytes.len());
+    if pos == bytes.len() || (!is_token_char(bytes[pos]) && bytes[pos] != b'@') {
+        if pos > 0 && (is_token_char(bytes[pos - 1]) || bytes[pos - 1] == b'@') {
+            pos -= 1;
+        } else {
+            return String::new();
+        }
+    }
+
+    let mut start = pos;
+    while start > 0 && is_token_char(bytes[start - 1]) {
+        start -= 1;
+    }
+    if start > 0 && bytes[start - 1] == b'@' {
+        start -= 1;
+    }
+
+    let mut end = pos;
+    if bytes.get(start) == Some(&b'@') && end == start {
+        end += 1;
+    }
+    while end < bytes.len() && is_token_char(bytes[end]) {
+        end += 1;
+    }
+
+    source[start..end].trim_matches('.').to_string()
+}
+
+fn token_prefix_before_cursor(source: &str, line: u32, character: u32) -> String {
+    let bytes = source.as_bytes();
+    let end = lsp_pos_to_offset(source, line, character).min(bytes.len());
+    let mut start = end;
+    while start > 0 && is_token_char(bytes[start - 1]) {
+        start -= 1;
+    }
+    if start > 0 && bytes[start - 1] == b'@' {
+        start -= 1;
+    }
+    source[start..end].to_string()
+}

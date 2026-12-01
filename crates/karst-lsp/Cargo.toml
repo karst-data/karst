@@ -1,0 +1,11 @@
+[package]
+name = "karst-lsp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+karst-syntax = { path = "../karst-syntax" }
+karst-semantics = { path = "../karst-semantics" }
+karst-core = { path = "../karst-core" }
+karst-catalog-gravitino = { path = "../karst-catalog-gravitino" }

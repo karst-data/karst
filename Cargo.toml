@@ -10,6 +10,7 @@ members = [
   "crates/karst-exec",
   "crates/karst-dialects",
   "crates/karst-wasm",
+  "crates/karst-lsp",
   "crates/karst-cli",
 ]
 

@@ -1,0 +1,202 @@
+use std::fs;
+use std::io::{BufReader, Cursor};
+use std::path::PathBuf;
+
+use karst_catalog_gravitino::{parse_json, JsonValue};
+use karst_lsp::protocol::{
+    lsp_pos_to_offset, offset_to_lsp_pos, path_to_uri, read_lsp_message, write_lsp_message,
+};
+use karst_lsp::LspServer;
+
+fn frame(msg: &str) -> String {
+    format!("Content-Length: {}\r\n\r\n{}", msg.len(), msg)
+}
+
+#[test]
+fn utf16_position_mapping_handles_multibyte_characters() {
+    // Line 0: "SELECT '😀', x" (emoji 😀 is 4 UTF-8 bytes, 2 UTF-16 code units)
+    // Line 1: "FROM t"
+    let src = "SELECT '😀', x\nFROM t";
+    let x_byte = src.find('x').unwrap() as u32;
+    let (line, col) = offset_to_lsp_pos(src, x_byte);
+    assert_eq!(line, 0);
+    // S(1) E(2) L(3) E(4) C(5) T(6) ' '(7) '(8) 😀(10) '(11) ,(12) ' '(13) => x starts at 13
+    assert_eq!(col, 13);
+    assert_eq!(lsp_pos_to_offset(src, 0, 13), x_byte as usize);
+
+    let from_byte = src.find("FROM").unwrap() as u32;
+    assert_eq!(offset_to_lsp_pos(src, from_byte), (1, 0));
+    assert_eq!(lsp_pos_to_offset(src, 1, 0), from_byte as usize);
+}
+
+#[test]
+fn lsp_lifecycle_diagnostics_and_formatting_over_stdio() {
+    let broken_doc = "SELECT FROM;";
+    let clean_doc = "select a,b from tbl;";
+
+    let mut input_stream = String::new();
+    input_stream.push_str(&frame(
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{}}}"#,
+    ));
+    input_stream.push_str(&frame(
+        r#"{"jsonrpc":"2.0","method":"initialized","params":{}}"#,
+    ));
+    input_stream.push_str(&frame(&format!(
+        r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"file:///tmp/test_model.sql","languageId":"sql","version":1,"text":"{}"}}}}}}"#,
+        broken_doc
+    )));
+    input_stream.push_str(&frame(&format!(
+        r#"{{"jsonrpc":"2.0","method":"textDocument/didChange","params":{{"textDocument":{{"uri":"file:///tmp/test_model.sql","version":2}},"contentChanges":[{{"text":"{}"}}]}}}}"#,
+        clean_doc
+    )));
+    input_stream.push_str(&frame(
+        r#"{"jsonrpc":"2.0","id":2,"method":"textDocument/formatting","params":{"textDocument":{"uri":"file:///tmp/test_model.sql"},"options":{"tabSize":2,"insertSpaces":true}}}"#,
+    ));
+    input_stream.push_str(&frame(
+        r#"{"jsonrpc":"2.0","id":3,"method":"shutdown","params":null}"#,
+    ));
+    input_stream.push_str(&frame(r#"{"jsonrpc":"2.0","method":"exit","params":null}"#));
+
+    let mut reader = BufReader::new(Cursor::new(input_stream.into_bytes()));
+    let mut output_bytes = Vec::new();
+    let mut srv = LspServer::new();
+    srv.run_stdio(&mut reader, &mut output_bytes).unwrap();
+    assert!(srv.shutdown_requested());
+    assert!(srv.should_exit());
+
+    let mut out_reader = BufReader::new(Cursor::new(output_bytes));
+    let mut messages = Vec::new();
+    while let Some(raw) = read_lsp_message(&mut out_reader).unwrap() {
+        messages.push(parse_json(&raw).unwrap());
+    }
+    assert_eq!(messages.len(), 5);
+
+    // 1. Initialize response
+    assert_eq!(messages[0].get("id").and_then(JsonValue::as_i64), Some(1));
+    assert_eq!(
+        messages[0]
+            .get("result")
+            .and_then(|r| r.get("capabilities"))
+            .and_then(|c| c.get("hoverProvider"))
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+
+    // 2. didOpen publishes non-empty parse diagnostics
+    assert_eq!(
+        messages[1].get("method").and_then(JsonValue::as_str),
+        Some("textDocument/publishDiagnostics")
+    );
+    let open_diags = messages[1]
+        .get("params")
+        .and_then(|p| p.get("diagnostics"))
+        .and_then(JsonValue::as_array)
+        .unwrap();
+    assert!(!open_diags.is_empty());
+
+    // 3. didChange with valid SQL clears diagnostics
+    let change_diags = messages[2]
+        .get("params")
+        .and_then(|p| p.get("diagnostics"))
+        .and_then(JsonValue::as_array)
+        .unwrap();
+    assert!(change_diags.is_empty());
+
+    // 4. formatting returns formatted TextEdit
+    let edits = messages[3]
+        .get("result")
+        .and_then(JsonValue::as_array)
+        .unwrap();
+    assert_eq!(edits.len(), 1);
+    let new_text = edits[0].get("newText").and_then(JsonValue::as_str).unwrap();
+    assert!(new_text.contains("SELECT"));
+    assert!(new_text.contains("FROM tbl;"));
+
+    // 5. shutdown response
+    assert_eq!(messages[4].get("id").and_then(JsonValue::as_i64), Some(3));
+}
+
+#[test]
+fn lsp_hover_definition_and_completion_against_lakehouse_project() {
+    let root = fs::canonicalize(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/lakehouse"),
+    )
+    .unwrap();
+    let root_uri = path_to_uri(&root);
+
+    let silver_path = root.join("models/silver_orders.sql");
+    let silver_uri = path_to_uri(&silver_path);
+    let silver_src = fs::read_to_string(&silver_path).unwrap();
+
+    let gold_path = root.join("models/gold_orders_mv.sql");
+    let gold_uri = path_to_uri(&gold_path);
+    let gold_src = fs::read_to_string(&gold_path).unwrap();
+
+    let mut srv = LspServer::new();
+    let mut dummy_buf = Vec::new();
+    write_lsp_message(&mut dummy_buf, "{}").unwrap();
+
+    srv.handle_message(&format!(
+        r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"rootUri":"{root_uri}","capabilities":{{}}}}}}"#
+    ));
+    srv.handle_message(&format!(
+        r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"{silver_uri}","languageId":"sql","version":1,"text":{}}}}}}}"#,
+        JsonValue::String(silver_src).to_json_string()
+    ));
+    srv.handle_message(&format!(
+        r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"{gold_uri}","languageId":"sql","version":1,"text":{}}}}}}}"#,
+        JsonValue::String(gold_src).to_json_string()
+    ));
+
+    // 1. Go-to-definition on @safe_div (line 35, character 4) -> examples/lakehouse/macros/math.sql
+    let def_macro_out = srv.handle_message(&format!(
+        r#"{{"jsonrpc":"2.0","id":10,"method":"textDocument/definition","params":{{"textDocument":{{"uri":"{silver_uri}"}},"position":{{"line":35,"character":4}}}}}}"#
+    ));
+    let def_macro_json = parse_json(&def_macro_out[0]).unwrap();
+    let macro_target_uri = def_macro_json
+        .get("result")
+        .and_then(|r| r.get("uri"))
+        .and_then(JsonValue::as_str)
+        .unwrap();
+    assert!(macro_target_uri.ends_with("examples/lakehouse/macros/math.sql"));
+
+    // 2. Hover on `avg_item_price` (line 35, character 41) -> DOUBLE + lineage
+    let hover_col_out = srv.handle_message(&format!(
+        r#"{{"jsonrpc":"2.0","id":11,"method":"textDocument/hover","params":{{"textDocument":{{"uri":"{silver_uri}"}},"position":{{"line":35,"character":41}}}}}}"#
+    ));
+    let hover_col_json = parse_json(&hover_col_out[0]).unwrap();
+    let hover_col_val = hover_col_json
+        .get("result")
+        .and_then(|r| r.get("contents"))
+        .and_then(|c| c.get("value"))
+        .and_then(JsonValue::as_str)
+        .unwrap();
+    assert!(hover_col_val.contains("DOUBLE"));
+    assert!(hover_col_val.contains("net_revenue"));
+
+    // 3. Go-to-definition on upstream model reference `lakehouse.silver.orders` in gold_orders_mv.sql (line 19, character 22)
+    let def_model_out = srv.handle_message(&format!(
+        r#"{{"jsonrpc":"2.0","id":12,"method":"textDocument/definition","params":{{"textDocument":{{"uri":"{gold_uri}"}},"position":{{"line":19,"character":22}}}}}}"#
+    ));
+    let def_model_json = parse_json(&def_model_out[0]).unwrap();
+    let model_target_uri = def_model_json
+        .get("result")
+        .and_then(|r| r.get("uri"))
+        .and_then(JsonValue::as_str)
+        .unwrap();
+    assert_eq!(model_target_uri, silver_uri);
+
+    // 4. Completion at `@sa` (line 35, character 5 in silver_orders.sql) -> returns `@safe_div`
+    let comp_out = srv.handle_message(&format!(
+        r#"{{"jsonrpc":"2.0","id":13,"method":"textDocument/completion","params":{{"textDocument":{{"uri":"{silver_uri}"}},"position":{{"line":35,"character":5}}}}}}"#
+    ));
+    let comp_json = parse_json(&comp_out[0]).unwrap();
+    let labels: Vec<&str> = comp_json
+        .get("result")
+        .and_then(JsonValue::as_array)
+        .unwrap()
+        .iter()
+        .filter_map(|item| item.get("label").and_then(JsonValue::as_str))
+        .collect();
+    assert!(labels.contains(&"@safe_div"));
+}
