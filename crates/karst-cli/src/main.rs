@@ -5,9 +5,12 @@ use std::path::Path;
 use std::process;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use karst_adapter_doris::{detect_doris_drift_from_ddl, DriftStatus};
+use karst_catalog_gravitino::{GravitinoClient, HttpAuth};
 use karst_core::{
     build_dag, build_dry_run_plan, build_project_lineage, expand_query, load_project,
-    render_plan_sql, trace_column_lineage, validate_project, MacroContext, PlannedModel,
+    render_catalog_toml, render_plan_sql, trace_column_lineage, validate_project, MacroContext,
+    PlannedModel,
 };
 use karst_semantics::{
     classify_hint, classify_model_diff, extract_file_dependencies, parse_data_type,
@@ -35,6 +38,10 @@ fn main() {
         cmd_status(&args[1..]);
         return;
     }
+    if subcmd == "catalog-sync" {
+        cmd_catalog_sync(&args[1..]);
+        return;
+    }
 
     let Some(path) = args.get(1) else {
         eprintln!("error: missing path argument for `{subcmd}`");
@@ -53,6 +60,10 @@ fn main() {
         }
         "apply" => {
             cmd_apply(Path::new(path), &args[2..]);
+            return;
+        }
+        "drift" => {
+            cmd_drift(Path::new(path), &args[2..]);
             return;
         }
         "lineage" => {
@@ -104,9 +115,239 @@ fn print_usage() {
            karst plan    <project_dir> [--env <env>] [--state <db>] [--start <ts>] [--end <ts>] [--json]\n  \
            karst apply   <project_dir> [--env <env>] --state <db> [--start <ts>] [--end <ts>] --dry-run\n  \
            karst status  --state <db> [--env <env>]\n  \
-           karst lineage <project_dir> <model>.<column>\n  \
-           karst render  <project_dir> [--env <env>] [--cutoff <ts>]"
+           karst lineage      <project_dir> <model>.<column>\n  \
+           karst render       <project_dir> [--env <env>] [--cutoff <ts>]\n  \
+           karst catalog-sync --gravitino <url> --metalake <ml> --catalog <cat> --schema <sch> [--iceberg <url>] [--iceberg-prefix <pfx>] [--user <u>] [--token <t>] [--out <catalog.toml>]\n  \
+           karst drift        <project_dir> --model <name> --live-ddl <sql_file>"
     );
+}
+
+fn cmd_catalog_sync(flags: &[String]) {
+    let mut gravitino_url: Option<String> = None;
+    let mut metalake: Option<String> = None;
+    let mut catalog: Option<String> = None;
+    let mut schema: Option<String> = None;
+    let mut iceberg_url: Option<String> = None;
+    let mut iceberg_prefix: Option<String> = None;
+    let mut user: Option<String> = None;
+    let mut token: Option<String> = None;
+    let mut out_path: Option<String> = None;
+
+    let mut i = 0;
+    while i < flags.len() {
+        let flag = flags[i].as_str();
+        let next_val = || {
+            flags.get(i + 1).cloned().unwrap_or_else(|| {
+                eprintln!("error: `{flag}` requires a value");
+                process::exit(2);
+            })
+        };
+        match flag {
+            "--gravitino" => {
+                gravitino_url = Some(next_val());
+                i += 2;
+            }
+            "--metalake" => {
+                metalake = Some(next_val());
+                i += 2;
+            }
+            "--catalog" => {
+                catalog = Some(next_val());
+                i += 2;
+            }
+            "--schema" => {
+                schema = Some(next_val());
+                i += 2;
+            }
+            "--iceberg" => {
+                iceberg_url = Some(next_val());
+                i += 2;
+            }
+            "--iceberg-prefix" => {
+                iceberg_prefix = Some(next_val());
+                i += 2;
+            }
+            "--user" => {
+                user = Some(next_val());
+                i += 2;
+            }
+            "--token" => {
+                token = Some(next_val());
+                i += 2;
+            }
+            "--out" => {
+                out_path = Some(next_val());
+                i += 2;
+            }
+            other => {
+                eprintln!("error: unknown flag `{other}`");
+                process::exit(2);
+            }
+        }
+    }
+
+    let (Some(url), Some(ml), Some(cat), Some(sch)) = (gravitino_url, metalake, catalog, schema)
+    else {
+        eprintln!(
+            "error: `catalog-sync` requires --gravitino, --metalake, --catalog, and --schema"
+        );
+        process::exit(2);
+    };
+
+    let auth = match (token, user) {
+        (Some(t), _) => HttpAuth::Bearer(t),
+        (None, Some(u)) => HttpAuth::Simple(u),
+        (None, None) => HttpAuth::None,
+    };
+
+    let client = GravitinoClient::new(url, auth);
+    let snapshot = client
+        .snapshot_schema(
+            &ml,
+            &cat,
+            &sch,
+            iceberg_url.as_deref(),
+            iceberg_prefix.as_deref(),
+        )
+        .unwrap_or_else(|e| {
+            eprintln!("catalog-sync error: {e}");
+            process::exit(1);
+        });
+
+    let rendered = render_catalog_toml(&snapshot);
+    match out_path {
+        Some(path) => {
+            fs::write(&path, rendered).unwrap_or_else(|e| {
+                eprintln!("error writing `{path}`: {e}");
+                process::exit(1);
+            });
+            println!(
+                "Wrote {} table(s) from `{ml}.{cat}.{sch}` to {path}",
+                snapshot.tables.len()
+            );
+        }
+        None => print!("{rendered}"),
+    }
+}
+
+fn cmd_drift(root: &Path, flags: &[String]) {
+    let project = match load_project(root) {
+        Ok(p) => p,
+        Err(errs) => {
+            for e in errs {
+                eprintln!("{e}");
+            }
+            process::exit(1);
+        }
+    };
+
+    let mut model_query: Option<String> = None;
+    let mut live_ddl_path: Option<String> = None;
+
+    let mut i = 0;
+    while i < flags.len() {
+        match flags[i].as_str() {
+            "--model" => {
+                if let Some(v) = flags.get(i + 1) {
+                    model_query = Some(v.clone());
+                    i += 2;
+                } else {
+                    eprintln!("error: `--model` requires a value");
+                    process::exit(2);
+                }
+            }
+            "--live-ddl" => {
+                if let Some(v) = flags.get(i + 1) {
+                    live_ddl_path = Some(v.clone());
+                    i += 2;
+                } else {
+                    eprintln!("error: `--live-ddl` requires a value");
+                    process::exit(2);
+                }
+            }
+            other => {
+                eprintln!("error: unknown flag `{other}`");
+                process::exit(2);
+            }
+        }
+    }
+
+    let (Some(model_name), Some(ddl_file)) = (model_query, live_ddl_path) else {
+        eprintln!("error: `drift` requires `--model <name>` and `--live-ddl <sql_file>`");
+        process::exit(2);
+    };
+
+    let live_ddl = fs::read_to_string(&ddl_file).unwrap_or_else(|e| {
+        eprintln!("error reading `{ddl_file}`: {e}");
+        process::exit(1);
+    });
+
+    let query_lower = model_name.to_ascii_lowercase();
+    let loaded_model = project
+        .models
+        .iter()
+        .find(|m| {
+            let fqn = m.canonical_name.display_fqn();
+            fqn == query_lower || m.canonical_name.table == query_lower
+        })
+        .unwrap_or_else(|| {
+            eprintln!("error: model `{model_name}` not found in project");
+            process::exit(1);
+        });
+
+    let doris_spec = match &loaded_model.def.header.storage {
+        Some(StorageSpec::Doris(d)) => d.clone(),
+        Some(StorageSpec::HybridTiered(hyb)) => match &hyb.hot {
+            karst_syntax::ast::HotTierSpec::Managed(d) => d.clone(),
+            karst_syntax::ast::HotTierSpec::External { .. } => {
+                eprintln!("error: model `{model_name}` has an EXTERNAL hot tier (not Doris OLAP)");
+                process::exit(1);
+            }
+        },
+        _ => {
+            eprintln!("error: model `{model_name}` is not backed by Doris internal OLAP storage");
+            process::exit(1);
+        }
+    };
+
+    let ctx = MacroContext::default_for_env(&project.config.default_env, "");
+    let plan =
+        build_dry_run_plan(&project, &project.config.default_env, &ctx).unwrap_or_else(|e| {
+            eprintln!("plan error: {}", e.join("; "));
+            process::exit(1);
+        });
+    let fqn = loaded_model.canonical_name.display_fqn();
+    let planned_cols = plan
+        .models
+        .iter()
+        .find(|m| m.name == fqn)
+        .map(planned_to_column_metas)
+        .unwrap_or_default();
+
+    let report = detect_doris_drift_from_ddl(&fqn, &doris_spec, &planned_cols, &live_ddl)
+        .unwrap_or_else(|e| {
+            eprintln!("drift error: {e}");
+            process::exit(1);
+        });
+
+    match report.status {
+        DriftStatus::NoDrift => {
+            println!("NO_DRIFT: `{fqn}` matches live DDL");
+        }
+        DriftStatus::OnlineAlter(stmts) => {
+            println!("ONLINE_ALTER ({} statement(s)) for `{fqn}`:", stmts.len());
+            for s in stmts {
+                println!("  {s}");
+            }
+        }
+        DriftStatus::ImmutableRebuild(reasons) => {
+            println!("IMMUTABLE_REBUILD required for `{fqn}`:");
+            for r in reasons {
+                println!("  - {r}");
+            }
+            process::exit(1);
+        }
+    }
 }
 
 fn cmd_render(root: &Path, flags: &[String]) {

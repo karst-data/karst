@@ -11,7 +11,7 @@ pub mod macros;
 pub mod plan;
 pub mod render;
 
-pub use catalog_file::parse_catalog_toml;
+pub use catalog_file::{parse_catalog_toml, render_catalog_toml};
 pub use config::{parse_karst_toml, EnvConfig, ProjectConfig};
 pub use dag::{build_dag, parse_duration_hours, validate_project, ModelNode, ProjectDag};
 pub use fingerprint::{

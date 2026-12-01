@@ -1,0 +1,458 @@
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::{Arc, Mutex};
+use std::thread;
+
+use karst_adapter_doris::{
+    detect_doris_drift_from_ddl, mysql_native_password_scramble, poll_alter_table_column,
+    stream_load, AlterJobState, AlterPollConfig, DorisMysqlConfig, DorisMysqlExecutor,
+    DorisViewEnv, DriftStatus, IcebergBranchWapEnv, MockSqlExecutor, QueryResult, SqlExecutor,
+    StreamLoadConfig, StreamLoadFormat, VirtualEnvBinding, VirtualEnvStrategy,
+};
+use karst_semantics::{ColumnMeta, DataType};
+use karst_syntax::ast::{
+    DorisBuckets, DorisDistribution, DorisIndex, DorisKeyModel, DorisKeyType, DorisStorageSpec,
+    Ident,
+};
+use karst_syntax::{parse_file, Span};
+
+fn mysql_write_pkt(stream: &mut TcpStream, seq: u8, payload: &[u8]) {
+    let len = payload.len();
+    let hdr = [
+        (len & 0xff) as u8,
+        ((len >> 8) & 0xff) as u8,
+        ((len >> 16) & 0xff) as u8,
+        seq,
+    ];
+    stream.write_all(&hdr).unwrap();
+    stream.write_all(payload).unwrap();
+    stream.flush().unwrap();
+}
+
+fn mysql_read_pkt(stream: &mut TcpStream) -> (u8, Vec<u8>) {
+    let mut hdr = [0u8; 4];
+    stream.read_exact(&mut hdr).unwrap();
+    let len = (hdr[0] as usize) | ((hdr[1] as usize) << 8) | ((hdr[2] as usize) << 16);
+    let mut payload = vec![0u8; len];
+    stream.read_exact(&mut payload).unwrap();
+    (hdr[3], payload)
+}
+
+fn push_lenenc_str(out: &mut Vec<u8>, s: &str) {
+    out.push(s.len() as u8);
+    out.extend_from_slice(s.as_bytes());
+}
+
+fn build_col_def(name: &str) -> Vec<u8> {
+    let mut p = Vec::new();
+    push_lenenc_str(&mut p, "def");
+    push_lenenc_str(&mut p, "db");
+    push_lenenc_str(&mut p, "tbl");
+    push_lenenc_str(&mut p, "tbl");
+    push_lenenc_str(&mut p, name);
+    push_lenenc_str(&mut p, name);
+    p.push(0x0c);
+    p.extend_from_slice(&[33, 0]); // charset
+    p.extend_from_slice(&255u32.to_le_bytes()); // col length
+    p.push(0xfd); // VARCHAR
+    p.extend_from_slice(&[0, 0]); // flags
+    p.push(0); // decimals
+    p.extend_from_slice(&[0, 0]); // filler
+    p
+}
+
+#[test]
+fn mysql_wire_handshake_query_and_kill() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen_queries = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen_bg = Arc::clone(&seen_queries);
+
+    thread::spawn(move || {
+        let scramble: [u8; 20] = *b"12345678abcdefghijkl";
+        let expected_token = mysql_native_password_scramble("doris_secret", &scramble);
+
+        for conn_num in 0..2u32 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let conn_id = 700 + conn_num;
+            let mut hs = Vec::new();
+            hs.push(10); // protocol v10
+            hs.extend_from_slice(b"8.0.29-Doris-4.0.0\0");
+            hs.extend_from_slice(&conn_id.to_le_bytes());
+            hs.extend_from_slice(&scramble[..8]);
+            hs.push(0); // filler
+            hs.extend_from_slice(&0xffffu16.to_le_bytes());
+            hs.push(33); // charset
+            hs.extend_from_slice(&2u16.to_le_bytes());
+            hs.extend_from_slice(&0x0008u16.to_le_bytes());
+            hs.push(21); // auth plugin data len
+            hs.extend_from_slice(&[0u8; 10]);
+            hs.extend_from_slice(&scramble[8..20]);
+            hs.push(0);
+            hs.extend_from_slice(b"mysql_native_password\0");
+            mysql_write_pkt(&mut stream, 0, &hs);
+
+            let (seq, auth_pkt) = mysql_read_pkt(&mut stream);
+            assert_eq!(seq, 1);
+            // Verify auth token starts after 32 header bytes + "root\0" + len(20)
+            let user_start = 32;
+            assert_eq!(&auth_pkt[user_start..user_start + 5], b"root\0");
+            assert_eq!(auth_pkt[user_start + 5], 20);
+            assert_eq!(&auth_pkt[user_start + 6..user_start + 26], &expected_token);
+
+            // OK packet
+            mysql_write_pkt(&mut stream, 2, &[0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00]);
+
+            let (_, cmd_pkt) = mysql_read_pkt(&mut stream);
+            assert_eq!(cmd_pkt[0], 0x03);
+            let sql = String::from_utf8_lossy(&cmd_pkt[1..]).to_string();
+            let is_kill = sql.starts_with("KILL QUERY");
+            seen_bg.lock().unwrap().push(sql);
+
+            if is_kill {
+                mysql_write_pkt(&mut stream, 1, &[0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00]);
+            } else {
+                // ResultSet: 2 columns, 1 row with NULL second col
+                mysql_write_pkt(&mut stream, 1, &[2]);
+                mysql_write_pkt(&mut stream, 2, &build_col_def("id"));
+                mysql_write_pkt(&mut stream, 3, &build_col_def("note"));
+                mysql_write_pkt(&mut stream, 4, &[0xFE, 0, 0, 2, 0]);
+                let mut row1 = Vec::new();
+                push_lenenc_str(&mut row1, "42");
+                row1.push(0xFB); // NULL
+                mysql_write_pkt(&mut stream, 5, &row1);
+                mysql_write_pkt(&mut stream, 6, &[0xFE, 0, 0, 2, 0]);
+            }
+        }
+    });
+
+    let mut exec = DorisMysqlExecutor::connect(DorisMysqlConfig {
+        host: addr.ip().to_string(),
+        port: addr.port(),
+        user: "root".to_string(),
+        password: "doris_secret".to_string(),
+        database: Some("silver".to_string()),
+        timeout_secs: 5,
+    })
+    .expect("connect to mock MySQL FE");
+    assert_eq!(exec.connection_id(), Some(700));
+
+    let res = exec.execute("SELECT 42 AS id, NULL AS note;").unwrap();
+    assert_eq!(res.columns, vec!["id", "note"]);
+    assert_eq!(res.rows, vec![vec![Some("42".to_string()), None]]);
+
+    exec.kill_query(700).expect("kill_query executes cleanly");
+
+    let recorded = seen_queries.lock().unwrap();
+    assert_eq!(recorded[0], "SELECT 42 AS id, NULL AS note;");
+    assert_eq!(recorded[1], "KILL QUERY 700");
+}
+
+#[test]
+fn stream_load_follows_307_redirect_to_be() {
+    let be_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let be_addr = be_listener.local_addr().unwrap();
+    let fe_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let fe_addr = fe_listener.local_addr().unwrap();
+
+    let be_thread = thread::spawn(move || {
+        let (mut stream, _) = be_listener.accept().unwrap();
+        let mut raw = Vec::new();
+        let mut buf = [0u8; 4096];
+        let head_end;
+        loop {
+            let n = stream.read(&mut buf).unwrap();
+            raw.extend_from_slice(&buf[..n]);
+            if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                head_end = pos;
+                break;
+            }
+        }
+        let head = String::from_utf8_lossy(&raw[..head_end]).to_string();
+        assert!(head.contains("PUT /api/bronze/seed_codes/_stream_load HTTP/1.1"));
+        assert!(head.contains("label: karst_seed_1"));
+        assert!(head.contains("column_separator: ,"));
+
+        let cl: usize = head
+            .lines()
+            .find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                k.eq_ignore_ascii_case("content-length")
+                    .then(|| v.trim().parse().ok())
+                    .flatten()
+            })
+            .unwrap_or(0);
+        let mut body = raw[head_end + 4..].to_vec();
+        while body.len() < cl {
+            let n = stream.read(&mut buf).unwrap();
+            if n == 0 {
+                break;
+            }
+            body.extend_from_slice(&buf[..n]);
+        }
+        assert_eq!(
+            String::from_utf8_lossy(&body[..cl]),
+            "US,United States\nCA,Canada\n"
+        );
+
+        let json_resp = r#"{"TxnId": 99, "Label": "karst_seed_1", "Status": "Success", "Message": "OK", "NumberLoadedRows": 2, "NumberFilteredRows": 0}"#;
+        let http_resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json_resp}",
+            json_resp.len()
+        );
+        stream.write_all(http_resp.as_bytes()).unwrap();
+        stream.flush().unwrap();
+    });
+
+    thread::spawn(move || {
+        let (mut stream, _) = fe_listener.accept().unwrap();
+        let mut buf = [0u8; 4096];
+        let _ = stream.read(&mut buf).unwrap();
+        let redirect = format!(
+            "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://{be_addr}/api/bronze/seed_codes/_stream_load\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        stream.write_all(redirect.as_bytes()).unwrap();
+        stream.flush().unwrap();
+    });
+
+    let cfg = StreamLoadConfig {
+        fe_host: fe_addr.ip().to_string(),
+        fe_port: fe_addr.port(),
+        user: "root".to_string(),
+        password: "".to_string(),
+        database: "bronze".to_string(),
+        table: "seed_codes".to_string(),
+        label: "karst_seed_1".to_string(),
+        column_separator: ",".to_string(),
+        columns: vec!["code".to_string(), "name".to_string()],
+        format: StreamLoadFormat::Csv,
+        timeout_secs: 5,
+    };
+
+    let resp = stream_load(&cfg, b"US,United States\nCA,Canada\n").unwrap();
+    be_thread.join().unwrap();
+    assert_eq!(resp.txn_id, Some(99));
+    assert_eq!(resp.status, "Success");
+    assert_eq!(resp.number_loaded_rows, 2);
+    assert_eq!(resp.number_filtered_rows, 0);
+}
+
+#[test]
+fn drift_detector_no_drift_online_alter_and_immutable_rebuild() {
+    let live_ddl = r#"
+CREATE TABLE `orders` (
+  `order_id` VARCHAR(64) NOT NULL,
+  `amount` DECIMAL(18, 2) NULL,
+  INDEX idx_order (`order_id`) USING INVERTED
+) ENGINE=OLAP
+UNIQUE KEY(`order_id`)
+DISTRIBUTED BY HASH(`order_id`) BUCKETS 16
+PROPERTIES (
+  "replication_num" = "3"
+);
+"#;
+
+    let id = |s: &str| Ident::new(s, false, Span::default());
+    let desired_cols = vec![
+        ColumnMeta {
+            name: "order_id".to_string(),
+            data_type: DataType::VarChar(64),
+            nullable: false,
+            comment: None,
+            field_id: None,
+        },
+        ColumnMeta {
+            name: "amount".to_string(),
+            data_type: DataType::Decimal {
+                precision: 18,
+                scale: 2,
+            },
+            nullable: true,
+            comment: None,
+            field_id: None,
+        },
+    ];
+    let base_storage = DorisStorageSpec {
+        key_model: Some(DorisKeyModel {
+            key_type: DorisKeyType::Unique,
+            columns: vec![id("order_id")],
+        }),
+        partition_by: None,
+        distributed_by: Some(DorisDistribution::Hash {
+            columns: vec![id("order_id")],
+            buckets: DorisBuckets::Count(16),
+        }),
+        indexes: vec![DorisIndex {
+            name: id("idx_order"),
+            columns: vec![id("order_id")],
+            using: Some("INVERTED".to_string()),
+            properties: Vec::new(),
+        }],
+        colocate_with: None,
+        properties: vec![("replication_num".to_string(), "3".to_string())],
+    };
+
+    // 1. NoDrift
+    let r1 = detect_doris_drift_from_ddl("silver.orders", &base_storage, &desired_cols, live_ddl)
+        .unwrap();
+    assert_eq!(r1.status, DriftStatus::NoDrift);
+
+    // 2. OnlineAlter: nullable column + new index + property change
+    let mut online_cols = desired_cols.clone();
+    online_cols.push(ColumnMeta {
+        name: "country".to_string(),
+        data_type: DataType::String,
+        nullable: true,
+        comment: None,
+        field_id: None,
+    });
+    let mut online_storage = base_storage.clone();
+    online_storage.indexes.push(DorisIndex {
+        name: id("idx_country"),
+        columns: vec![id("country")],
+        using: Some("INVERTED".to_string()),
+        properties: Vec::new(),
+    });
+    online_storage.properties = vec![("replication_num".to_string(), "1".to_string())];
+
+    let r2 = detect_doris_drift_from_ddl("silver.orders", &online_storage, &online_cols, live_ddl)
+        .unwrap();
+    match r2.status {
+        DriftStatus::OnlineAlter(alters) => {
+            assert_eq!(alters.len(), 3);
+            assert!(alters[0].contains("ADD COLUMN country STRING NULL"));
+            assert!(alters[1].contains("ADD INDEX idx_country (country) USING INVERTED"));
+            assert!(alters[2].contains("SET ('replication_num' = '1')"));
+        }
+        other => panic!("expected OnlineAlter, got {other:?}"),
+    }
+
+    // 3. ImmutableRebuild: bucket count changed from 16 to 32
+    let mut immut_storage = base_storage;
+    immut_storage.distributed_by = Some(DorisDistribution::Hash {
+        columns: vec![id("order_id")],
+        buckets: DorisBuckets::Count(32),
+    });
+    let r3 = detect_doris_drift_from_ddl("silver.orders", &immut_storage, &desired_cols, live_ddl)
+        .unwrap();
+    assert!(matches!(r3.status, DriftStatus::ImmutableRebuild(_)));
+}
+
+#[test]
+fn poll_alter_table_column_transitions_and_cancel() {
+    let mut mock = MockSqlExecutor::new();
+    let cols = vec!["JobId".to_string(), "State".to_string(), "Msg".to_string()];
+    mock.push_response(QueryResult {
+        columns: cols.clone(),
+        rows: vec![vec![
+            Some("1".to_string()),
+            Some("PENDING".to_string()),
+            Some("".to_string()),
+        ]],
+        ..QueryResult::default()
+    });
+    mock.push_response(QueryResult {
+        columns: cols.clone(),
+        rows: vec![vec![
+            Some("1".to_string()),
+            Some("RUNNING".to_string()),
+            Some("".to_string()),
+        ]],
+        ..QueryResult::default()
+    });
+    mock.push_response(QueryResult {
+        columns: cols.clone(),
+        rows: vec![vec![
+            Some("1".to_string()),
+            Some("FINISHED".to_string()),
+            Some("".to_string()),
+        ]],
+        ..QueryResult::default()
+    });
+
+    let cfg = AlterPollConfig {
+        max_attempts: 5,
+        poll_interval_ms: 0,
+    };
+    let final_state = poll_alter_table_column(&mut mock, "silver.orders", &cfg).unwrap();
+    assert_eq!(final_state, AlterJobState::Finished);
+    assert_eq!(mock.executed_sql().len(), 3);
+
+    mock.push_response(QueryResult {
+        columns: cols,
+        rows: vec![vec![
+            Some("2".to_string()),
+            Some("CANCELLED".to_string()),
+            Some("type mismatch".to_string()),
+        ]],
+        ..QueryResult::default()
+    });
+    let cancelled = poll_alter_table_column(&mut mock, "silver.orders", &cfg).unwrap();
+    assert_eq!(
+        cancelled,
+        AlterJobState::Cancelled("type mismatch".to_string())
+    );
+}
+
+#[test]
+fn virtual_env_doris_and_iceberg_wap_round_trip() {
+    let binding = VirtualEnvBinding {
+        env_name: "pr_42".to_string(),
+        model_name: "lakehouse.gold.events".to_string(),
+        virtual_view_fqn: "lakehouse.pr_42_gold.events".to_string(),
+        primary_table_fqn: "mesh__gold.events__abc_hot".to_string(),
+        cold_table_fqn: Some("lakehouse.mesh__gold.events__abc_cold".to_string()),
+        watermark_column: Some("event_ts".to_string()),
+        view_cutoff_ts: Some("2026-11-29 00:00:00".to_string()),
+        columns: vec!["event_id".to_string(), "event_ts".to_string()],
+    };
+
+    let doris_env = DorisViewEnv;
+    let mut mock = MockSqlExecutor::new();
+    let stmts = doris_env
+        .promote(&mut mock, std::slice::from_ref(&binding))
+        .unwrap();
+    assert_eq!(stmts.len(), 1);
+    assert!(stmts[0].contains("UNION ALL"));
+    let parsed_doris = parse_file(&stmts[0]);
+    assert!(
+        parsed_doris.diagnostics.is_empty(),
+        "DorisViewEnv SQL diagnostics: {:?}",
+        parsed_doris.diagnostics
+    );
+
+    let wap_env = IcebergBranchWapEnv::default();
+    let wap_stmts = wap_env.promote(&mut mock, &[binding]).unwrap();
+    assert_eq!(wap_stmts.len(), 2);
+    assert!(wap_stmts[0].contains("CREATE OR REPLACE BRANCH wap_pr_42"));
+    assert!(wap_stmts[1].contains("@branch(wap_pr_42)"));
+    for sql in &wap_stmts {
+        let p = parse_file(sql);
+        assert!(
+            p.diagnostics.is_empty(),
+            "IcebergBranchWapEnv SQL `{sql}` failed parse: {:?}",
+            p.diagnostics
+        );
+    }
+
+    let prod_binding = VirtualEnvBinding {
+        env_name: "prod".to_string(),
+        model_name: "lakehouse.silver.orders".to_string(),
+        virtual_view_fqn: "lakehouse.prod_silver.orders".to_string(),
+        primary_table_fqn: "lakehouse.mesh__silver.orders__xyz".to_string(),
+        cold_table_fqn: None,
+        watermark_column: None,
+        view_cutoff_ts: None,
+        columns: vec!["order_id".to_string()],
+    };
+    let prod_stmts = wap_env.promote(&mut mock, &[prod_binding]).unwrap();
+    assert_eq!(prod_stmts.len(), 2);
+    assert!(prod_stmts[0].contains("CREATE OR REPLACE TAG wap_prod_latest"));
+    for sql in &prod_stmts {
+        let p = parse_file(sql);
+        assert!(
+            p.diagnostics.is_empty(),
+            "prod WAP SQL `{sql}` failed parse"
+        );
+    }
+}

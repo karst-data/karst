@@ -5,6 +5,8 @@ members = [
   "crates/karst-semantics",
   "crates/karst-core",
   "crates/karst-state",
+  "crates/karst-catalog-gravitino",
+  "crates/karst-adapter-doris",
   "crates/karst-cli",
 ]
 

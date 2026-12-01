@@ -13,3 +13,5 @@ karst-syntax = { path = "../karst-syntax" }
 karst-semantics = { path = "../karst-semantics" }
 karst-core = { path = "../karst-core" }
 karst-state = { path = "../karst-state" }
+karst-catalog-gravitino = { path = "../karst-catalog-gravitino" }
+karst-adapter-doris = { path = "../karst-adapter-doris" }

@@ -120,6 +120,45 @@ pub fn parse_catalog_toml(source: &str) -> Result<CatalogSnapshot, String> {
     Ok(CatalogSnapshot { tables })
 }
 
+/// Render a `CatalogSnapshot` into deterministic `catalog.toml` format.
+#[must_use]
+pub fn render_catalog_toml(snapshot: &CatalogSnapshot) -> String {
+    use std::fmt::Write;
+
+    let mut out = String::new();
+    for (idx, meta) in snapshot.tables.values().enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        out.push_str("[[table]]\n");
+        let _ = writeln!(out, "name = \"{}\"", meta.table.display_fqn());
+        let storage_str = match meta.storage {
+            StorageKind::Iceberg => "iceberg",
+            StorageKind::DorisInternal => "doris_internal",
+            StorageKind::Hive => "hive",
+            StorageKind::Paimon => "paimon",
+        };
+        let _ = writeln!(out, "storage = \"{storage_str}\"");
+        if let Some(ver) = &meta.upstream_version {
+            let _ = writeln!(out, "upstream_version = \"{ver}\"");
+        }
+        if !meta.tags.is_empty() {
+            let tags: Vec<&str> = meta.tags.iter().map(String::as_str).collect();
+            let _ = writeln!(out, "tags = \"{}\"", tags.join(", "));
+        }
+        let cols: Vec<String> = meta
+            .columns
+            .iter()
+            .map(|c| {
+                let null_flag = if c.nullable { "null" } else { "not_null" };
+                format!("{}:{}:{null_flag}", c.name, c.data_type.display_sql())
+            })
+            .collect();
+        let _ = writeln!(out, "columns = \"{}\"", cols.join(", "));
+    }
+    out
+}
+
 fn parse_canonical_name(raw: &str) -> Result<CanonicalTableRef, String> {
     let parts: Vec<String> = raw
         .split('.')
@@ -237,5 +276,94 @@ fn unquote(s: &str) -> String {
         s[1..s.len() - 1].to_string()
     } else {
         s.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use karst_semantics::{DataType, TimestampTz};
+
+    #[test]
+    fn render_and_parse_catalog_toml_round_trip() {
+        let mut snap = CatalogSnapshot::default();
+        let t = CanonicalTableRef {
+            metalake: Some("prod_lake".to_string()),
+            catalog: Some("lakehouse".to_string()),
+            schema: Some("bronze".to_string()),
+            table: "raw_orders".to_string(),
+        };
+        let mut tags = BTreeSet::new();
+        tags.insert("tier:bronze".to_string());
+        tags.insert("pii".to_string());
+        snap.tables.insert(
+            t.clone(),
+            TableMeta {
+                table: t.clone(),
+                storage: StorageKind::Iceberg,
+                columns: vec![
+                    ColumnMeta {
+                        name: "order_id".to_string(),
+                        data_type: DataType::String,
+                        nullable: false,
+                        comment: None,
+                        field_id: Some(1),
+                    },
+                    ColumnMeta {
+                        name: "amount".to_string(),
+                        data_type: DataType::Decimal {
+                            precision: 18,
+                            scale: 2,
+                        },
+                        nullable: true,
+                        comment: None,
+                        field_id: Some(2),
+                    },
+                    ColumnMeta {
+                        name: "created_at".to_string(),
+                        data_type: DataType::Timestamp {
+                            precision: 6,
+                            tz: TimestampTz::Utc,
+                        },
+                        nullable: false,
+                        comment: None,
+                        field_id: Some(3),
+                    },
+                ],
+                partition_keys: Vec::new(),
+                properties: BTreeMap::new(),
+                tags,
+                upstream_version: Some("9007199254740993".to_string()),
+            },
+        );
+
+        let rendered = render_catalog_toml(&snap);
+        let parsed = parse_catalog_toml(&rendered).expect("rendered catalog.toml must parse");
+        let got = parsed
+            .tables
+            .get(&t)
+            .expect("table present after round-trip");
+        assert_eq!(got.storage, StorageKind::Iceberg);
+        assert_eq!(got.upstream_version.as_deref(), Some("9007199254740993"));
+        assert!(got.tags.contains("pii"));
+        assert!(got.tags.contains("tier:bronze"));
+        assert_eq!(got.columns.len(), 3);
+        assert_eq!(got.columns[0].name, "order_id");
+        assert!(!got.columns[0].nullable);
+        assert_eq!(
+            got.columns[1].data_type,
+            DataType::Decimal {
+                precision: 18,
+                scale: 2
+            }
+        );
+        assert!(got.columns[1].nullable);
+        assert_eq!(
+            got.columns[2].data_type,
+            DataType::Timestamp {
+                precision: 6,
+                tz: TimestampTz::Utc
+            }
+        );
     }
 }

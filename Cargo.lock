@@ -3,9 +3,27 @@
 version = 4
 
 [[package]]
+name = "karst-adapter-doris"
+version = "0.1.0"
+dependencies = [
+ "karst-core",
+ "karst-semantics",
+ "karst-syntax",
+]
+
+[[package]]
+name = "karst-catalog-gravitino"
+version = "0.1.0"
+dependencies = [
+ "karst-semantics",
+]
+
+[[package]]
 name = "karst-cli"
 version = "0.1.0"
 dependencies = [
+ "karst-adapter-doris",
+ "karst-catalog-gravitino",
  "karst-core",
  "karst-semantics",
  "karst-state",
