@@ -9,6 +9,7 @@ pub mod lineage;
 pub mod loader;
 pub mod macros;
 pub mod plan;
+pub mod render;
 
 pub use catalog_file::parse_catalog_toml;
 pub use config::{parse_karst_toml, EnvConfig, ProjectConfig};
@@ -26,3 +27,4 @@ pub use plan::{
     build_dry_run_plan, ExecutionPlan, FullRefreshStep, IntervalBatchStep, PhysicalTarget,
     PlanStep, PlannedColumn, PlannedModel, WriteSemantics,
 };
+pub use render::{render_plan_sql, RenderedStepSql};

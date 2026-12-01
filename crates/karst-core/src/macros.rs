@@ -495,6 +495,31 @@ impl Expander<'_> {
                 subquery: Box::new(self.expand_query_inner(subquery, bindings, depth)),
                 negated: *negated,
             },
+            Expr::Extract { field, expr: inner } => Expr::Extract {
+                field: field.clone(),
+                expr: Box::new(self.expand_expr(inner, bindings, depth)),
+            },
+            Expr::Rollup(exprs) => Expr::Rollup(
+                exprs
+                    .iter()
+                    .map(|e| self.expand_expr(e, bindings, depth))
+                    .collect(),
+            ),
+            Expr::Cube(exprs) => Expr::Cube(
+                exprs
+                    .iter()
+                    .map(|e| self.expand_expr(e, bindings, depth))
+                    .collect(),
+            ),
+            Expr::GroupingSets(sets) => Expr::GroupingSets(
+                sets.iter()
+                    .map(|set| {
+                        set.iter()
+                            .map(|e| self.expand_expr(e, bindings, depth))
+                            .collect()
+                    })
+                    .collect(),
+            ),
             Expr::Ident(_)
             | Expr::CompoundIdent(_)
             | Expr::Number(_)

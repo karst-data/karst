@@ -1,0 +1,173 @@
+use karst_syntax::ast::{BranchOp, Expr, FileItem, Hint, SetExpr, Statement};
+use karst_syntax::{format_sql, parse_file};
+
+#[test]
+fn parses_and_round_trips_doris_4x_nereids_conformance_corpus() {
+    let corpus = r#"
+INSERT OVERWRITE TABLE lakehouse.silver.orders @BRANCH(dev_alice)
+PARTITION (p_20261130)
+WITH LABEL karst_001 (order_id, customer_id, order_ts)
+SELECT /*+ USE_MV(mv_orders), NO_USE_MV(mv_old), SET_VAR(compute_group = 'etl_cg') */
+  order_id,
+  customer_id,
+  EXTRACT(DAY FROM order_ts) AS order_day
+FROM lakehouse.bronze.orders_raw @BRANCH(main)
+GROUP BY GROUPING SETS ((order_id, customer_id), (order_id), ());
+
+INSERT INTO internal.gold.metrics_agg WITH LABEL karst_002
+SELECT
+  dt,
+  user_id,
+  SUM(cnt) AS total_cnt
+FROM raw.events
+GROUP BY ROLLUP(dt, user_id);
+
+SELECT user_id, region, COUNT(*) AS n
+FROM raw.events
+GROUP BY CUBE(user_id, region);
+
+CREATE OR REPLACE VIEW prod_gold.orders_v AS
+SELECT order_id, customer_id FROM internal.mesh__silver.orders__abc123
+UNION ALL
+SELECT order_id, customer_id FROM lakehouse.mesh__silver.orders__abc123;
+
+CREATE MATERIALIZED VIEW IF NOT EXISTS internal.gold.orders_daily_mv
+BUILD DEFERRED
+REFRESH AUTO MANUAL
+DISTRIBUTED BY HASH(customer_id) BUCKETS AUTO
+PROPERTIES ('replication_num' = '3')
+AS
+SELECT order_date, customer_id, COUNT(*) AS cnt
+FROM lakehouse.silver.orders
+GROUP BY order_date, customer_id;
+
+REFRESH MATERIALIZED VIEW internal.gold.orders_daily_mv PARTITIONS (p_20261130);
+REFRESH MATERIALIZED VIEW internal.gold.orders_daily_mv COMPLETE;
+
+ALTER TABLE lakehouse.silver.orders CREATE OR REPLACE BRANCH IF NOT EXISTS dev_alice;
+ALTER TABLE lakehouse.silver.orders DROP BRANCH IF EXISTS dev_alice;
+ALTER TABLE lakehouse.silver.orders CREATE TAG release_2026_11;
+ALTER TABLE lakehouse.silver.orders DROP TAG IF EXISTS release_2026_11;
+
+CREATE TABLE internal.gold.user_uv_agg (
+  dt DATE NOT NULL,
+  uv BITMAP BITMAP_UNION NOT NULL,
+  cnt BIGINT SUM DEFAULT '0'
+)
+AGGREGATE KEY (dt)
+DISTRIBUTED BY HASH(dt) BUCKETS 16
+PROPERTIES ('replication_num' = '3');
+"#;
+
+    let parsed = parse_file(corpus);
+    assert!(
+        parsed.diagnostics.is_empty(),
+        "unexpected conformance diagnostics: {:?}",
+        parsed.diagnostics
+    );
+    assert_eq!(parsed.value.len(), 12);
+
+    // Check INSERT OVERWRITE @BRANCH + PARTITION + WITH LABEL + hints + GROUPING SETS
+    let FileItem::Statement(Statement::Insert(ins)) = &parsed.value[0] else {
+        panic!("expected InsertStmt");
+    };
+    assert!(ins.overwrite);
+    assert_eq!(
+        ins.branch.as_ref().map(|b| b.value.as_str()),
+        Some("dev_alice")
+    );
+    assert_eq!(ins.partitions.len(), 1);
+    assert_eq!(
+        ins.label.as_ref().map(|l| l.value.as_str()),
+        Some("karst_001")
+    );
+    assert_eq!(ins.columns.len(), 3);
+    let SetExpr::Select(sel0) = &ins.source.body else {
+        panic!("expected select");
+    };
+    assert!(matches!(&sel0.hints[0], Hint::UseMv(t) if t.len() == 1));
+    assert!(matches!(&sel0.hints[1], Hint::NoUseMv(t) if t.len() == 1));
+    assert!(matches!(&sel0.group_by[0], Expr::GroupingSets(sets) if sets.len() == 3));
+
+    // Check ROLLUP / CUBE
+    let FileItem::Statement(Statement::Insert(ins2)) = &parsed.value[1] else {
+        panic!("expected InsertStmt");
+    };
+    let SetExpr::Select(sel1) = &ins2.source.body else {
+        panic!("expected select");
+    };
+    assert!(matches!(&sel1.group_by[0], Expr::Rollup(args) if args.len() == 2));
+
+    let FileItem::Statement(Statement::Query(q2)) = &parsed.value[2] else {
+        panic!("expected Query");
+    };
+    let SetExpr::Select(sel2) = &q2.body else {
+        panic!("expected select");
+    };
+    assert!(matches!(&sel2.group_by[0], Expr::Cube(args) if args.len() == 2));
+
+    // Check CREATE OR REPLACE VIEW
+    let FileItem::Statement(Statement::CreateView(cv)) = &parsed.value[3] else {
+        panic!("expected CreateViewStmt");
+    };
+    assert!(cv.or_replace);
+
+    // Check CREATE MATERIALIZED VIEW + REFRESH
+    let FileItem::Statement(Statement::CreateMaterializedView(mv)) = &parsed.value[4] else {
+        panic!("expected CreateMvStmt");
+    };
+    assert_eq!(mv.build_mode.as_deref(), Some("DEFERRED"));
+    assert_eq!(mv.refresh_policy.as_deref(), Some("AUTO"));
+    assert_eq!(mv.refresh_trigger.as_deref(), Some("MANUAL"));
+
+    assert!(matches!(
+        &parsed.value[5],
+        FileItem::Statement(Statement::RefreshMaterializedView(r)) if r.partitions.len() == 1
+    ));
+    assert!(matches!(
+        &parsed.value[6],
+        FileItem::Statement(Statement::RefreshMaterializedView(r)) if r.policy.as_deref() == Some("COMPLETE")
+    ));
+
+    // Check ALTER TABLE BRANCH / TAG
+    assert!(matches!(
+        &parsed.value[7],
+        FileItem::Statement(Statement::AlterTableBranch(a)) if a.op == BranchOp::ReplaceBranch && a.if_not_exists
+    ));
+    assert!(matches!(
+        &parsed.value[8],
+        FileItem::Statement(Statement::AlterTableBranch(a)) if a.op == BranchOp::DropBranch && a.if_exists
+    ));
+    assert!(matches!(
+        &parsed.value[9],
+        FileItem::Statement(Statement::AlterTableBranch(a)) if a.op == BranchOp::CreateTag
+    ));
+    assert!(matches!(
+        &parsed.value[10],
+        FileItem::Statement(Statement::AlterTableBranch(a)) if a.op == BranchOp::DropTag
+    ));
+
+    // Check AGGREGATE KEY column aggregates + DEFAULT
+    let FileItem::Statement(Statement::CreateTable(ct)) = &parsed.value[11] else {
+        panic!("expected CreateTableStmt");
+    };
+    assert_eq!(ct.columns[1].agg_type.as_deref(), Some("BITMAP_UNION"));
+    assert_eq!(ct.columns[2].agg_type.as_deref(), Some("SUM"));
+    assert_eq!(ct.columns[2].default_expr.as_deref(), Some("'0'"));
+
+    // Format and re-parse round-trip
+    let formatted = format_sql(corpus);
+    assert!(
+        formatted.diagnostics.is_empty(),
+        "format diagnostics: {:?}",
+        formatted.diagnostics
+    );
+    let reparsed = parse_file(&formatted.value);
+    assert!(
+        reparsed.diagnostics.is_empty(),
+        "re-parse diagnostics: {:?}\nformatted:\n{}",
+        reparsed.diagnostics,
+        formatted.value
+    );
+    assert_eq!(reparsed.value.len(), parsed.value.len());
+}

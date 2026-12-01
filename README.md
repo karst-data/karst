@@ -29,6 +29,7 @@ cargo run -p karst-cli -- check examples/lakehouse/models/silver_orders.sql
 cargo run -p karst-cli -- dag examples/lakehouse
 cargo run -p karst-cli -- plan examples/lakehouse --json
 cargo run -p karst-cli -- lineage examples/lakehouse orders_daily_mv.total_avg_price
+cargo run -p karst-cli -- render examples/lakehouse --env prod
 ```
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full system specification.

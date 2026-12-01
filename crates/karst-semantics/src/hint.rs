@@ -27,7 +27,9 @@ const EXECUTION_ONLY_SET_VAR_KEYS: &[&str] = &[
 #[must_use]
 pub fn classify_hint(hint: &Hint) -> HintClass {
     match hint {
-        Hint::Leading(_) | Hint::Broadcast | Hint::Shuffle => HintClass::ExecutionOnly,
+        Hint::Leading(_) | Hint::Broadcast | Hint::Shuffle | Hint::UseMv(_) | Hint::NoUseMv(_) => {
+            HintClass::ExecutionOnly
+        }
         Hint::SetVar(kvs) => {
             let all_exec_only = !kvs.is_empty()
                 && kvs.iter().all(|(k, _)| {

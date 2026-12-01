@@ -1,12 +1,13 @@
 //! Recursive-descent + Pratt parser for Doris 4.x SQL, Iceberg DDL, and `karst` directives.
 
 use crate::ast::{
-    AuditDef, BinaryOperator, ColumnDef, CreateTableStmt, Cte, DorisBuckets, DorisDistribution,
-    DorisIndex, DorisKeyModel, DorisKeyType, DorisStorageSpec, Expr, FileItem, Hint, HotTierSpec,
-    HybridStorageSpec, HybridWriteMode, IcebergStorageSpec, Ident, Join, JoinConstraint, JoinKind,
-    LateralView, MacroDef, ModelDef, ModelHeader, ModelKind, OrderByExpr, Query, Select,
-    SelectItem, SetExpr, SetOperator, Statement, StorageSpec, TableFactor, TableRef,
-    TableWithJoins, TimeTravel, UnaryOperator, WindowSpec,
+    AlterTableBranchStmt, AuditDef, BinaryOperator, BranchOp, ColumnDef, CreateMvStmt,
+    CreateTableStmt, CreateViewStmt, Cte, DorisBuckets, DorisDistribution, DorisIndex,
+    DorisKeyModel, DorisKeyType, DorisStorageSpec, Expr, FileItem, Hint, HotTierSpec,
+    HybridStorageSpec, HybridWriteMode, IcebergStorageSpec, Ident, InsertStmt, Join,
+    JoinConstraint, JoinKind, LateralView, MacroDef, ModelDef, ModelHeader, ModelKind, OrderByExpr,
+    Query, RefreshMvStmt, Select, SelectItem, SetExpr, SetOperator, Statement, StorageSpec,
+    TableFactor, TableRef, TableWithJoins, TimeTravel, UnaryOperator, WindowSpec,
 };
 use crate::diagnostic::Diagnostic;
 use crate::lexer::tokenize;
@@ -718,15 +719,342 @@ impl Parser {
 
     fn parse_statement(&mut self) -> Result<Statement, ()> {
         if self.at_keyword(Keyword::Create) {
-            return Ok(Statement::CreateTable(Box::new(self.parse_create_table()?)));
+            return self.parse_create_statement();
+        }
+        if self.at_keyword(Keyword::Insert) {
+            return Ok(Statement::Insert(Box::new(self.parse_insert()?)));
+        }
+        if self.at_keyword(Keyword::Refresh) {
+            return Ok(Statement::RefreshMaterializedView(Box::new(
+                self.parse_refresh_mv()?,
+            )));
+        }
+        if self.at_keyword(Keyword::Alter) {
+            return Ok(Statement::AlterTableBranch(Box::new(
+                self.parse_alter_table_branch()?,
+            )));
         }
         let query = self.parse_query()?;
         Ok(Statement::Query(Box::new(query)))
     }
 
-    fn parse_create_table(&mut self) -> Result<CreateTableStmt, ()> {
+    fn parse_create_statement(&mut self) -> Result<Statement, ()> {
         let start = self.current_span();
         self.expect_keyword(Keyword::Create)?;
+        let or_replace = if self.eat_keyword(Keyword::Or) {
+            self.expect_keyword(Keyword::Replace)?;
+            true
+        } else {
+            false
+        };
+
+        if !or_replace && self.eat_keyword(Keyword::Materialized) {
+            self.expect_keyword(Keyword::View)?;
+            return Ok(Statement::CreateMaterializedView(Box::new(
+                self.parse_create_mv(start)?,
+            )));
+        }
+
+        if self.eat_keyword(Keyword::View) {
+            return Ok(Statement::CreateView(Box::new(
+                self.parse_create_view(start, or_replace)?,
+            )));
+        }
+
+        Ok(Statement::CreateTable(Box::new(
+            self.parse_create_table_after_create(start)?,
+        )))
+    }
+
+    fn parse_create_view(&mut self, start: Span, or_replace: bool) -> Result<CreateViewStmt, ()> {
+        let if_not_exists = if self.eat_keyword(Keyword::If) {
+            self.expect_keyword(Keyword::Not)?;
+            self.expect_keyword(Keyword::Exists)?;
+            true
+        } else {
+            false
+        };
+        let name = self.parse_table_ref()?;
+        let columns = if self.at(&TokenKind::LParen) {
+            self.parse_ident_list_parens()?
+        } else {
+            Vec::new()
+        };
+        self.expect_keyword(Keyword::As)?;
+        let query = self.parse_query()?;
+        let end = self.prev_span();
+        Ok(CreateViewStmt {
+            or_replace,
+            if_not_exists,
+            name,
+            columns,
+            query,
+            span: start.merge(end),
+        })
+    }
+
+    fn parse_create_mv(&mut self, start: Span) -> Result<CreateMvStmt, ()> {
+        let if_not_exists = if self.eat_keyword(Keyword::If) {
+            self.expect_keyword(Keyword::Not)?;
+            self.expect_keyword(Keyword::Exists)?;
+            true
+        } else {
+            false
+        };
+        let name = self.parse_table_ref()?;
+        if self.at(&TokenKind::LParen) {
+            let _ = self.parse_ident_list_parens()?;
+        }
+
+        let build_mode = if self.eat_keyword(Keyword::Build) {
+            Some(self.parse_attr_ident()?.value.to_ascii_uppercase())
+        } else {
+            None
+        };
+
+        let mut refresh_policy = None;
+        let mut refresh_trigger = None;
+        if self.eat_keyword(Keyword::Refresh) {
+            if self.eat_keyword(Keyword::Complete) {
+                refresh_policy = Some("COMPLETE".to_string());
+            } else if self.eat_keyword(Keyword::Auto) {
+                refresh_policy = Some("AUTO".to_string());
+            }
+            if self.eat_keyword(Keyword::Manual) {
+                refresh_trigger = Some("MANUAL".to_string());
+            }
+        }
+
+        let mut doris = DorisStorageSpec::default();
+        let mut has_storage = false;
+        let mut partition_by = None;
+
+        while !self.at_eof()
+            && !self.at_keyword(Keyword::As)
+            && !self.at_keyword(Keyword::Select)
+            && !self.at_keyword(Keyword::With)
+        {
+            if self.at_keyword(Keyword::Duplicate) || self.at_keyword(Keyword::Key) {
+                has_storage = true;
+                let _ = self.eat_keyword(Keyword::Duplicate);
+                self.expect_keyword(Keyword::Key)?;
+                let cols = self.parse_ident_list_parens()?;
+                doris.key_model = Some(DorisKeyModel {
+                    key_type: DorisKeyType::Duplicate,
+                    columns: cols,
+                });
+            } else if self.is_ident_named("COMMENT") {
+                self.advance();
+                let _ = self.parse_string_or_ident();
+            } else if self.eat_keyword(Keyword::Partition) {
+                self.expect_keyword(Keyword::By)?;
+                partition_by = Some(self.consume_balanced_clause());
+            } else if self.eat_keyword(Keyword::Distributed) {
+                has_storage = true;
+                self.expect_keyword(Keyword::By)?;
+                doris.distributed_by = Some(self.parse_doris_distribution()?);
+            } else if self.at_keyword(Keyword::Index) {
+                has_storage = true;
+                doris.indexes.push(self.parse_doris_index()?);
+            } else if self.eat_keyword(Keyword::Properties) {
+                has_storage = true;
+                doris.properties = self.parse_properties_parens()?;
+            } else {
+                break;
+            }
+        }
+
+        let _ = self.eat_keyword(Keyword::As);
+        let query = self.parse_query()?;
+        let end = self.prev_span();
+
+        Ok(CreateMvStmt {
+            if_not_exists,
+            name,
+            build_mode,
+            refresh_policy,
+            refresh_trigger,
+            partition_by,
+            storage: if has_storage { Some(doris) } else { None },
+            query,
+            span: start.merge(end),
+        })
+    }
+
+    fn parse_insert(&mut self) -> Result<InsertStmt, ()> {
+        let start = self.current_span();
+        self.expect_keyword(Keyword::Insert)?;
+        let overwrite = if self.eat_keyword(Keyword::Overwrite) {
+            self.expect_keyword(Keyword::Table)?;
+            true
+        } else {
+            self.expect_keyword(Keyword::Into)?;
+            false
+        };
+
+        let table = self.parse_table_ref()?;
+        let branch = self.parse_optional_branch()?;
+
+        let mut partitions = Vec::new();
+        if self.eat_keyword(Keyword::Partition) || self.eat_keyword(Keyword::Partitions) {
+            self.expect(&TokenKind::LParen)?;
+            if !self.eat(&TokenKind::Star) {
+                while !matches!(self.peek_kind(), TokenKind::RParen | TokenKind::Eof) {
+                    partitions.push(self.parse_attr_ident()?);
+                    if !self.eat(&TokenKind::Comma) {
+                        break;
+                    }
+                }
+            }
+            self.expect(&TokenKind::RParen)?;
+        }
+
+        let label = if self.at_keyword(Keyword::With)
+            && matches!(
+                self.peek_kind_at(1),
+                Some(TokenKind::Keyword(Keyword::Label))
+            ) {
+            self.advance();
+            self.advance();
+            Some(self.parse_attr_ident()?)
+        } else {
+            None
+        };
+
+        let columns = if self.at(&TokenKind::LParen)
+            && !matches!(
+                self.peek_kind_at(1),
+                Some(TokenKind::Keyword(
+                    Keyword::Select | Keyword::With | Keyword::Values
+                ))
+            ) {
+            self.parse_ident_list_parens()?
+        } else {
+            Vec::new()
+        };
+
+        let source = self.parse_query()?;
+        let end = self.prev_span();
+        Ok(InsertStmt {
+            overwrite,
+            table,
+            branch,
+            partitions,
+            label,
+            columns,
+            source,
+            span: start.merge(end),
+        })
+    }
+
+    fn parse_refresh_mv(&mut self) -> Result<RefreshMvStmt, ()> {
+        let start = self.current_span();
+        self.expect_keyword(Keyword::Refresh)?;
+        self.expect_keyword(Keyword::Materialized)?;
+        self.expect_keyword(Keyword::View)?;
+        let name = self.parse_table_ref()?;
+
+        let mut partitions = Vec::new();
+        let mut policy = None;
+        if self.eat_keyword(Keyword::Partitions) || self.eat_keyword(Keyword::Partition) {
+            partitions = self.parse_ident_list_parens()?;
+        } else if self.eat_keyword(Keyword::Complete) {
+            policy = Some("COMPLETE".to_string());
+        } else if self.eat_keyword(Keyword::Auto) {
+            policy = Some("AUTO".to_string());
+        }
+
+        let end = self.prev_span();
+        Ok(RefreshMvStmt {
+            name,
+            partitions,
+            policy,
+            span: start.merge(end),
+        })
+    }
+
+    fn parse_alter_table_branch(&mut self) -> Result<AlterTableBranchStmt, ()> {
+        let start = self.current_span();
+        self.expect_keyword(Keyword::Alter)?;
+        self.expect_keyword(Keyword::Table)?;
+        let table = self.parse_table_ref()?;
+
+        let mut if_not_exists = false;
+        let mut if_exists = false;
+        let op = if self.eat_keyword(Keyword::Create) {
+            let is_replace = if self.eat_keyword(Keyword::Or) {
+                self.expect_keyword(Keyword::Replace)?;
+                true
+            } else {
+                false
+            };
+            let is_branch = if self.eat_keyword(Keyword::Branch) {
+                true
+            } else {
+                self.expect_keyword(Keyword::Tag)?;
+                false
+            };
+            if self.eat_keyword(Keyword::If) {
+                self.expect_keyword(Keyword::Not)?;
+                self.expect_keyword(Keyword::Exists)?;
+                if_not_exists = true;
+            }
+            match (is_branch, is_replace) {
+                (true, false) => BranchOp::CreateBranch,
+                (true, true) => BranchOp::ReplaceBranch,
+                (false, false) => BranchOp::CreateTag,
+                (false, true) => BranchOp::ReplaceTag,
+            }
+        } else if self.eat_keyword(Keyword::Replace) {
+            let is_branch = if self.eat_keyword(Keyword::Branch) {
+                true
+            } else {
+                self.expect_keyword(Keyword::Tag)?;
+                false
+            };
+            if is_branch {
+                BranchOp::ReplaceBranch
+            } else {
+                BranchOp::ReplaceTag
+            }
+        } else if self.eat_keyword(Keyword::Drop) {
+            let is_branch = if self.eat_keyword(Keyword::Branch) {
+                true
+            } else {
+                self.expect_keyword(Keyword::Tag)?;
+                false
+            };
+            if self.eat_keyword(Keyword::If) {
+                self.expect_keyword(Keyword::Exists)?;
+                if_exists = true;
+            }
+            if is_branch {
+                BranchOp::DropBranch
+            } else {
+                BranchOp::DropTag
+            }
+        } else {
+            let span = self.current_span();
+            self.error(span, "expected CREATE, REPLACE, or DROP after ALTER TABLE");
+            return Err(());
+        };
+
+        let ref_name = self.parse_attr_ident()?;
+        while !matches!(self.peek_kind(), TokenKind::Semicolon | TokenKind::Eof) {
+            self.advance();
+        }
+        let end = self.prev_span();
+        Ok(AlterTableBranchStmt {
+            table,
+            op,
+            if_not_exists,
+            if_exists,
+            ref_name,
+            span: start.merge(end),
+        })
+    }
+
+    fn parse_create_table_after_create(&mut self, start: Span) -> Result<CreateTableStmt, ()> {
         let external = self.eat_keyword(Keyword::External);
         self.expect_keyword(Keyword::Table)?;
         let if_not_exists = if self.eat_keyword(Keyword::If) {
@@ -818,7 +1146,9 @@ impl Parser {
     fn parse_column_def(&mut self) -> Result<ColumnDef, ()> {
         let name = self.parse_attr_ident()?;
         let mut type_parts = Vec::new();
+        let mut agg_type = None;
         let mut nullable = None;
+        let mut default_expr = None;
         let mut comment = None;
         let mut depth = 0usize;
 
@@ -835,6 +1165,16 @@ impl Parser {
             }
             if depth == 0 && self.eat_keyword(Keyword::Null) {
                 nullable = Some(true);
+                continue;
+            }
+            if depth == 0 && self.eat_keyword(Keyword::Default) {
+                default_expr = Some(self.token_raw_text());
+                self.advance();
+                continue;
+            }
+            if depth == 0 && self.is_doris_agg_keyword() {
+                agg_type = Some(self.token_raw_text().to_ascii_uppercase());
+                self.advance();
                 continue;
             }
             if depth == 0 && self.is_ident_named("COMMENT") {
@@ -869,9 +1209,29 @@ impl Parser {
         Ok(ColumnDef {
             name,
             data_type: format_type_tokens(&type_parts),
+            agg_type,
             nullable,
+            default_expr,
             comment,
         })
+    }
+
+    fn is_doris_agg_keyword(&self) -> bool {
+        matches!(
+            self.peek_kind(),
+            TokenKind::Ident(s)
+                if matches!(
+                    s.to_ascii_uppercase().as_str(),
+                    "SUM"
+                        | "MAX"
+                        | "MIN"
+                        | "REPLACE"
+                        | "REPLACE_IF_NOT_NULL"
+                        | "HLL_UNION"
+                        | "BITMAP_UNION"
+                        | "QUANTILE_UNION"
+                )
+        ) || self.at_keyword(Keyword::Replace)
     }
 
     fn parse_query(&mut self) -> Result<Query, ()> {
@@ -1130,13 +1490,7 @@ impl Parser {
         }
 
         let name = self.parse_table_ref()?;
-        let branch = if let TokenKind::MacroIdent(b) = self.peek_kind().clone() {
-            let span = self.current_span();
-            self.advance();
-            Some(Ident::new(b, false, span))
-        } else {
-            None
-        };
+        let branch = self.parse_optional_branch()?;
 
         let time_travel = if self.eat_keyword(Keyword::For) {
             if self.eat_keyword(Keyword::Version) {
@@ -1519,6 +1873,18 @@ impl Parser {
             TokenKind::Keyword(Keyword::Case) => self.parse_case_expr(),
             TokenKind::Keyword(Keyword::Cast) => self.parse_cast_expr(false),
             TokenKind::Keyword(Keyword::TryCast) => self.parse_cast_expr(true),
+            TokenKind::Keyword(Keyword::Extract) => self.parse_extract_expr(),
+            TokenKind::Keyword(Keyword::Rollup) => {
+                self.advance();
+                let args = self.parse_expr_list_parens()?;
+                Ok(Expr::Rollup(args))
+            }
+            TokenKind::Keyword(Keyword::Cube) => {
+                self.advance();
+                let args = self.parse_expr_list_parens()?;
+                Ok(Expr::Cube(args))
+            }
+            TokenKind::Keyword(Keyword::Grouping) => self.parse_grouping_sets_expr(),
             TokenKind::LBracket => {
                 self.advance();
                 let mut elems = Vec::new();
@@ -1953,6 +2319,9 @@ impl Parser {
                 && (self.at_keyword(Keyword::Distributed)
                     || self.at_keyword(Keyword::Properties)
                     || self.at_keyword(Keyword::Index)
+                    || self.at_keyword(Keyword::As)
+                    || self.at_keyword(Keyword::Select)
+                    || self.at_keyword(Keyword::With)
                     || matches!(self.peek_kind(), TokenKind::Semicolon))
             {
                 break;
@@ -1995,6 +2364,52 @@ impl Parser {
         }
     }
 
+    fn parse_extract_expr(&mut self) -> Result<Expr, ()> {
+        self.expect_keyword(Keyword::Extract)?;
+        self.expect(&TokenKind::LParen)?;
+        let field = self.parse_attr_ident()?.value.to_ascii_uppercase();
+        self.expect_keyword(Keyword::From)?;
+        let expr = self.parse_expr()?;
+        self.expect(&TokenKind::RParen)?;
+        Ok(Expr::Extract {
+            field,
+            expr: Box::new(expr),
+        })
+    }
+
+    fn parse_grouping_sets_expr(&mut self) -> Result<Expr, ()> {
+        self.expect_keyword(Keyword::Grouping)?;
+        self.expect_keyword(Keyword::Sets)?;
+        self.expect(&TokenKind::LParen)?;
+        let mut sets = Vec::new();
+        while !matches!(self.peek_kind(), TokenKind::RParen | TokenKind::Eof) {
+            if self.eat(&TokenKind::LParen) {
+                sets.push(self.parse_comma_exprs_until_rparen()?);
+            } else {
+                sets.push(vec![self.parse_expr()?]);
+            }
+            if !self.eat(&TokenKind::Comma) {
+                break;
+            }
+        }
+        self.expect(&TokenKind::RParen)?;
+        Ok(Expr::GroupingSets(sets))
+    }
+
+    fn parse_optional_branch(&mut self) -> Result<Option<Ident>, ()> {
+        if let TokenKind::MacroIdent(b) = self.peek_kind().clone() {
+            let span = self.current_span();
+            self.advance();
+            if b.eq_ignore_ascii_case("branch") && self.eat(&TokenKind::LParen) {
+                let branch_name = self.parse_attr_ident()?;
+                self.expect(&TokenKind::RParen)?;
+                return Ok(Some(branch_name));
+            }
+            return Ok(Some(Ident::new(b, false, span)));
+        }
+        Ok(None)
+    }
+
     fn recover_to_item_boundary(&mut self) {
         while !self.at_eof() {
             if self.eat(&TokenKind::Semicolon) {
@@ -2009,6 +2424,9 @@ impl Parser {
                         | Keyword::Select
                         | Keyword::With
                         | Keyword::Create
+                        | Keyword::Insert
+                        | Keyword::Refresh
+                        | Keyword::Alter
                 )
             ) {
                 break;
@@ -2022,6 +2440,10 @@ impl Parser {
             .get(self.pos)
             .map(|t| &t.kind)
             .unwrap_or(&TokenKind::Eof)
+    }
+
+    fn peek_kind_at(&self, offset: usize) -> Option<&TokenKind> {
+        self.tokens.get(self.pos + offset).map(|t| &t.kind)
     }
 
     fn current_span(&self) -> Span {
@@ -2140,6 +2562,38 @@ fn parse_hint_body(raw: &str) -> Vec<Hint> {
             }
             "BROADCAST" => hints.push(Hint::Broadcast),
             "SHUFFLE" => hints.push(Hint::Shuffle),
+            "USE_MV" if parser.at(&TokenKind::LParen) => {
+                parser.advance();
+                let mut tables = Vec::new();
+                while !matches!(parser.peek_kind(), TokenKind::RParen | TokenKind::Eof) {
+                    if let Ok(tr) = parser.parse_table_ref() {
+                        tables.push(tr);
+                    } else {
+                        break;
+                    }
+                    if !parser.eat(&TokenKind::Comma) {
+                        break;
+                    }
+                }
+                let _ = parser.expect(&TokenKind::RParen);
+                hints.push(Hint::UseMv(tables));
+            }
+            "NO_USE_MV" if parser.at(&TokenKind::LParen) => {
+                parser.advance();
+                let mut tables = Vec::new();
+                while !matches!(parser.peek_kind(), TokenKind::RParen | TokenKind::Eof) {
+                    if let Ok(tr) = parser.parse_table_ref() {
+                        tables.push(tr);
+                    } else {
+                        break;
+                    }
+                    if !parser.eat(&TokenKind::Comma) {
+                        break;
+                    }
+                }
+                let _ = parser.expect(&TokenKind::RParen);
+                hints.push(Hint::NoUseMv(tables));
+            }
             _ => {
                 hints.push(Hint::Raw(raw.to_string()));
                 break;

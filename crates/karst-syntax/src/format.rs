@@ -3,10 +3,11 @@
 use std::fmt::Write;
 
 use crate::ast::{
-    AuditDef, BinaryOperator, CreateTableStmt, DorisBuckets, DorisDistribution, DorisIndex,
-    DorisKeyModel, DorisKeyType, DorisStorageSpec, Expr, FileItem, Hint, HotTierSpec,
-    HybridStorageSpec, HybridWriteMode, IcebergStorageSpec, Ident, JoinConstraint, JoinKind,
-    MacroDef, ModelDef, ModelHeader, ModelKind, OrderByExpr, Query, Select, SelectItem, SetExpr,
+    AlterTableBranchStmt, AuditDef, BinaryOperator, BranchOp, CreateMvStmt, CreateTableStmt,
+    CreateViewStmt, DorisBuckets, DorisDistribution, DorisIndex, DorisKeyModel, DorisKeyType,
+    DorisStorageSpec, Expr, FileItem, Hint, HotTierSpec, HybridStorageSpec, HybridWriteMode,
+    IcebergStorageSpec, Ident, InsertStmt, JoinConstraint, JoinKind, MacroDef, ModelDef,
+    ModelHeader, ModelKind, OrderByExpr, Query, RefreshMvStmt, Select, SelectItem, SetExpr,
     SetOperator, Statement, StorageSpec, TableFactor, TableRef, TableWithJoins, TimeTravel,
     UnaryOperator, WindowSpec,
 };
@@ -72,6 +73,11 @@ const fn item_span(item: &FileItem) -> Span {
         FileItem::Statement(s) => match s {
             Statement::Query(q) => q.span,
             Statement::CreateTable(c) => c.span,
+            Statement::CreateView(v) => v.span,
+            Statement::CreateMaterializedView(mv) => mv.span,
+            Statement::RefreshMaterializedView(r) => r.span,
+            Statement::Insert(i) => i.span,
+            Statement::AlterTableBranch(a) => a.span,
             Statement::Error(sp) => *sp,
         },
         FileItem::Error(sp) => *sp,
@@ -432,8 +438,150 @@ fn format_statement(stmt: &Statement, normalize: bool, out: &mut String) {
     match stmt {
         Statement::Query(q) => format_query(q, normalize, 0, out),
         Statement::CreateTable(ct) => format_create_table(ct, normalize, out),
+        Statement::CreateView(cv) => format_create_view(cv, normalize, out),
+        Statement::CreateMaterializedView(mv) => format_create_mv(mv, normalize, out),
+        Statement::RefreshMaterializedView(rmv) => format_refresh_mv(rmv, normalize, out),
+        Statement::Insert(ins) => format_insert(ins, normalize, out),
+        Statement::AlterTableBranch(alt) => format_alter_branch(alt, normalize, out),
         Statement::Error(_) => out.push_str("/* <statement-error> */"),
     }
+}
+
+fn format_create_view(cv: &CreateViewStmt, normalize: bool, out: &mut String) {
+    out.push_str("CREATE ");
+    if cv.or_replace {
+        out.push_str("OR REPLACE ");
+    }
+    out.push_str("VIEW ");
+    if cv.if_not_exists {
+        out.push_str("IF NOT EXISTS ");
+    }
+    format_table_ref(&cv.name, normalize, out);
+    if !cv.columns.is_empty() {
+        out.push_str(" (");
+        format_ident_list(&cv.columns, normalize, out);
+        out.push(')');
+    }
+    out.push_str(" AS\n");
+    format_query(&cv.query, normalize, 0, out);
+}
+
+fn format_create_mv(mv: &CreateMvStmt, normalize: bool, out: &mut String) {
+    out.push_str("CREATE MATERIALIZED VIEW ");
+    if mv.if_not_exists {
+        out.push_str("IF NOT EXISTS ");
+    }
+    format_table_ref(&mv.name, normalize, out);
+    if let Some(bm) = &mv.build_mode {
+        let _ = write!(out, " BUILD {bm}");
+    }
+    if mv.refresh_policy.is_some() || mv.refresh_trigger.is_some() {
+        out.push_str(" REFRESH");
+        if let Some(p) = &mv.refresh_policy {
+            let _ = write!(out, " {p}");
+        }
+        if let Some(t) = &mv.refresh_trigger {
+            let _ = write!(out, " {t}");
+        }
+    }
+    if let Some(pb) = &mv.partition_by {
+        let _ = write!(out, " PARTITION BY {pb}");
+    }
+    if let Some(st) = &mv.storage {
+        if let Some(km) = &st.key_model {
+            out.push(' ');
+            format_doris_key_model_ddl(km, normalize, out);
+        }
+        if let Some(dist) = &st.distributed_by {
+            out.push_str(" DISTRIBUTED BY ");
+            format_doris_distribution(dist, normalize, out);
+        }
+        for idx in &st.indexes {
+            out.push(' ');
+            format_doris_index(idx, normalize, out);
+        }
+        if !st.properties.is_empty() {
+            out.push(' ');
+            format_properties(&st.properties, out);
+        }
+    }
+    out.push_str(" AS\n");
+    format_query(&mv.query, normalize, 0, out);
+}
+
+fn format_refresh_mv(rmv: &RefreshMvStmt, normalize: bool, out: &mut String) {
+    out.push_str("REFRESH MATERIALIZED VIEW ");
+    format_table_ref(&rmv.name, normalize, out);
+    if !rmv.partitions.is_empty() {
+        out.push_str(" PARTITIONS (");
+        format_ident_list(&rmv.partitions, normalize, out);
+        out.push(')');
+    } else if let Some(pol) = &rmv.policy {
+        let _ = write!(out, " {pol}");
+    }
+}
+
+fn format_insert(ins: &InsertStmt, normalize: bool, out: &mut String) {
+    out.push_str(if ins.overwrite {
+        "INSERT OVERWRITE TABLE "
+    } else {
+        "INSERT INTO "
+    });
+    format_table_ref(&ins.table, normalize, out);
+    if let Some(branch) = &ins.branch {
+        out.push_str(" @BRANCH(");
+        format_ident(branch, normalize, out);
+        out.push(')');
+    }
+    if !ins.partitions.is_empty() {
+        out.push_str(" PARTITION (");
+        format_ident_list(&ins.partitions, normalize, out);
+        out.push(')');
+    }
+    if let Some(lbl) = &ins.label {
+        out.push_str(" WITH LABEL ");
+        format_ident(lbl, normalize, out);
+    }
+    if !ins.columns.is_empty() {
+        out.push_str(" (");
+        format_ident_list(&ins.columns, normalize, out);
+        out.push(')');
+    }
+    out.push('\n');
+    format_query(&ins.source, normalize, 0, out);
+}
+
+fn format_alter_branch(alt: &AlterTableBranchStmt, normalize: bool, out: &mut String) {
+    out.push_str("ALTER TABLE ");
+    format_table_ref(&alt.table, normalize, out);
+    let op_str = match alt.op {
+        BranchOp::CreateBranch => "CREATE BRANCH",
+        BranchOp::ReplaceBranch => "CREATE OR REPLACE BRANCH",
+        BranchOp::DropBranch => "DROP BRANCH",
+        BranchOp::CreateTag => "CREATE TAG",
+        BranchOp::ReplaceTag => "CREATE OR REPLACE TAG",
+        BranchOp::DropTag => "DROP TAG",
+    };
+    let _ = write!(out, " {op_str}");
+    if alt.if_not_exists {
+        out.push_str(" IF NOT EXISTS");
+    }
+    if alt.if_exists {
+        out.push_str(" IF EXISTS");
+    }
+    out.push(' ');
+    format_ident(&alt.ref_name, normalize, out);
+}
+
+fn format_doris_key_model_ddl(km: &DorisKeyModel, normalize: bool, out: &mut String) {
+    let kw = match km.key_type {
+        DorisKeyType::Duplicate => "DUPLICATE KEY",
+        DorisKeyType::Unique => "UNIQUE KEY",
+        DorisKeyType::Aggregate => "AGGREGATE KEY",
+    };
+    let _ = write!(out, "{kw} (");
+    format_ident_list(&km.columns, normalize, out);
+    out.push(')');
 }
 
 fn format_create_table(ct: &CreateTableStmt, normalize: bool, out: &mut String) {
@@ -455,8 +603,14 @@ fn format_create_table(ct: &CreateTableStmt, normalize: bool, out: &mut String) 
             out.push_str("  ");
             format_ident(&col.name, normalize, out);
             let _ = write!(out, " {}", col.data_type);
+            if let Some(agg) = &col.agg_type {
+                let _ = write!(out, " {agg}");
+            }
             if let Some(nullable) = col.nullable {
                 out.push_str(if nullable { " NULL" } else { " NOT NULL" });
+            }
+            if let Some(def) = &col.default_expr {
+                let _ = write!(out, " DEFAULT {def}");
             }
             if let Some(comment) = &col.comment {
                 let _ = write!(out, " COMMENT '{comment}'");
@@ -695,8 +849,9 @@ fn format_table_factor(tf: &TableFactor, normalize: bool, indent: usize, out: &m
         } => {
             format_table_ref(name, normalize, out);
             if let Some(b) = branch {
-                out.push('@');
+                out.push_str("@BRANCH(");
                 format_ident(b, normalize, out);
+                out.push(')');
             }
             if let Some(tt) = time_travel {
                 match tt.as_ref() {
@@ -755,6 +910,26 @@ fn format_hints(hints: &[Hint], normalize: bool, out: &mut String) {
             }
             Hint::Broadcast => out.push_str("BROADCAST"),
             Hint::Shuffle => out.push_str("SHUFFLE"),
+            Hint::UseMv(tables) => {
+                out.push_str("USE_MV(");
+                for (j, t) in tables.iter().enumerate() {
+                    if j > 0 {
+                        out.push_str(", ");
+                    }
+                    format_table_ref(t, normalize, out);
+                }
+                out.push(')');
+            }
+            Hint::NoUseMv(tables) => {
+                out.push_str("NO_USE_MV(");
+                for (j, t) in tables.iter().enumerate() {
+                    if j > 0 {
+                        out.push_str(", ");
+                    }
+                    format_table_ref(t, normalize, out);
+                }
+                out.push(')');
+            }
             Hint::Raw(raw) => out.push_str(raw),
         }
     }
@@ -988,6 +1163,48 @@ fn format_expr(expr: &Expr, normalize: bool, out: &mut String) {
             }
             out.push_str("EXISTS (");
             format_query(subquery, normalize, 0, out);
+            out.push(')');
+        }
+        Expr::Extract { field, expr } => {
+            let _ = write!(out, "EXTRACT({field} FROM ");
+            format_expr(expr, normalize, out);
+            out.push(')');
+        }
+        Expr::Rollup(exprs) => {
+            out.push_str("ROLLUP(");
+            for (i, e) in exprs.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                format_expr(e, normalize, out);
+            }
+            out.push(')');
+        }
+        Expr::Cube(exprs) => {
+            out.push_str("CUBE(");
+            for (i, e) in exprs.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                format_expr(e, normalize, out);
+            }
+            out.push(')');
+        }
+        Expr::GroupingSets(sets) => {
+            out.push_str("GROUPING SETS (");
+            for (i, set) in sets.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                out.push('(');
+                for (j, e) in set.iter().enumerate() {
+                    if j > 0 {
+                        out.push_str(", ");
+                    }
+                    format_expr(e, normalize, out);
+                }
+                out.push(')');
+            }
             out.push(')');
         }
         Expr::Error(_) => out.push_str("/* <expr-error> */"),

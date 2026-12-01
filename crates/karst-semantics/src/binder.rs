@@ -696,6 +696,41 @@ impl Binder<'_> {
                     transform: TransformKind::Expression,
                 }
             }
+            Expr::Extract { expr: inner, .. } => {
+                let info = self.infer_expr(inner, scopes, ctes);
+                ExprInfo {
+                    data_type: Some(DataType::Int),
+                    nullable: info.nullable,
+                    origins: info.origins,
+                    transform: TransformKind::Expression,
+                }
+            }
+            Expr::Rollup(exprs) | Expr::Cube(exprs) => {
+                let mut origins = Vec::new();
+                for e in exprs {
+                    origins.extend(self.infer_expr(e, scopes, ctes).origins);
+                }
+                ExprInfo {
+                    data_type: None,
+                    nullable: true,
+                    origins: dedup_origins(origins),
+                    transform: TransformKind::Expression,
+                }
+            }
+            Expr::GroupingSets(sets) => {
+                let mut origins = Vec::new();
+                for set in sets {
+                    for e in set {
+                        origins.extend(self.infer_expr(e, scopes, ctes).origins);
+                    }
+                }
+                ExprInfo {
+                    data_type: None,
+                    nullable: true,
+                    origins: dedup_origins(origins),
+                    transform: TransformKind::Expression,
+                }
+            }
             Expr::MacroVar(_) | Expr::MacroCall { .. } | Expr::Error(_) => ExprInfo {
                 data_type: None,
                 nullable: true,

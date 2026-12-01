@@ -3,8 +3,8 @@ use std::path::PathBuf;
 
 use karst_core::{
     build_dag, build_dry_run_plan, build_project_lineage, compute_fingerprints, expand_query,
-    load_project, sha256_hex, trace_column_lineage, validate_project, LoadedModel, LoadedProject,
-    MacroContext, MacroRegistry, PlanStep, ProjectConfig, WriteSemantics,
+    load_project, render_plan_sql, sha256_hex, trace_column_lineage, validate_project, LoadedModel,
+    LoadedProject, MacroContext, MacroRegistry, PlanStep, ProjectConfig, WriteSemantics,
 };
 use karst_semantics::{CanonicalTableRef, CatalogSnapshot};
 use karst_syntax::ast::FileItem;
@@ -497,4 +497,36 @@ SELECT CAST(1 AS LARGEINT) AS big_id, BITMAP_UNION(b) AS bm FROM raw.t;
         build_dry_run_plan(&project, "dev", &MacroContext::default_for_env("dev", "")).unwrap_err();
     assert!(errs.iter().any(|e| e.contains("LARGEINT")));
     assert!(errs.iter().any(|e| e.contains("BITMAP")));
+}
+
+#[test]
+fn renders_lakehouse_plan_and_round_trips_through_doris_parser() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/lakehouse");
+    let project = load_project(&root).expect("lakehouse project should load");
+    let plan =
+        build_dry_run_plan(&project, "prod", &MacroContext::default_for_env("prod", "")).unwrap();
+    let rendered = render_plan_sql(&project, &plan, "2026-10-31 00:00:00");
+    assert!(!rendered.is_empty());
+
+    let combined: String = rendered
+        .iter()
+        .map(|s| s.sql.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    assert!(combined.contains("INSERT OVERWRITE TABLE"));
+    assert!(combined.contains("WITH LABEL karst_"));
+    assert!(combined.contains("(order_id, customer_id, order_ts, avg_item_price)"));
+    assert!(combined.contains("CREATE MATERIALIZED VIEW IF NOT EXISTS"));
+    assert!(combined.contains("REFRESH MATERIALIZED VIEW"));
+    assert!(combined.contains("CREATE OR REPLACE VIEW"));
+    assert!(combined.contains("UNION ALL"));
+    assert!(combined.contains("WHERE event_ts >= '2026-10-31 00:00:00'"));
+
+    let reparsed = parse_file(&combined);
+    assert!(
+        reparsed.diagnostics.is_empty(),
+        "rendered SQL failed round-trip parse: {:?}\nSQL:\n{combined}",
+        reparsed.diagnostics
+    );
 }

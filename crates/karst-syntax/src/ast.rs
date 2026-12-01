@@ -45,6 +45,8 @@ pub enum Hint {
     Leading(Vec<Ident>),
     Broadcast,
     Shuffle,
+    UseMv(Vec<TableRef>),
+    NoUseMv(Vec<TableRef>),
     Raw(String),
 }
 
@@ -206,7 +208,75 @@ pub struct AuditDef {
 pub enum Statement {
     Query(Box<Query>),
     CreateTable(Box<CreateTableStmt>),
+    CreateView(Box<CreateViewStmt>),
+    CreateMaterializedView(Box<CreateMvStmt>),
+    RefreshMaterializedView(Box<RefreshMvStmt>),
+    Insert(Box<InsertStmt>),
+    AlterTableBranch(Box<AlterTableBranchStmt>),
     Error(Span),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct InsertStmt {
+    pub overwrite: bool,
+    pub table: TableRef,
+    pub branch: Option<Ident>,
+    pub partitions: Vec<Ident>,
+    pub label: Option<Ident>,
+    pub columns: Vec<Ident>,
+    pub source: Query,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CreateViewStmt {
+    pub or_replace: bool,
+    pub if_not_exists: bool,
+    pub name: TableRef,
+    pub columns: Vec<Ident>,
+    pub query: Query,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CreateMvStmt {
+    pub if_not_exists: bool,
+    pub name: TableRef,
+    pub build_mode: Option<String>,
+    pub refresh_policy: Option<String>,
+    pub refresh_trigger: Option<String>,
+    pub partition_by: Option<String>,
+    pub storage: Option<DorisStorageSpec>,
+    pub query: Query,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RefreshMvStmt {
+    pub name: TableRef,
+    pub partitions: Vec<Ident>,
+    pub policy: Option<String>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BranchOp {
+    CreateBranch,
+    ReplaceBranch,
+    DropBranch,
+    CreateTag,
+    ReplaceTag,
+    DropTag,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AlterTableBranchStmt {
+    pub table: TableRef,
+    pub op: BranchOp,
+    pub if_not_exists: bool,
+    pub if_exists: bool,
+    pub ref_name: Ident,
+    pub span: Span,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -223,7 +293,9 @@ pub struct CreateTableStmt {
 pub struct ColumnDef {
     pub name: Ident,
     pub data_type: String,
+    pub agg_type: Option<String>,
     pub nullable: Option<bool>,
+    pub default_expr: Option<String>,
     pub comment: Option<String>,
 }
 
@@ -468,5 +540,12 @@ pub enum Expr {
         subquery: Box<Query>,
         negated: bool,
     },
+    Extract {
+        field: String,
+        expr: Box<Expr>,
+    },
+    Rollup(Vec<Expr>),
+    Cube(Vec<Expr>),
+    GroupingSets(Vec<Vec<Expr>>),
     Error(Span),
 }

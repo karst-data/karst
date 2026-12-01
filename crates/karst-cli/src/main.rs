@@ -6,7 +6,7 @@ use std::process;
 
 use karst_core::{
     build_dag, build_dry_run_plan, build_project_lineage, expand_query, load_project,
-    trace_column_lineage, validate_project, MacroContext,
+    render_plan_sql, trace_column_lineage, validate_project, MacroContext,
 };
 use karst_semantics::{
     classify_hint, extract_file_dependencies, parse_data_type, validate_type_for_storage,
@@ -49,6 +49,10 @@ fn main() {
             cmd_lineage(Path::new(path), target);
             return;
         }
+        "render" => {
+            cmd_render(Path::new(path), &args[2..]);
+            return;
+        }
         _ => {}
     }
 
@@ -83,8 +87,68 @@ fn print_usage() {
            karst check   <file>\n  \
            karst dag     <project_dir>\n  \
            karst plan    <project_dir> [--env <env>] [--start <ts>] [--end <ts>] [--json]\n  \
-           karst lineage <project_dir> <model>.<column>"
+           karst lineage <project_dir> <model>.<column>\n  \
+           karst render  <project_dir> [--env <env>] [--cutoff <ts>]"
     );
+}
+
+fn cmd_render(root: &Path, flags: &[String]) {
+    let project = match load_project(root) {
+        Ok(p) => p,
+        Err(errs) => {
+            for e in errs {
+                eprintln!("{e}");
+            }
+            process::exit(1);
+        }
+    };
+
+    let mut env_name = project.config.default_env.clone();
+    let mut cutoff = "2026-10-31 00:00:00".to_string();
+    let mut i = 0;
+    while i < flags.len() {
+        match flags[i].as_str() {
+            "--env" => {
+                if let Some(v) = flags.get(i + 1) {
+                    env_name = v.clone();
+                    i += 2;
+                } else {
+                    eprintln!("error: `--env` requires a value");
+                    process::exit(2);
+                }
+            }
+            "--cutoff" => {
+                if let Some(v) = flags.get(i + 1) {
+                    cutoff = v.clone();
+                    i += 2;
+                } else {
+                    eprintln!("error: `--cutoff` requires a value");
+                    process::exit(2);
+                }
+            }
+            other => {
+                eprintln!("error: unknown flag `{other}`");
+                process::exit(2);
+            }
+        }
+    }
+
+    let ctx = MacroContext::default_for_env(&env_name, "");
+    let plan = match build_dry_run_plan(&project, &env_name, &ctx) {
+        Ok(p) => p,
+        Err(errs) => {
+            for e in errs {
+                eprintln!("plan error: {e}");
+            }
+            process::exit(1);
+        }
+    };
+
+    let rendered = render_plan_sql(&project, &plan, &cutoff);
+    for step in rendered {
+        println!("-- step: {} | model: {}", step.step_id, step.model);
+        println!("{}\n", step.sql);
+    }
 }
 
 fn cmd_lineage(root: &Path, target: &str) {

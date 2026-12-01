@@ -15,8 +15,15 @@ pub fn extract_file_dependencies(items: &[FileItem]) -> Vec<TableRef> {
             FileItem::Model(m) => m.query.as_ref(),
             FileItem::Audit(a) => Some(&a.query),
             FileItem::Statement(Statement::Query(q)) => Some(q.as_ref()),
-            FileItem::Statement(Statement::CreateTable(_))
-            | FileItem::Statement(Statement::Error(_))
+            FileItem::Statement(Statement::Insert(ins)) => Some(&ins.source),
+            FileItem::Statement(Statement::CreateView(cv)) => Some(&cv.query),
+            FileItem::Statement(Statement::CreateMaterializedView(mv)) => Some(&mv.query),
+            FileItem::Statement(
+                Statement::CreateTable(_)
+                | Statement::RefreshMaterializedView(_)
+                | Statement::AlterTableBranch(_)
+                | Statement::Error(_),
+            )
             | FileItem::Macro(_)
             | FileItem::Error(_) => None,
         };
@@ -207,10 +214,22 @@ impl DepCollector {
                     }
                 }
             }
-            Expr::Lambda { body, .. } => self.visit_expr(body, ctes),
-            Expr::MacroCall { args, .. } | Expr::ArrayLit(args) => {
+            Expr::Lambda { body, .. } | Expr::Extract { expr: body, .. } => {
+                self.visit_expr(body, ctes)
+            }
+            Expr::MacroCall { args, .. }
+            | Expr::ArrayLit(args)
+            | Expr::Rollup(args)
+            | Expr::Cube(args) => {
                 for a in args {
                     self.visit_expr(a, ctes);
+                }
+            }
+            Expr::GroupingSets(sets) => {
+                for set in sets {
+                    for e in set {
+                        self.visit_expr(e, ctes);
+                    }
                 }
             }
             Expr::Subquery(q) | Expr::Exists { subquery: q, .. } => {

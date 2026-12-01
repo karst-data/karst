@@ -252,6 +252,30 @@ pub enum Keyword {
     Years,
     Replace,
     Temporary,
+    Insert,
+    Into,
+    Overwrite,
+    Label,
+    Build,
+    Immediate,
+    Deferred,
+    Refresh,
+    Manual,
+    Complete,
+    Materialized,
+    Grouping,
+    Sets,
+    Rollup,
+    Cube,
+    Extract,
+    Branch,
+    Tag,
+    Alter,
+    Drop,
+    Default,
+    UseMv,
+    NoUseMv,
+    Partitions,
 }
 
 impl Keyword {
@@ -371,6 +395,30 @@ impl Keyword {
             "YEARS" => Some(Self::Years),
             "REPLACE" => Some(Self::Replace),
             "TEMPORARY" => Some(Self::Temporary),
+            "INSERT" => Some(Self::Insert),
+            "INTO" => Some(Self::Into),
+            "OVERWRITE" => Some(Self::Overwrite),
+            "LABEL" => Some(Self::Label),
+            "BUILD" => Some(Self::Build),
+            "IMMEDIATE" => Some(Self::Immediate),
+            "DEFERRED" => Some(Self::Deferred),
+            "REFRESH" => Some(Self::Refresh),
+            "MANUAL" => Some(Self::Manual),
+            "COMPLETE" => Some(Self::Complete),
+            "MATERIALIZED" => Some(Self::Materialized),
+            "GROUPING" => Some(Self::Grouping),
+            "SETS" => Some(Self::Sets),
+            "ROLLUP" => Some(Self::Rollup),
+            "CUBE" => Some(Self::Cube),
+            "EXTRACT" => Some(Self::Extract),
+            "BRANCH" => Some(Self::Branch),
+            "TAG" => Some(Self::Tag),
+            "ALTER" => Some(Self::Alter),
+            "DROP" => Some(Self::Drop),
+            "DEFAULT" => Some(Self::Default),
+            "USE_MV" => Some(Self::UseMv),
+            "NO_USE_MV" => Some(Self::NoUseMv),
+            "PARTITIONS" => Some(Self::Partitions),
             _ => None,
         }
     }
@@ -491,6 +539,30 @@ impl Keyword {
             Self::Years => "YEARS",
             Self::Replace => "REPLACE",
             Self::Temporary => "TEMPORARY",
+            Self::Insert => "INSERT",
+            Self::Into => "INTO",
+            Self::Overwrite => "OVERWRITE",
+            Self::Label => "LABEL",
+            Self::Build => "BUILD",
+            Self::Immediate => "IMMEDIATE",
+            Self::Deferred => "DEFERRED",
+            Self::Refresh => "REFRESH",
+            Self::Manual => "MANUAL",
+            Self::Complete => "COMPLETE",
+            Self::Materialized => "MATERIALIZED",
+            Self::Grouping => "GROUPING",
+            Self::Sets => "SETS",
+            Self::Rollup => "ROLLUP",
+            Self::Cube => "CUBE",
+            Self::Extract => "EXTRACT",
+            Self::Branch => "BRANCH",
+            Self::Tag => "TAG",
+            Self::Alter => "ALTER",
+            Self::Drop => "DROP",
+            Self::Default => "DEFAULT",
+            Self::UseMv => "USE_MV",
+            Self::NoUseMv => "NO_USE_MV",
+            Self::Partitions => "PARTITIONS",
         }
     }
 
@@ -561,6 +633,23 @@ impl Keyword {
                 | Self::Years
                 | Self::Of
                 | Self::Offset
+                | Self::Label
+                | Self::Build
+                | Self::Immediate
+                | Self::Deferred
+                | Self::Refresh
+                | Self::Manual
+                | Self::Complete
+                | Self::Materialized
+                | Self::Grouping
+                | Self::Sets
+                | Self::Rollup
+                | Self::Cube
+                | Self::Extract
+                | Self::Branch
+                | Self::Tag
+                | Self::Partitions
+                | Self::Default
         )
     }
 }
