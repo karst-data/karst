@@ -5,8 +5,8 @@ use karst_core::{build_dry_run_plan, load_project, MacroContext};
 use karst_exec::{
     cancel_temporal_step, compile_audit_sql, execute_plan_locally, execute_temporal_step,
     extract_temporal_step_requests, is_retry_safe, load_project_tests, render_model_test_sql,
-    run_model_test, task_queue_for_step, EnvStrategyKind, ExecutionConfig, StepStatus,
-    TemporalStepRequest,
+    rollback_environment, run_model_test, task_queue_for_step, EnvStrategyKind, ExecutionConfig,
+    RollbackConfig, StepStatus, TemporalStepRequest,
 };
 use karst_state::{SnapshotRecord, SqliteStateStore, StateStore};
 use karst_syntax::parse_file;
@@ -376,4 +376,112 @@ fn evict_hot_partitions_enforces_watermark_invariant_in_local_and_temporal() {
         .unwrap_or("")
         .contains("exceeds view_cutoff_ts"));
     assert!(t_sql.executed_sql().is_empty());
+}
+
+#[test]
+fn rollback_environment_swaps_views_and_advances_epoch_to_previous_plan() {
+    let mut project = load_project(&lakehouse_root()).expect("lakehouse project loads");
+    let mut ctx = MacroContext::default_for_env("prod", "");
+    ctx.start_ts = "2026-10-30 00:00:00".to_string();
+    ctx.end_ts = "2026-10-31 00:00:00".to_string();
+
+    let state = SqliteStateStore::open_in_memory().expect("in-memory sqlite");
+
+    // Apply v1 -> env_epoch 1
+    let plan_v1 = build_dry_run_plan(&project, "prod", &ctx).expect("v1 plan succeeds");
+    let v1_bindings: std::collections::BTreeMap<String, String> = plan_v1
+        .models
+        .iter()
+        .map(|m| (m.name.clone(), m.fingerprints.snapshot_id.clone()))
+        .collect();
+    let v1_gold_tbl = plan_v1
+        .models
+        .iter()
+        .find(|m| m.name.ends_with("orders_daily_mv"))
+        .unwrap()
+        .physical_targets[0]
+        .table_fqn
+        .clone();
+
+    let mut mock_v1 = MockSqlExecutor::new();
+    let r1 = execute_plan_locally(
+        &project,
+        &plan_v1,
+        &mut mock_v1,
+        &state,
+        &ExecutionConfig {
+            env_name: "prod".to_string(),
+            view_cutoff_ts: "2026-10-31 00:00:00".to_string(),
+            strategy: EnvStrategyKind::DorisView,
+            fail_fast_on_audit: true,
+            now_ts: 1_793_404_800,
+            expires_at: None,
+            temporal_workflow_id: None,
+        },
+    )
+    .expect("v1 apply succeeds");
+    assert_eq!(r1.new_env_epoch, Some(1));
+
+    // Mutate gold_orders_mv query -> v2 with a distinct snapshot_id -> env_epoch 2
+    let gold_idx = project
+        .models
+        .iter()
+        .position(|m| m.canonical_name.table == "orders_daily_mv")
+        .unwrap();
+    let mutated_sql = std::fs::read_to_string(&project.models[gold_idx].path)
+        .unwrap()
+        .replace("'confirmed' AS status", "'shipped' AS status");
+    let parsed_v2 = parse_file(&mutated_sql);
+    assert!(parsed_v2.diagnostics.is_empty());
+    if let karst_syntax::ast::FileItem::Model(mdef) = parsed_v2.value.into_iter().next().unwrap() {
+        project.models[gold_idx].def = *mdef;
+    }
+
+    let plan_v2 = build_dry_run_plan(&project, "prod", &ctx).expect("v2 plan succeeds");
+    assert_ne!(plan_v2.plan_id, plan_v1.plan_id);
+    let mut mock_v2 = MockSqlExecutor::new();
+    let r2 = execute_plan_locally(
+        &project,
+        &plan_v2,
+        &mut mock_v2,
+        &state,
+        &ExecutionConfig {
+            env_name: "prod".to_string(),
+            view_cutoff_ts: "2026-10-31 00:00:00".to_string(),
+            strategy: EnvStrategyKind::DorisView,
+            fail_fast_on_audit: true,
+            now_ts: 1_793_404_900,
+            expires_at: None,
+            temporal_workflow_id: None,
+        },
+    )
+    .expect("v2 apply succeeds");
+    assert_eq!(r2.new_env_epoch, Some(2));
+
+    // Rollback without specifying --to-plan selects plan_v1 and advances epoch to 3
+    let mut mock_rb = MockSqlExecutor::new();
+    let rb = rollback_environment(
+        &mut mock_rb,
+        &state,
+        &RollbackConfig {
+            env_name: "prod".to_string(),
+            target_plan_id: None,
+            strategy: EnvStrategyKind::DorisView,
+            now_ts: 1_793_405_000,
+        },
+    )
+    .expect("rollback succeeds");
+
+    assert_eq!(rb.to_plan_id, plan_v1.plan_id);
+    assert_eq!(rb.new_env_epoch, 3);
+    assert_eq!(rb.bindings_restored, plan_v1.models.len());
+    assert!(mock_rb
+        .executed_sql()
+        .iter()
+        .any(|s| s.contains("CREATE OR REPLACE VIEW") && s.contains(&v1_gold_tbl)));
+
+    let restored_bindings = state.get_environment_bindings("prod").unwrap();
+    for b in restored_bindings {
+        assert_eq!(v1_bindings.get(&b.model_name), Some(&b.snapshot_id));
+    }
 }

@@ -519,3 +519,152 @@ fn cli_lsp_stdio_initialize_diagnostics_and_shutdown() {
         "expected shutdown response with id=2"
     );
 }
+
+#[test]
+fn cli_envs_history_rollback_and_expire_ttl_lifecycle() {
+    let tmp = TempDir::new("karst_cli_e2e_lifecycle");
+    let proj_dir = tmp.path().join("lifecycle_proj");
+    let state_db = tmp.path().join("state.db");
+    let proj = proj_dir.to_str().unwrap();
+    let db = state_db.to_str().unwrap();
+
+    let out = run_karst(&["init", proj]);
+    assert!(out.status.success(), "init stderr: {}", stderr_str(&out));
+
+    // Apply v1 to ephemeral env `pr_42` with a 3600s TTL
+    let out = run_karst(&[
+        "apply",
+        proj,
+        "--env",
+        "pr_42",
+        "--state",
+        db,
+        "--ttl",
+        "3600",
+        "--dry-run",
+    ]);
+    assert!(
+        out.status.success(),
+        "apply v1 stderr: {}",
+        stderr_str(&out)
+    );
+    assert!(stdout_str(&out).contains("env_epoch=1"));
+
+    let extract_orders_snap = |status_text: &str| -> String {
+        status_text
+            .lines()
+            .find(|l| l.contains("orders") && l.contains("snapshot="))
+            .expect("orders binding line in status")
+            .split("snapshot=")
+            .nth(1)
+            .unwrap()
+            .split("..")
+            .next()
+            .unwrap()
+            .to_string()
+    };
+
+    let out = run_karst(&["status", "--state", db, "--env", "pr_42"]);
+    assert!(
+        out.status.success(),
+        "status v1 stderr: {}",
+        stderr_str(&out)
+    );
+    let snap_v1 = extract_orders_snap(&stdout_str(&out));
+
+    // Mutate models/orders.sql to add `'v2' AS rev`
+    let orders_path = proj_dir.join("models/orders.sql");
+    let orig_orders = fs::read_to_string(&orders_path).unwrap();
+    let updated_orders = orig_orders.replace(
+        "@safe_div(o.net_revenue, o.item_count) AS avg_item_price",
+        "@safe_div(o.net_revenue, o.item_count) AS avg_item_price,\n  'v2' AS rev",
+    );
+    assert_ne!(orig_orders, updated_orders);
+    fs::write(&orders_path, updated_orders).unwrap();
+
+    // Apply v2 -> epoch 2 with distinct orders snapshot
+    let out = run_karst(&[
+        "apply",
+        proj,
+        "--env",
+        "pr_42",
+        "--state",
+        db,
+        "--ttl",
+        "3600",
+        "--dry-run",
+    ]);
+    assert!(
+        out.status.success(),
+        "apply v2 stderr: {}",
+        stderr_str(&out)
+    );
+    assert!(stdout_str(&out).contains("env_epoch=2"));
+
+    let out = run_karst(&["status", "--state", db, "--env", "pr_42"]);
+    assert!(
+        out.status.success(),
+        "status v2 stderr: {}",
+        stderr_str(&out)
+    );
+    let status_v2 = stdout_str(&out);
+    assert!(status_v2.contains("Environment `pr_42` (epoch=2"));
+    let snap_v2 = extract_orders_snap(&status_v2);
+    assert_ne!(snap_v1, snap_v2);
+
+    // `envs` lists `pr_42` at epoch=2 with non-never expiration
+    let out = run_karst(&["envs", "--state", db]);
+    assert!(out.status.success(), "envs stderr: {}", stderr_str(&out));
+    let envs_txt = stdout_str(&out);
+    assert!(envs_txt.contains("pr_42"));
+    assert!(envs_txt.contains("epoch=2"));
+    assert!(!envs_txt.contains("expires_at=never"));
+
+    // `history` lists both applied plans
+    let out = run_karst(&["history", "--state", db, "--env", "pr_42"]);
+    assert!(out.status.success(), "history stderr: {}", stderr_str(&out));
+    let hist_txt = stdout_str(&out);
+    let applied_plan_lines = hist_txt
+        .lines()
+        .filter(|l| l.contains("plan_") && l.contains("status=applied"))
+        .count();
+    assert_eq!(applied_plan_lines, 2, "unexpected history:\n{hist_txt}");
+
+    // `rollback` reverts `pr_42` to v1 and bumps env_epoch to 3
+    let out = run_karst(&["rollback", "--state", db, "--env", "pr_42", "--dry-run"]);
+    assert!(
+        out.status.success(),
+        "rollback stderr: {}",
+        stderr_str(&out)
+    );
+    let rb_txt = stdout_str(&out);
+    assert!(rb_txt.contains("Rolled back `pr_42`"));
+    assert!(rb_txt.contains("env_epoch=3"));
+
+    let out = run_karst(&["status", "--state", db, "--env", "pr_42"]);
+    assert!(
+        out.status.success(),
+        "status after rollback stderr: {}",
+        stderr_str(&out)
+    );
+    let status_v3 = stdout_str(&out);
+    assert!(status_v3.contains("epoch=3"));
+    assert_eq!(extract_orders_snap(&status_v3), snap_v1);
+
+    // `expire-env` marks `pr_42` expired, and `gc --keep-recent 0 --dry-run` succeeds
+    let out = run_karst(&["expire-env", "--state", db, "--env", "pr_42"]);
+    assert!(
+        out.status.success(),
+        "expire-env stderr: {}",
+        stderr_str(&out)
+    );
+    assert!(stdout_str(&out).contains("Expired environment `pr_42`"));
+
+    let out = run_karst(&["gc", "--state", db, "--keep-recent", "0", "--dry-run"]);
+    assert!(out.status.success(), "gc stderr: {}", stderr_str(&out));
+    let gc_json = parse_json(&stdout_str(&out)).expect("valid gc JSON");
+    assert_eq!(
+        gc_json.get("status").and_then(JsonValue::as_str),
+        Some("ok")
+    );
+}

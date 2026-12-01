@@ -6,11 +6,13 @@ use std::collections::BTreeMap;
 use karst_adapter_doris::{
     DorisViewEnv, IcebergBranchWapEnv, SqlExecutor, VirtualEnvBinding, VirtualEnvStrategy,
 };
+use karst_catalog_gravitino::{parse_json, JsonValue};
 use karst_core::{
     render_plan_sql, ExecutionPlan, LoadedModel, LoadedProject, PlanStep, PlannedModel,
 };
 use karst_state::{
-    parse_utc_timestamp, EnvBindingRecord, PlanRecord, SnapshotRecord, StateStore, TimeInterval,
+    format_utc_timestamp, parse_utc_timestamp, EnvBindingRecord, PlanRecord, SnapshotRecord,
+    StateStore, TimeInterval,
 };
 use karst_syntax::ast::StorageSpec;
 
@@ -486,6 +488,246 @@ pub fn execute_plan_locally(
         steps: step_logs,
         succeeded,
     })
+}
+
+#[derive(Debug, Clone)]
+pub struct RollbackConfig {
+    pub env_name: String,
+    pub target_plan_id: Option<String>,
+    pub strategy: EnvStrategyKind,
+    pub now_ts: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RollbackReport {
+    pub env_name: String,
+    pub from_plan_id: Option<String>,
+    pub to_plan_id: String,
+    pub rollback_plan_id: String,
+    pub new_env_epoch: i64,
+    pub bindings_restored: usize,
+    pub statements_executed: Vec<String>,
+}
+
+/// Instant, zero-compute rollback of `env_name` to a previously applied `PlanRecord`.
+/// Re-points virtual views (or Iceberg branches) to the frozen physical table snapshots
+/// recorded in `target_plan.plan_json` and atomically advances `env_epoch`.
+pub fn rollback_environment(
+    sql_exec: &mut dyn SqlExecutor,
+    state: &dyn StateStore,
+    cfg: &RollbackConfig,
+) -> Result<RollbackReport, String> {
+    let env = state
+        .get_environment(&cfg.env_name)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("environment `{}` has not been initialized", cfg.env_name))?;
+
+    let target_plan = match &cfg.target_plan_id {
+        Some(id) => {
+            let p = state
+                .get_plan(id)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| format!("plan `{id}` not found in state store"))?;
+            if p.env_name != cfg.env_name {
+                return Err(format!(
+                    "plan `{id}` belongs to environment `{}`, expected `{}`",
+                    p.env_name, cfg.env_name
+                ));
+            }
+            if p.status != "applied" {
+                return Err(format!(
+                    "cannot rollback to plan `{id}` with status `{}` (expected `applied`)",
+                    p.status
+                ));
+            }
+            p
+        }
+        None => {
+            let history = state
+                .list_plans(&cfg.env_name, 50)
+                .map_err(|e| e.to_string())?;
+            history
+                .into_iter()
+                .find(|p| {
+                    p.status == "applied"
+                        && Some(p.plan_id.as_str()) != env.active_plan_id.as_deref()
+                })
+                .ok_or_else(|| {
+                    format!(
+                        "no previous applied plan found for environment `{}`",
+                        cfg.env_name
+                    )
+                })?
+        }
+    };
+
+    let existing_bindings: BTreeMap<String, EnvBindingRecord> = state
+        .get_environment_bindings(&cfg.env_name)
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .map(|b| (b.model_name.clone(), b))
+        .collect();
+
+    let plan_root = parse_json(&target_plan.plan_json)
+        .map_err(|e| format!("corrupt plan_json for `{}`: {e}", target_plan.plan_id))?;
+
+    let mut watermark_by_model: BTreeMap<String, String> = BTreeMap::new();
+    if let Some(steps) = plan_root.get("steps").and_then(JsonValue::as_array) {
+        for s in steps {
+            if let (Some(m), Some(wm)) = (
+                s.get("model").and_then(JsonValue::as_str),
+                s.get("watermark_column").and_then(JsonValue::as_str),
+            ) {
+                watermark_by_model.insert(m.to_string(), wm.to_string());
+            }
+        }
+    }
+
+    let models = plan_root
+        .get("models")
+        .and_then(JsonValue::as_array)
+        .ok_or_else(|| format!("plan `{}` is missing `models` array", target_plan.plan_id))?;
+
+    let mut vbindings = Vec::with_capacity(models.len());
+    let mut state_bindings = Vec::with_capacity(models.len());
+
+    for m in models {
+        let model_name = m
+            .get("name")
+            .and_then(JsonValue::as_str)
+            .ok_or_else(|| "planned model entry missing `name`".to_string())?
+            .to_string();
+        let snapshot_id = m
+            .get("snapshot_id")
+            .and_then(JsonValue::as_str)
+            .ok_or_else(|| format!("model `{model_name}` missing `snapshot_id`"))?
+            .to_string();
+
+        if state
+            .get_snapshot(&snapshot_id)
+            .map_err(|e| e.to_string())?
+            .is_none()
+        {
+            return Err(format!(
+                "cannot rollback `{model_name}`: snapshot `{snapshot_id}` is missing or was purged by GC"
+            ));
+        }
+
+        let targets = m
+            .get("physical_targets")
+            .and_then(JsonValue::as_array)
+            .unwrap_or(&[]);
+        let primary_table_fqn = targets
+            .first()
+            .and_then(|t| t.get("table_fqn"))
+            .and_then(JsonValue::as_str)
+            .unwrap_or(&model_name)
+            .to_string();
+        let cold_table_fqn = targets
+            .iter()
+            .find(|t| t.get("tier").and_then(JsonValue::as_str) == Some("cold"))
+            .and_then(|t| t.get("table_fqn"))
+            .and_then(JsonValue::as_str)
+            .map(str::to_string);
+
+        let cols: Vec<String> = m
+            .get("output_columns")
+            .and_then(JsonValue::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|c| {
+                        c.get("name")
+                            .and_then(JsonValue::as_str)
+                            .map(str::to_string)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let prev_binding = existing_bindings.get(&model_name);
+        let virtual_view_fqn = prev_binding.map_or_else(
+            || derive_virtual_view_name_from_fqn(&cfg.env_name, &model_name),
+            |b| b.virtual_ref.clone(),
+        );
+        let cutoff_epoch = if cold_table_fqn.is_some() {
+            prev_binding.and_then(|b| b.view_cutoff_ts)
+        } else {
+            None
+        };
+        let cutoff_str = cutoff_epoch.map(format_utc_timestamp);
+
+        vbindings.push(VirtualEnvBinding {
+            env_name: cfg.env_name.clone(),
+            model_name: model_name.clone(),
+            virtual_view_fqn: virtual_view_fqn.clone(),
+            primary_table_fqn,
+            cold_table_fqn,
+            watermark_column: watermark_by_model.get(&model_name).cloned(),
+            view_cutoff_ts: cutoff_str,
+            columns: cols,
+        });
+
+        state_bindings.push(EnvBindingRecord {
+            env_name: cfg.env_name.clone(),
+            model_name,
+            snapshot_id,
+            virtual_ref: virtual_view_fqn,
+            view_cutoff_ts: cutoff_epoch,
+        });
+    }
+
+    let statements_executed = match &cfg.strategy {
+        EnvStrategyKind::DorisView => DorisViewEnv.promote(sql_exec, &vbindings)?,
+        EnvStrategyKind::IcebergBranchWap { branch_prefix } => IcebergBranchWapEnv {
+            branch_prefix: branch_prefix.clone(),
+        }
+        .promote(sql_exec, &vbindings)?,
+    };
+
+    let rollback_plan_id = format!("rollback_{}_e{}", target_plan.plan_id, env.env_epoch + 1);
+    state
+        .record_plan(&PlanRecord {
+            plan_id: rollback_plan_id.clone(),
+            env_name: cfg.env_name.clone(),
+            base_env_epoch: env.env_epoch,
+            status: "running".to_string(),
+            plan_json: target_plan.plan_json,
+            catalog_snapshot_json: target_plan.catalog_snapshot_json,
+            temporal_workflow_id: None,
+            created_at: cfg.now_ts,
+            completed_at: None,
+        })
+        .map_err(|e| e.to_string())?;
+
+    let new_env_epoch = state
+        .promote_environment(
+            &cfg.env_name,
+            env.env_epoch,
+            &rollback_plan_id,
+            &state_bindings,
+            env.expires_at,
+            cfg.now_ts,
+        )
+        .map_err(|e| e.to_string())?;
+
+    Ok(RollbackReport {
+        env_name: cfg.env_name.clone(),
+        from_plan_id: env.active_plan_id,
+        to_plan_id: target_plan.plan_id,
+        rollback_plan_id,
+        new_env_epoch,
+        bindings_restored: state_bindings.len(),
+        statements_executed,
+    })
+}
+
+fn derive_virtual_view_name_from_fqn(env: &str, model_fqn: &str) -> String {
+    let parts: Vec<&str> = model_fqn.split('.').collect();
+    match parts.as_slice() {
+        [_, cat, sch, tbl] | [cat, sch, tbl] => format!("{cat}.{env}_{sch}.{tbl}"),
+        [sch, tbl] => format!("{env}_{sch}.{tbl}"),
+        _ => format!("{env}.{model_fqn}"),
+    }
 }
 
 fn derive_virtual_view_name(env: &str, loaded: Option<&LoadedModel>, fallback: &str) -> String {

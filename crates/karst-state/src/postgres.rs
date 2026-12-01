@@ -176,6 +176,44 @@ impl StateStore for PostgresStateStore {
         }))
     }
 
+    fn list_environments(&self) -> Result<Vec<EnvironmentRecord>, StateError> {
+        let res = self
+            .conn
+            .borrow_mut()
+            .query(
+                "SELECT env_name, env_epoch, active_plan_id, expires_at, updated_at \
+                 FROM environments ORDER BY env_name ASC",
+            )
+            .map_err(StateError::Db)?;
+        let mut out = Vec::with_capacity(res.rows.len());
+        for row in &res.rows {
+            out.push(EnvironmentRecord {
+                env_name: req_col(row, 0)?,
+                env_epoch: req_i64(row, 1)?,
+                active_plan_id: opt_col(row, 2),
+                expires_at: opt_i64(row, 3),
+                updated_at: req_i64(row, 4)?,
+            });
+        }
+        Ok(out)
+    }
+
+    fn expire_environment(
+        &self,
+        env_name: &str,
+        expires_at: i64,
+        now_ts: i64,
+    ) -> Result<(), StateError> {
+        if self.get_environment(env_name)?.is_none() {
+            return Err(StateError::NotFound(format!("environment `{env_name}`")));
+        }
+        let sql = format!(
+            "UPDATE environments SET expires_at = {expires_at}, updated_at = {now_ts} WHERE env_name = {}",
+            pg_quote_str(env_name)
+        );
+        self.conn.borrow_mut().exec(&sql).map_err(StateError::Db)
+    }
+
     fn get_environment_bindings(
         &self,
         env_name: &str,
@@ -242,6 +280,31 @@ impl StateStore for PostgresStateStore {
             created_at: req_i64(row, 7)?,
             completed_at: opt_i64(row, 8),
         }))
+    }
+
+    fn list_plans(&self, env_name: &str, limit: usize) -> Result<Vec<PlanRecord>, StateError> {
+        let sql = format!(
+            "SELECT plan_id, env_name, base_env_epoch, status, plan_json, catalog_snapshot_json, temporal_workflow_id, created_at, completed_at \
+             FROM plans WHERE env_name = {} \
+             ORDER BY created_at DESC, base_env_epoch DESC, plan_id DESC LIMIT {limit}",
+            pg_quote_str(env_name)
+        );
+        let res = self.conn.borrow_mut().query(&sql).map_err(StateError::Db)?;
+        let mut out = Vec::with_capacity(res.rows.len());
+        for row in &res.rows {
+            out.push(PlanRecord {
+                plan_id: req_col(row, 0)?,
+                env_name: req_col(row, 1)?,
+                base_env_epoch: req_i64(row, 2)?,
+                status: req_col(row, 3)?,
+                plan_json: req_col(row, 4)?,
+                catalog_snapshot_json: req_col(row, 5)?,
+                temporal_workflow_id: opt_col(row, 6),
+                created_at: req_i64(row, 7)?,
+                completed_at: opt_i64(row, 8),
+            });
+        }
+        Ok(out)
     }
 
     fn get_intervals(&self, snapshot_id: &str, tier: &str) -> Result<IntervalSet, StateError> {

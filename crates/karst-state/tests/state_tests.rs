@@ -330,3 +330,109 @@ fn gc_candidates_respect_active_envs_ttl_and_recent_plans() {
     let ids: Vec<&str> = candidates.iter().map(|s| s.snapshot_id.as_str()).collect();
     assert_eq!(ids, vec!["snap_expired_pr"]);
 }
+
+#[test]
+fn list_environments_plan_history_and_expire_environment_for_gc() {
+    let store = SqliteStateStore::open_in_memory().unwrap();
+    for id in ["s_a1", "s_a2", "s_b1"] {
+        store.put_snapshot(&make_snapshot(id, "m", 10)).unwrap();
+    }
+
+    // Populate "pr_beta" and "alpha" to verify deterministic alphabetical ordering
+    store
+        .record_plan(&make_plan("p_b1", "pr_beta", 0, "s_b1", 100))
+        .unwrap();
+    store
+        .promote_environment(
+            "pr_beta",
+            0,
+            "p_b1",
+            &[EnvBindingRecord {
+                env_name: "pr_beta".to_string(),
+                model_name: "m".to_string(),
+                snapshot_id: "s_b1".to_string(),
+                virtual_ref: "pr_beta.m".to_string(),
+                view_cutoff_ts: None,
+            }],
+            None,
+            100,
+        )
+        .unwrap();
+
+    // Two plans on "alpha" sharing the same timestamp to verify base_env_epoch DESC tie-breaker
+    store
+        .record_plan(&make_plan("p_a1", "alpha", 0, "s_a1", 200))
+        .unwrap();
+    store
+        .promote_environment(
+            "alpha",
+            0,
+            "p_a1",
+            &[EnvBindingRecord {
+                env_name: "alpha".to_string(),
+                model_name: "m".to_string(),
+                snapshot_id: "s_a1".to_string(),
+                virtual_ref: "alpha.m".to_string(),
+                view_cutoff_ts: None,
+            }],
+            None,
+            200,
+        )
+        .unwrap();
+    store
+        .record_plan(&make_plan("p_a2", "alpha", 1, "s_a2", 200))
+        .unwrap();
+    store
+        .promote_environment(
+            "alpha",
+            1,
+            "p_a2",
+            &[EnvBindingRecord {
+                env_name: "alpha".to_string(),
+                model_name: "m".to_string(),
+                snapshot_id: "s_a2".to_string(),
+                virtual_ref: "alpha.m".to_string(),
+                view_cutoff_ts: None,
+            }],
+            None,
+            200,
+        )
+        .unwrap();
+
+    let envs = store.list_environments().unwrap();
+    let names: Vec<&str> = envs.iter().map(|e| e.env_name.as_str()).collect();
+    assert_eq!(names, vec!["alpha", "pr_beta"]);
+
+    let all_alpha = store.list_plans("alpha", 10).unwrap();
+    let alpha_ids: Vec<&str> = all_alpha.iter().map(|p| p.plan_id.as_str()).collect();
+    assert_eq!(alpha_ids, vec!["p_a2", "p_a1"]);
+
+    let limited = store.list_plans("alpha", 1).unwrap();
+    assert_eq!(limited.len(), 1);
+    assert_eq!(limited[0].plan_id, "p_a2");
+
+    // Missing environment errors with StateError::NotFound
+    let err = store.expire_environment("missing", 300, 300).unwrap_err();
+    assert!(matches!(err, StateError::NotFound(_)));
+
+    // Before expiry, s_b1 is pinned; after expiring pr_beta at t=300, s_b1 becomes GC-eligible
+    let before: Vec<String> = store
+        .find_gc_candidates(0, 300)
+        .unwrap()
+        .into_iter()
+        .map(|s| s.snapshot_id)
+        .collect();
+    assert!(!before.contains(&"s_b1".to_string()));
+
+    store.expire_environment("pr_beta", 300, 300).unwrap();
+    let env_b = store.get_environment("pr_beta").unwrap().unwrap();
+    assert_eq!(env_b.expires_at, Some(300));
+
+    let after: Vec<String> = store
+        .find_gc_candidates(0, 300)
+        .unwrap()
+        .into_iter()
+        .map(|s| s.snapshot_id)
+        .collect();
+    assert!(after.contains(&"s_b1".to_string()));
+}

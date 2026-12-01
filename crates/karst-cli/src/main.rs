@@ -6,8 +6,8 @@ use std::process;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use karst_adapter_doris::{
-    detect_doris_drift_from_ddl, sync_doris_schema, DorisMysqlConfig, DorisMysqlExecutor,
-    DriftStatus, MockSqlExecutor, SqlExecutor,
+    detect_doris_drift, detect_doris_drift_from_ddl, sync_doris_schema, DorisMysqlConfig,
+    DorisMysqlExecutor, DriftStatus, MockSqlExecutor, SqlExecutor,
 };
 use karst_catalog_gravitino::{GravitinoClient, HttpAuth, PromotionMetadata};
 use karst_core::{
@@ -19,8 +19,9 @@ use karst_core::{
 use karst_dialects::{transpile_sql, SourceDialect};
 use karst_exec::{
     cancel_temporal_step, execute_plan_locally, execute_temporal_step,
-    extract_temporal_step_requests, load_project_tests, render_model_test_sql, run_model_test,
-    EnvStrategyKind, ExecutionConfig, StepStatus, TemporalStepRequest,
+    extract_temporal_step_requests, load_project_tests, render_model_test_sql,
+    rollback_environment, run_model_test, EnvStrategyKind, ExecutionConfig, RollbackConfig,
+    StepStatus, TemporalStepRequest,
 };
 use karst_semantics::{
     classify_hint, classify_model_diff, extract_file_dependencies, parse_data_type,
@@ -46,6 +47,22 @@ fn main() {
     let subcmd = args[0].as_str();
     if subcmd == "status" {
         cmd_status(&args[1..]);
+        return;
+    }
+    if subcmd == "envs" {
+        cmd_envs(&args[1..]);
+        return;
+    }
+    if subcmd == "history" {
+        cmd_history(&args[1..]);
+        return;
+    }
+    if subcmd == "rollback" {
+        cmd_rollback(&args[1..]);
+        return;
+    }
+    if subcmd == "expire-env" {
+        cmd_expire_env(&args[1..]);
         return;
     }
     if subcmd == "catalog-sync" {
@@ -164,12 +181,16 @@ fn print_usage() {
            karst init    <project_dir>\n  \
            karst dag     <project_dir> [--dot | --json]\n  \
            karst plan    <project_dir> [--env <env>] [--state <db|postgres://...>] [--start <ts>] [--end <ts>] [--cutoff <ts>] [--evict-hot-before <ts>] [--plugin <file.wasm>] [--json]\n  \
-           karst apply   <project_dir> [--env <env>] --state <db|postgres://...> [--start <ts>] [--end <ts>] [--cutoff <ts>] [--evict-hot-before <ts>] [--gravitino <url>] --dry-run\n  \
+           karst apply   <project_dir> [--env <env>] --state <db|postgres://...> [--start <ts>] [--end <ts>] [--cutoff <ts>] [--evict-hot-before <ts>] [--ttl <secs>] [--gravitino <url>] --dry-run\n  \
            karst status  --state <db|postgres://...> [--env <env>]\n  \
+           karst envs    --state <db|postgres://...>\n  \
+           karst history --state <db|postgres://...> [--env <env>] [--limit <n>]\n  \
+           karst rollback --state <db|postgres://...> [--env <env>] [--to-plan <id>] [--strategy <doris_view|iceberg_wap>] [--dry-run | --doris-host <h> ...]\n  \
+           karst expire-env --state <db|postgres://...> --env <env> [--ttl <secs>]\n  \
            karst lineage      <project_dir> <model>.<column>\n  \
            karst render       <project_dir> [--env <env>] [--cutoff <ts>]\n  \
            karst catalog-sync <--gravitino <url> --metalake <ml> --catalog <cat> --schema <sch> | --doris-host <h> --schema <sch>> [--out <catalog.toml>]\n  \
-           karst drift        <project_dir> --model <name> --live-ddl <sql_file>\n  \
+           karst drift        <project_dir> --model <name> <--live-ddl <sql_file> | --doris-host <h> ...>\n  \
            karst test         <project_dir> [--test <name>] [--render-only | --doris-host <h> ...]\n  \
            karst export-steps <project_dir> [--env <env>] [--workflow-id <id>] [--cutoff <ts>] [--task-queue <q>]\n  \
            karst exec-step    --payload <json_file> [--state <db|postgres://...>] [--dry-run | --doris-host <h> ...]\n  \
@@ -618,10 +639,16 @@ fn cmd_drift(root: &Path, flags: &[String]) {
 
     let mut model_query: Option<String> = None;
     let mut live_ddl_path: Option<String> = None;
+    let mut doris = DorisCliOpts::default();
 
     let mut i = 0;
     while i < flags.len() {
-        match flags[i].as_str() {
+        let flag = flags[i].as_str();
+        if let Some(consumed) = doris.try_consume(flag, &flags[i..]) {
+            i += consumed;
+            continue;
+        }
+        match flag {
             "--model" => {
                 if let Some(v) = flags.get(i + 1) {
                     model_query = Some(v.clone());
@@ -647,15 +674,18 @@ fn cmd_drift(root: &Path, flags: &[String]) {
         }
     }
 
-    let (Some(model_name), Some(ddl_file)) = (model_query, live_ddl_path) else {
-        eprintln!("error: `drift` requires `--model <name>` and `--live-ddl <sql_file>`");
+    let Some(model_name) = model_query else {
+        eprintln!(
+            "error: `drift` requires `--model <name>` and either `--live-ddl <sql_file>` or `--doris-host <host>`"
+        );
         process::exit(2);
     };
-
-    let live_ddl = fs::read_to_string(&ddl_file).unwrap_or_else(|e| {
-        eprintln!("error reading `{ddl_file}`: {e}");
-        process::exit(1);
-    });
+    if live_ddl_path.is_none() && doris.host.is_none() {
+        eprintln!(
+            "error: `drift` requires either `--live-ddl <sql_file>` or `--doris-host <host>`"
+        );
+        process::exit(2);
+    }
 
     let query_lower = model_name.to_ascii_lowercase();
     let loaded_model = project
@@ -699,11 +729,20 @@ fn cmd_drift(root: &Path, flags: &[String]) {
         .map(planned_to_column_metas)
         .unwrap_or_default();
 
-    let report = detect_doris_drift_from_ddl(&fqn, &doris_spec, &planned_cols, &live_ddl)
-        .unwrap_or_else(|e| {
-            eprintln!("drift error: {e}");
+    let report = if let Some(ddl_file) = live_ddl_path {
+        let live_ddl = fs::read_to_string(&ddl_file).unwrap_or_else(|e| {
+            eprintln!("error reading `{ddl_file}`: {e}");
             process::exit(1);
         });
+        detect_doris_drift_from_ddl(&fqn, &doris_spec, &planned_cols, &live_ddl)
+    } else {
+        let mut exec = open_executor(false, &doris);
+        detect_doris_drift(exec.as_mut(), &fqn, &doris_spec, &planned_cols)
+    }
+    .unwrap_or_else(|e| {
+        eprintln!("drift error: {e}");
+        process::exit(1);
+    });
 
     match report.status {
         DriftStatus::NoDrift => {
@@ -1347,6 +1386,7 @@ fn cmd_apply(root: &Path, flags: &[String]) {
     let mut gravitino_url: Option<String> = None;
     let mut gravitino_user: Option<String> = None;
     let mut gravitino_token: Option<String> = None;
+    let mut ttl_secs: Option<i64> = None;
     let mut doris = DorisCliOpts::default();
     let mut ctx = MacroContext::default_for_env(&env_name, "");
 
@@ -1427,6 +1467,21 @@ fn cmd_apply(root: &Path, flags: &[String]) {
                 dry_run = true;
                 i += 1;
             }
+            "--ttl" => {
+                let raw = next_val();
+                let secs = raw
+                    .parse::<i64>()
+                    .ok()
+                    .filter(|v| *v >= 0)
+                    .unwrap_or_else(|| {
+                        eprintln!(
+                            "error: `--ttl` requires a non-negative integer number of seconds"
+                        );
+                        process::exit(2);
+                    });
+                ttl_secs = Some(secs);
+                i += 2;
+            }
             other => {
                 eprintln!("error: unknown flag `{other}`");
                 process::exit(2);
@@ -1476,7 +1531,7 @@ fn cmd_apply(root: &Path, flags: &[String]) {
         strategy,
         fail_fast_on_audit: true,
         now_ts,
-        expires_at: None,
+        expires_at: ttl_secs.map(|s| now_ts + s),
         temporal_workflow_id: workflow_id,
     };
 
@@ -2133,6 +2188,306 @@ fn cmd_status(flags: &[String]) {
             }
         }
     }
+}
+
+fn cmd_envs(flags: &[String]) {
+    let mut state_path: Option<String> = None;
+    let mut i = 0;
+    while i < flags.len() {
+        match flags[i].as_str() {
+            "--state" => {
+                if let Some(v) = flags.get(i + 1) {
+                    state_path = Some(v.clone());
+                    i += 2;
+                } else {
+                    eprintln!("error: `--state` requires a value");
+                    process::exit(2);
+                }
+            }
+            other => {
+                eprintln!("error: unknown flag `{other}`");
+                process::exit(2);
+            }
+        }
+    }
+    let Some(db_path) = state_path else {
+        eprintln!("error: `envs` requires `--state <db|postgres://...>`");
+        process::exit(2);
+    };
+    let store = open_state_store(&db_path).unwrap_or_else(|e| {
+        eprintln!("state error: {e}");
+        process::exit(1);
+    });
+    let envs = store.list_environments().unwrap_or_else(|e| {
+        eprintln!("state error: {e}");
+        process::exit(1);
+    });
+    if envs.is_empty() {
+        println!("No environments recorded in {db_path}.");
+        return;
+    }
+    println!("Environments ({}):", envs.len());
+    for e in envs {
+        let exp = e
+            .expires_at
+            .map_or_else(|| "never".to_string(), format_utc_timestamp);
+        println!(
+            "  - {}  epoch={}  active_plan={}  expires_at={exp}",
+            e.env_name,
+            e.env_epoch,
+            e.active_plan_id.as_deref().unwrap_or("none")
+        );
+    }
+}
+
+fn cmd_history(flags: &[String]) {
+    let mut env_name = "dev".to_string();
+    let mut state_path: Option<String> = None;
+    let mut limit: usize = 20;
+
+    let mut i = 0;
+    while i < flags.len() {
+        match flags[i].as_str() {
+            "--env" => {
+                if let Some(v) = flags.get(i + 1) {
+                    env_name = v.clone();
+                    i += 2;
+                } else {
+                    eprintln!("error: `--env` requires a value");
+                    process::exit(2);
+                }
+            }
+            "--state" => {
+                if let Some(v) = flags.get(i + 1) {
+                    state_path = Some(v.clone());
+                    i += 2;
+                } else {
+                    eprintln!("error: `--state` requires a value");
+                    process::exit(2);
+                }
+            }
+            "--limit" => {
+                if let Some(v) = flags
+                    .get(i + 1)
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .filter(|n| *n > 0)
+                {
+                    limit = v;
+                    i += 2;
+                } else {
+                    eprintln!("error: `--limit` requires a positive integer");
+                    process::exit(2);
+                }
+            }
+            other => {
+                eprintln!("error: unknown flag `{other}`");
+                process::exit(2);
+            }
+        }
+    }
+
+    let Some(db_path) = state_path else {
+        eprintln!("error: `history` requires `--state <db|postgres://...>`");
+        process::exit(2);
+    };
+    let store = open_state_store(&db_path).unwrap_or_else(|e| {
+        eprintln!("state error: {e}");
+        process::exit(1);
+    });
+    let plans = store.list_plans(&env_name, limit).unwrap_or_else(|e| {
+        eprintln!("state error: {e}");
+        process::exit(1);
+    });
+    if plans.is_empty() {
+        println!("No plans recorded for environment `{env_name}` in {db_path}.");
+        return;
+    }
+    println!("Plan history for `{env_name}` ({} entry(s)):", plans.len());
+    for p in plans {
+        println!(
+            "  - {}  status={}  base_epoch={}  created_at={}",
+            p.plan_id,
+            p.status,
+            p.base_env_epoch,
+            format_utc_timestamp(p.created_at)
+        );
+    }
+}
+
+fn cmd_rollback(flags: &[String]) {
+    let mut env_name = "dev".to_string();
+    let mut state_path: Option<String> = None;
+    let mut target_plan_id: Option<String> = None;
+    let mut strategy = EnvStrategyKind::DorisView;
+    let mut dry_run = false;
+    let mut doris = DorisCliOpts::default();
+
+    let mut i = 0;
+    while i < flags.len() {
+        let flag = flags[i].as_str();
+        if let Some(consumed) = doris.try_consume(flag, &flags[i..]) {
+            i += consumed;
+            continue;
+        }
+        let next_val = || {
+            flags.get(i + 1).cloned().unwrap_or_else(|| {
+                eprintln!("error: `{flag}` requires a value");
+                process::exit(2);
+            })
+        };
+        match flag {
+            "--env" => {
+                env_name = next_val();
+                i += 2;
+            }
+            "--state" => {
+                state_path = Some(next_val());
+                i += 2;
+            }
+            "--to-plan" => {
+                target_plan_id = Some(next_val());
+                i += 2;
+            }
+            "--strategy" => {
+                let v = next_val();
+                strategy = match v.to_ascii_lowercase().as_str() {
+                    "doris_view" => EnvStrategyKind::DorisView,
+                    "iceberg_wap" | "iceberg_branch_wap" => EnvStrategyKind::IcebergBranchWap {
+                        branch_prefix: "wap".to_string(),
+                    },
+                    other => {
+                        eprintln!(
+                            "error: unknown strategy `{other}` (expected doris_view or iceberg_wap)"
+                        );
+                        process::exit(2);
+                    }
+                };
+                i += 2;
+            }
+            "--dry-run" => {
+                dry_run = true;
+                i += 1;
+            }
+            other => {
+                eprintln!("error: unknown flag `{other}`");
+                process::exit(2);
+            }
+        }
+    }
+
+    let Some(db_path) = state_path else {
+        eprintln!("error: `rollback` requires `--state <db|postgres://...>`");
+        process::exit(2);
+    };
+    if !dry_run && doris.host.is_none() {
+        eprintln!("error: `rollback` requires either `--dry-run` or `--doris-host <host>`");
+        process::exit(2);
+    }
+
+    let store = open_state_store(&db_path).unwrap_or_else(|e| {
+        eprintln!("state error: {e}");
+        process::exit(1);
+    });
+    let now_ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64);
+    let mut exec = open_executor(dry_run, &doris);
+
+    let report = rollback_environment(
+        exec.as_mut(),
+        store.as_ref(),
+        &RollbackConfig {
+            env_name,
+            target_plan_id,
+            strategy,
+            now_ts,
+        },
+    )
+    .unwrap_or_else(|e| {
+        eprintln!("rollback error: {e}");
+        process::exit(1);
+    });
+
+    println!(
+        "Rolled back `{}` to plan {} ({}): env_epoch={}, bindings={} (rollback_plan={})",
+        report.env_name,
+        report.to_plan_id,
+        if dry_run { "dry-run" } else { "live" },
+        report.new_env_epoch,
+        report.bindings_restored,
+        report.rollback_plan_id
+    );
+}
+
+fn cmd_expire_env(flags: &[String]) {
+    let mut env_name: Option<String> = None;
+    let mut state_path: Option<String> = None;
+    let mut ttl_secs: i64 = 0;
+
+    let mut i = 0;
+    while i < flags.len() {
+        match flags[i].as_str() {
+            "--env" => {
+                if let Some(v) = flags.get(i + 1) {
+                    env_name = Some(v.clone());
+                    i += 2;
+                } else {
+                    eprintln!("error: `--env` requires a value");
+                    process::exit(2);
+                }
+            }
+            "--state" => {
+                if let Some(v) = flags.get(i + 1) {
+                    state_path = Some(v.clone());
+                    i += 2;
+                } else {
+                    eprintln!("error: `--state` requires a value");
+                    process::exit(2);
+                }
+            }
+            "--ttl" => {
+                if let Some(v) = flags
+                    .get(i + 1)
+                    .and_then(|s| s.parse::<i64>().ok())
+                    .filter(|v| *v >= 0)
+                {
+                    ttl_secs = v;
+                    i += 2;
+                } else {
+                    eprintln!("error: `--ttl` requires a non-negative integer number of seconds");
+                    process::exit(2);
+                }
+            }
+            other => {
+                eprintln!("error: unknown flag `{other}`");
+                process::exit(2);
+            }
+        }
+    }
+
+    let (Some(db_path), Some(env)) = (state_path, env_name) else {
+        eprintln!("error: `expire-env` requires `--state <db|postgres://...>` and `--env <env>`");
+        process::exit(2);
+    };
+    let store = open_state_store(&db_path).unwrap_or_else(|e| {
+        eprintln!("state error: {e}");
+        process::exit(1);
+    });
+    let now_ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64);
+    let expires_at = now_ts + ttl_secs;
+
+    store
+        .expire_environment(&env, expires_at, now_ts)
+        .unwrap_or_else(|e| {
+            eprintln!("expire-env error: {e}");
+            process::exit(1);
+        });
+    println!(
+        "Expired environment `{env}` (expires_at={})",
+        format_utc_timestamp(expires_at)
+    );
 }
 
 fn deserialize_schema_tsv(raw: &str) -> Vec<ColumnMeta> {
