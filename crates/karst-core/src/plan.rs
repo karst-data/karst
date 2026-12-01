@@ -162,6 +162,30 @@ pub struct PlanOptions {
     pub view_cutoffs: BTreeMap<String, String>,
     pub evict_hot_before: Option<String>,
     pub online_alters: BTreeMap<String, Vec<String>>,
+    /// Optional explicit `[start_ts, end_ts)` batch windows per model FQN.
+    /// When present with an empty `Vec`, all requested intervals are already filled and 0 batches are emitted.
+    pub interval_batches: BTreeMap<String, Vec<(String, String)>>,
+}
+
+/// Parse an interval batch size specification (e.g. `"1 DAY"`, `"1 HOUR"`, `"15 MINUTES"`)
+/// into positive seconds.
+#[must_use]
+pub fn parse_batch_size_secs(raw: &str) -> Option<i64> {
+    let mut parts = raw.split_whitespace();
+    let count: i64 = parts.next()?.parse().ok()?;
+    let unit = parts.next()?;
+    if parts.next().is_some() || count <= 0 {
+        return None;
+    }
+    let mult = match unit.to_ascii_uppercase().as_str() {
+        "SECOND" | "SECONDS" => 1,
+        "MINUTE" | "MINUTES" => 60,
+        "HOUR" | "HOURS" => 3_600,
+        "DAY" | "DAYS" => 86_400,
+        "WEEK" | "WEEKS" => 604_800,
+        _ => return None,
+    };
+    count.checked_mul(mult)
 }
 
 impl PlanStep {
@@ -306,6 +330,7 @@ pub fn build_dry_run_plan_with_options(
         .collect();
 
     let mut macro_expanded_queries = BTreeMap::new();
+    let mut fp_expanded_queries = BTreeMap::new();
     let mut used_macros_by_model: BTreeMap<CanonicalTableRef, Vec<String>> = BTreeMap::new();
     let mut plugin_hashes_by_model: BTreeMap<CanonicalTableRef, BTreeMap<String, String>> =
         BTreeMap::new();
@@ -314,17 +339,22 @@ pub fn build_dry_run_plan_with_options(
         let mut model_ctx = base_ctx.clone();
         model_ctx.env = env.to_string();
         model_ctx.this_model = name.display_fqn();
+        let fp_ctx = MacroContext::for_fingerprint(env, &model_ctx.this_model);
 
         if let Some(q) = &model.def.query {
             let (eq, used, plugin_hashes) =
                 expand_query_with_plugins(q, &project.macros, &model_ctx, plugin_eval)?;
+            let (fp_eq, _, _) =
+                expand_query_with_plugins(q, &project.macros, &fp_ctx, plugin_eval)?;
             macro_expanded_queries.insert(name.clone(), eq);
+            fp_expanded_queries.insert(name.clone(), fp_eq);
             used_macros_by_model.insert(name.clone(), used);
             plugin_hashes_by_model.insert(name.clone(), plugin_hashes);
         }
     }
 
     let lineage = build_project_lineage(project, &dag, &macro_expanded_queries);
+    let fp_lineage = build_project_lineage(project, &dag, &fp_expanded_queries);
     let type_errors = validate_bound_output_types(project, &lineage);
     if !type_errors.is_empty() {
         return Err(type_errors);
@@ -353,7 +383,10 @@ pub fn build_dry_run_plan_with_options(
         model_ctx.this_model = model_fqn.clone();
 
         let lin = lineage.models.get(name);
-        let expanded_query = lin.and_then(|l| l.expanded_query.as_ref());
+        let fp_expanded_query = fp_lineage
+            .models
+            .get(name)
+            .and_then(|l| l.expanded_query.as_ref());
         let used_macros = used_macros_by_model
             .get(name)
             .map(Vec::as_slice)
@@ -413,7 +446,7 @@ pub fn build_dry_run_plan_with_options(
         let plugin_hashes = plugin_hashes_by_model.get(name).unwrap_or(&empty_plugins);
         let mut fingerprints = compute_fingerprints_with_plugins(
             model,
-            expanded_query,
+            fp_expanded_query,
             used_macros,
             &project.macros,
             &upstream_hashes,
@@ -436,6 +469,7 @@ pub fn build_dry_run_plan_with_options(
         }
         data_hashes.insert(name.clone(), fingerprints.data_hash.clone());
 
+        let expanded_query = lin.and_then(|l| l.expanded_query.as_ref());
         let write_semantics = determine_write_semantics(model);
         let physical_targets = derive_physical_targets(model, &fingerprints.snapshot_id);
         let compute_group = extract_compute_group(model);
@@ -518,131 +552,154 @@ pub fn build_dry_run_plan_with_options(
                     }
                 }
 
-                let cutoff = options
-                    .view_cutoffs
-                    .get(&model_fqn)
-                    .or_else(|| options.view_cutoffs.get("*"))
-                    .map(String::as_str)
-                    .unwrap_or("");
-                let start = model_ctx.start_ts.as_str();
-                let end = model_ctx.end_ts.as_str();
-
-                if !cutoff.is_empty() && !start.is_empty() && !end.is_empty() && end <= cutoff {
-                    let write_id = next_step_id("interval");
-                    steps.push(PlanStep::RunIntervalBatch(Box::new(IntervalBatchStep {
-                        step_id: write_id.clone(),
-                        model: model_fqn.clone(),
-                        tier: cold_target.tier.clone(),
-                        physical_table: cold_target.table_fqn.clone(),
-                        write_semantics,
-                        start_ts: start.to_string(),
-                        end_ts: end.to_string(),
-                        sql: sql_text,
-                        compute_group: compute_group.clone(),
-                        depends_on: model_exec_deps,
-                    })));
-                    vec![write_id]
-                } else if !cutoff.is_empty()
-                    && !start.is_empty()
-                    && !end.is_empty()
-                    && start < cutoff
-                    && cutoff < end
-                {
-                    let cold_sql = if let Some(q) = &model.def.query {
-                        let mut cold_ctx = model_ctx.clone();
-                        cold_ctx.end_ts = cutoff.to_string();
-                        cold_ctx.end_ds = cutoff.chars().take(10).collect();
-                        let (eq, _, _) =
-                            expand_query_with_plugins(q, &project.macros, &cold_ctx, plugin_eval)?;
-                        format_query_sql(&eq)
-                    } else {
-                        sql_text.clone()
-                    };
-                    let hot_sql = if let Some(q) = &model.def.query {
-                        let mut hot_ctx = model_ctx.clone();
-                        hot_ctx.start_ts = cutoff.to_string();
-                        hot_ctx.start_ds = cutoff.chars().take(10).collect();
-                        let (eq, _, _) =
-                            expand_query_with_plugins(q, &project.macros, &hot_ctx, plugin_eval)?;
-                        format_query_sql(&eq)
-                    } else {
-                        sql_text
-                    };
-
-                    let cold_id = next_step_id("interval");
-                    steps.push(PlanStep::RunIntervalBatch(Box::new(IntervalBatchStep {
-                        step_id: cold_id.clone(),
-                        model: model_fqn.clone(),
-                        tier: cold_target.tier.clone(),
-                        physical_table: cold_target.table_fqn.clone(),
-                        write_semantics,
-                        start_ts: start.to_string(),
-                        end_ts: cutoff.to_string(),
-                        sql: cold_sql,
-                        compute_group: compute_group.clone(),
-                        depends_on: model_exec_deps.clone(),
-                    })));
-
-                    let hot_id = next_step_id("interval");
-                    steps.push(PlanStep::RunIntervalBatch(Box::new(IntervalBatchStep {
-                        step_id: hot_id.clone(),
-                        model: model_fqn.clone(),
-                        tier: hot_target.tier.clone(),
-                        physical_table: hot_target.table_fqn.clone(),
-                        write_semantics,
-                        start_ts: cutoff.to_string(),
-                        end_ts: end.to_string(),
-                        sql: hot_sql,
-                        compute_group: compute_group.clone(),
-                        depends_on: model_exec_deps,
-                    })));
-
-                    if matches!(
-                        hyb.write_mode,
-                        HybridWriteMode::HotFirst | HybridWriteMode::DualWrite
-                    ) {
-                        let offload_id = next_step_id("offload");
-                        steps.push(PlanStep::OffloadHotToCold {
-                            step_id: offload_id.clone(),
-                            model: model_fqn.clone(),
-                            hot_table: hot_target.table_fqn.clone(),
-                            cold_table: cold_target.table_fqn.clone(),
-                            offload_after: hyb.offload_after.clone(),
-                            depends_on: vec![hot_id],
-                        });
-                        vec![cold_id, offload_id]
-                    } else {
-                        vec![cold_id, hot_id]
-                    }
+                let default_window = [(model_ctx.start_ts.clone(), model_ctx.end_ts.clone())];
+                let windows: &[(String, String)] = match options.interval_batches.get(&model_fqn) {
+                    Some(explicit) => explicit.as_slice(),
+                    None => &default_window,
+                };
+                if windows.is_empty() {
+                    model_exec_deps
                 } else {
-                    let write_id = next_step_id("interval");
-                    let write_tier = match hyb.write_mode {
-                        HybridWriteMode::HotFirst | HybridWriteMode::DualWrite => &hot_target.tier,
-                        HybridWriteMode::ColdFirst => &cold_target.tier,
-                    };
-                    let write_table = match hyb.write_mode {
-                        HybridWriteMode::HotFirst | HybridWriteMode::DualWrite => {
-                            &hot_target.table_fqn
-                        }
-                        HybridWriteMode::ColdFirst => &cold_target.table_fqn,
-                    };
-                    steps.push(PlanStep::RunIntervalBatch(Box::new(IntervalBatchStep {
-                        step_id: write_id.clone(),
-                        model: model_fqn.clone(),
-                        tier: write_tier.clone(),
-                        physical_table: write_table.clone(),
-                        write_semantics,
-                        start_ts: model_ctx.start_ts.clone(),
-                        end_ts: model_ctx.end_ts.clone(),
-                        sql: sql_text,
-                        compute_group: compute_group.clone(),
-                        depends_on: model_exec_deps,
-                    })));
+                    let cutoff = options
+                        .view_cutoffs
+                        .get(&model_fqn)
+                        .or_else(|| options.view_cutoffs.get("*"))
+                        .map(String::as_str)
+                        .unwrap_or("");
+                    let mut cold_ids = Vec::new();
+                    let mut hot_ids = Vec::new();
 
-                    if matches!(
-                        hyb.write_mode,
-                        HybridWriteMode::HotFirst | HybridWriteMode::DualWrite
-                    ) {
+                    for (w_start, w_end) in windows {
+                        let start = w_start.as_str();
+                        let end = w_end.as_str();
+
+                        if !cutoff.is_empty()
+                            && !start.is_empty()
+                            && !end.is_empty()
+                            && end <= cutoff
+                        {
+                            let batch_sql = expand_window_sql(
+                                model,
+                                &model_ctx,
+                                &sql_text,
+                                start,
+                                end,
+                                &project.macros,
+                                plugin_eval,
+                            )?;
+                            let write_id = next_step_id("interval");
+                            steps.push(PlanStep::RunIntervalBatch(Box::new(IntervalBatchStep {
+                                step_id: write_id.clone(),
+                                model: model_fqn.clone(),
+                                tier: cold_target.tier.clone(),
+                                physical_table: cold_target.table_fqn.clone(),
+                                write_semantics,
+                                start_ts: start.to_string(),
+                                end_ts: end.to_string(),
+                                sql: batch_sql,
+                                compute_group: compute_group.clone(),
+                                depends_on: model_exec_deps.clone(),
+                            })));
+                            cold_ids.push(write_id);
+                        } else if !cutoff.is_empty()
+                            && !start.is_empty()
+                            && !end.is_empty()
+                            && start < cutoff
+                            && cutoff < end
+                        {
+                            let cold_sql = expand_window_sql(
+                                model,
+                                &model_ctx,
+                                &sql_text,
+                                start,
+                                cutoff,
+                                &project.macros,
+                                plugin_eval,
+                            )?;
+                            let hot_sql = expand_window_sql(
+                                model,
+                                &model_ctx,
+                                &sql_text,
+                                cutoff,
+                                end,
+                                &project.macros,
+                                plugin_eval,
+                            )?;
+
+                            let cold_id = next_step_id("interval");
+                            steps.push(PlanStep::RunIntervalBatch(Box::new(IntervalBatchStep {
+                                step_id: cold_id.clone(),
+                                model: model_fqn.clone(),
+                                tier: cold_target.tier.clone(),
+                                physical_table: cold_target.table_fqn.clone(),
+                                write_semantics,
+                                start_ts: start.to_string(),
+                                end_ts: cutoff.to_string(),
+                                sql: cold_sql,
+                                compute_group: compute_group.clone(),
+                                depends_on: model_exec_deps.clone(),
+                            })));
+                            cold_ids.push(cold_id);
+
+                            let hot_id = next_step_id("interval");
+                            steps.push(PlanStep::RunIntervalBatch(Box::new(IntervalBatchStep {
+                                step_id: hot_id.clone(),
+                                model: model_fqn.clone(),
+                                tier: hot_target.tier.clone(),
+                                physical_table: hot_target.table_fqn.clone(),
+                                write_semantics,
+                                start_ts: cutoff.to_string(),
+                                end_ts: end.to_string(),
+                                sql: hot_sql,
+                                compute_group: compute_group.clone(),
+                                depends_on: model_exec_deps.clone(),
+                            })));
+                            hot_ids.push(hot_id);
+                        } else {
+                            let batch_sql = expand_window_sql(
+                                model,
+                                &model_ctx,
+                                &sql_text,
+                                start,
+                                end,
+                                &project.macros,
+                                plugin_eval,
+                            )?;
+                            let write_id = next_step_id("interval");
+                            let (write_tier, write_table, is_hot) = match hyb.write_mode {
+                                HybridWriteMode::HotFirst | HybridWriteMode::DualWrite => {
+                                    (&hot_target.tier, &hot_target.table_fqn, true)
+                                }
+                                HybridWriteMode::ColdFirst => {
+                                    (&cold_target.tier, &cold_target.table_fqn, false)
+                                }
+                            };
+                            steps.push(PlanStep::RunIntervalBatch(Box::new(IntervalBatchStep {
+                                step_id: write_id.clone(),
+                                model: model_fqn.clone(),
+                                tier: write_tier.clone(),
+                                physical_table: write_table.clone(),
+                                write_semantics,
+                                start_ts: start.to_string(),
+                                end_ts: end.to_string(),
+                                sql: batch_sql,
+                                compute_group: compute_group.clone(),
+                                depends_on: model_exec_deps.clone(),
+                            })));
+                            if is_hot {
+                                hot_ids.push(write_id);
+                            } else {
+                                cold_ids.push(write_id);
+                            }
+                        }
+                    }
+
+                    if !hot_ids.is_empty()
+                        && matches!(
+                            hyb.write_mode,
+                            HybridWriteMode::HotFirst | HybridWriteMode::DualWrite
+                        )
+                    {
                         let offload_id = next_step_id("offload");
                         steps.push(PlanStep::OffloadHotToCold {
                             step_id: offload_id.clone(),
@@ -650,33 +707,54 @@ pub fn build_dry_run_plan_with_options(
                             hot_table: hot_target.table_fqn.clone(),
                             cold_table: cold_target.table_fqn.clone(),
                             offload_after: hyb.offload_after.clone(),
-                            depends_on: vec![write_id],
+                            depends_on: hot_ids,
                         });
-                        vec![offload_id]
-                    } else {
-                        vec![write_id]
+                        cold_ids.push(offload_id);
                     }
+                    cold_ids
                 }
             }
             (ModelKind::IncrementalByTimeRange { .. }, _) => {
-                let id = next_step_id("interval");
-                let target = physical_targets
-                    .first()
-                    .map(|p| p.table_fqn.clone())
-                    .unwrap_or_else(|| model_fqn.clone());
-                steps.push(PlanStep::RunIntervalBatch(Box::new(IntervalBatchStep {
-                    step_id: id.clone(),
-                    model: model_fqn.clone(),
-                    tier: "primary".to_string(),
-                    physical_table: target,
-                    write_semantics,
-                    start_ts: model_ctx.start_ts.clone(),
-                    end_ts: model_ctx.end_ts.clone(),
-                    sql: sql_text,
-                    compute_group: compute_group.clone(),
-                    depends_on: model_exec_deps,
-                })));
-                vec![id]
+                let default_window = [(model_ctx.start_ts.clone(), model_ctx.end_ts.clone())];
+                let windows: &[(String, String)] = match options.interval_batches.get(&model_fqn) {
+                    Some(explicit) => explicit.as_slice(),
+                    None => &default_window,
+                };
+                if windows.is_empty() {
+                    model_exec_deps
+                } else {
+                    let target = physical_targets
+                        .first()
+                        .map(|p| p.table_fqn.clone())
+                        .unwrap_or_else(|| model_fqn.clone());
+                    let mut batch_ids = Vec::with_capacity(windows.len());
+                    for (w_start, w_end) in windows {
+                        let batch_sql = expand_window_sql(
+                            model,
+                            &model_ctx,
+                            &sql_text,
+                            w_start,
+                            w_end,
+                            &project.macros,
+                            plugin_eval,
+                        )?;
+                        let id = next_step_id("interval");
+                        steps.push(PlanStep::RunIntervalBatch(Box::new(IntervalBatchStep {
+                            step_id: id.clone(),
+                            model: model_fqn.clone(),
+                            tier: "primary".to_string(),
+                            physical_table: target.clone(),
+                            write_semantics,
+                            start_ts: w_start.clone(),
+                            end_ts: w_end.clone(),
+                            sql: batch_sql,
+                            compute_group: compute_group.clone(),
+                            depends_on: model_exec_deps.clone(),
+                        })));
+                        batch_ids.push(id);
+                    }
+                    batch_ids
+                }
             }
             (
                 ModelKind::Full
@@ -792,6 +870,15 @@ pub fn build_dry_run_plan_with_options(
     for m in &planned_models {
         let _ = write!(plan_seed, "|{}:{}", m.name, m.fingerprints.snapshot_id);
     }
+    for s in &steps {
+        if let PlanStep::RunIntervalBatch(b) = s {
+            let _ = write!(
+                plan_seed,
+                "|batch:{}:{}:{}..{}",
+                b.model, b.tier, b.start_ts, b.end_ts
+            );
+        }
+    }
     let plan_id = format!("plan_{}", &sha256_hex(plan_seed.as_bytes())[..12]);
 
     Ok(ExecutionPlan {
@@ -805,6 +892,30 @@ pub fn build_dry_run_plan_with_options(
         models: planned_models,
         steps,
     })
+}
+
+fn expand_window_sql(
+    model: &LoadedModel,
+    base_ctx: &MacroContext,
+    fallback_sql: &str,
+    start_ts: &str,
+    end_ts: &str,
+    macros: &crate::macros::MacroRegistry,
+    plugin_eval: Option<&dyn ExternalMacroEvaluator>,
+) -> Result<String, Vec<String>> {
+    if start_ts == base_ctx.start_ts && end_ts == base_ctx.end_ts {
+        return Ok(fallback_sql.to_string());
+    }
+    let Some(q) = &model.def.query else {
+        return Ok(fallback_sql.to_string());
+    };
+    let mut w_ctx = base_ctx.clone();
+    w_ctx.start_ts = start_ts.to_string();
+    w_ctx.start_ds = start_ts.chars().take(10).collect();
+    w_ctx.end_ts = end_ts.to_string();
+    w_ctx.end_ds = end_ts.chars().take(10).collect();
+    let (eq, _, _) = expand_query_with_plugins(q, macros, &w_ctx, plugin_eval)?;
+    Ok(format_query_sql(&eq))
 }
 
 fn format_query_sql(q: &karst_syntax::ast::Query) -> String {

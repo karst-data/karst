@@ -668,3 +668,131 @@ fn cli_envs_history_rollback_and_expire_ttl_lifecycle() {
         Some("ok")
     );
 }
+
+#[test]
+fn cli_incremental_state_aware_plan_apply_skip_and_restate() {
+    let tmp = TempDir::new("karst_cli_e2e_incremental");
+    let state_db = tmp.path().join("state.db");
+    let db = state_db.to_str().unwrap();
+    let lh = lakehouse_dir();
+    let lh_str = lh.to_str().unwrap();
+    let events_fqn = "prod_ml.lakehouse.analytics.events";
+
+    let event_batches_from_json = |raw: &str| -> Vec<(String, String)> {
+        let parsed = parse_json(raw).expect("valid plan JSON");
+        parsed
+            .get("steps")
+            .and_then(JsonValue::as_array)
+            .expect("steps array")
+            .iter()
+            .filter(|s| {
+                s.get("type").and_then(JsonValue::as_str) == Some("RunIntervalBatch")
+                    && s.get("model").and_then(JsonValue::as_str) == Some(events_fqn)
+            })
+            .map(|s| {
+                (
+                    s.get("start_ts")
+                        .and_then(JsonValue::as_str)
+                        .unwrap()
+                        .to_string(),
+                    s.get("end_ts")
+                        .and_then(JsonValue::as_str)
+                        .unwrap()
+                        .to_string(),
+                )
+            })
+            .collect()
+    };
+
+    // 1. Apply 2 hours [00:00, 02:00) on `dev`
+    let out = run_karst(&[
+        "apply",
+        lh_str,
+        "--env",
+        "dev",
+        "--state",
+        db,
+        "--start",
+        "2026-10-30 00:00:00",
+        "--end",
+        "2026-10-30 02:00:00",
+        "--dry-run",
+    ]);
+    assert!(
+        out.status.success(),
+        "apply 2h stderr: {}",
+        stderr_str(&out)
+    );
+    assert!(stdout_str(&out).contains("env_epoch=1"));
+
+    // 2. Plan extended 3-hour window [00:00, 03:00) -> only 1 missing hour [02:00, 03:00)
+    let out = run_karst(&[
+        "plan",
+        lh_str,
+        "--env",
+        "dev",
+        "--state",
+        db,
+        "--start",
+        "2026-10-30 00:00:00",
+        "--end",
+        "2026-10-30 03:00:00",
+        "--json",
+    ]);
+    assert!(
+        out.status.success(),
+        "plan extended stderr: {}",
+        stderr_str(&out)
+    );
+    let ext_batches = event_batches_from_json(&stdout_str(&out));
+    assert_eq!(
+        ext_batches,
+        vec![(
+            "2026-10-30 02:00:00".to_string(),
+            "2026-10-30 03:00:00".to_string()
+        )]
+    );
+
+    // 3. Plan already-filled window [00:00, 02:00) -> 0 batches
+    let out = run_karst(&[
+        "plan",
+        lh_str,
+        "--env",
+        "dev",
+        "--state",
+        db,
+        "--start",
+        "2026-10-30 00:00:00",
+        "--end",
+        "2026-10-30 02:00:00",
+        "--json",
+    ]);
+    assert!(
+        out.status.success(),
+        "plan filled stderr: {}",
+        stderr_str(&out)
+    );
+    assert!(event_batches_from_json(&stdout_str(&out)).is_empty());
+
+    // 4. Plan with --restate on [00:00, 02:00) -> 2 hourly batches
+    let out = run_karst(&[
+        "plan",
+        lh_str,
+        "--env",
+        "dev",
+        "--state",
+        db,
+        "--start",
+        "2026-10-30 00:00:00",
+        "--end",
+        "2026-10-30 02:00:00",
+        "--restate",
+        "--json",
+    ]);
+    assert!(
+        out.status.success(),
+        "plan restate stderr: {}",
+        stderr_str(&out)
+    );
+    assert_eq!(event_batches_from_json(&stdout_str(&out)).len(), 2);
+}

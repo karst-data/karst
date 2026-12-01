@@ -3,8 +3,8 @@ use std::path::PathBuf;
 
 use karst_core::{
     build_dag, build_dry_run_plan, build_dry_run_plan_with_options, build_project_lineage,
-    compute_fingerprints, expand_query, load_project, render_plan_sql, sha256_hex,
-    trace_column_lineage, validate_project, LoadedModel, LoadedProject, MacroContext,
+    compute_fingerprints, expand_query, load_project, parse_batch_size_secs, render_plan_sql,
+    sha256_hex, trace_column_lineage, validate_project, LoadedModel, LoadedProject, MacroContext,
     MacroRegistry, PlanOptions, PlanStep, ProjectConfig, WriteSemantics,
 };
 use karst_semantics::{CanonicalTableRef, CatalogSnapshot};
@@ -935,4 +935,86 @@ SELECT CAST(1 AS BIGINT) AS id;
         r.step_id.starts_with("alter_")
             && r.sql == "ALTER TABLE ml.lakehouse.gold.summary ADD COLUMN extra STRING;"
     }));
+}
+
+#[test]
+fn incremental_snapshot_is_invariant_across_time_windows_and_splits_explicit_batches() {
+    assert_eq!(parse_batch_size_secs("1 DAY"), Some(86_400));
+    assert_eq!(parse_batch_size_secs("1 HOUR"), Some(3_600));
+    assert_eq!(parse_batch_size_secs("15 MINUTES"), Some(900));
+    assert_eq!(parse_batch_size_secs("2 WEEKS"), Some(1_209_600));
+    assert_eq!(parse_batch_size_secs("30 SECONDS"), Some(30));
+    assert_eq!(parse_batch_size_secs("0 DAY"), None);
+    assert_eq!(parse_batch_size_secs("1 CENTURY"), None);
+
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/lakehouse");
+    let project = load_project(&root).expect("lakehouse project loads");
+
+    let mut ctx1 = MacroContext::default_for_env("prod", "");
+    ctx1.start_ts = "2026-10-28 00:00:00".to_string();
+    ctx1.end_ts = "2026-10-29 00:00:00".to_string();
+
+    let mut ctx2 = MacroContext::default_for_env("prod", "");
+    ctx2.start_ts = "2026-10-29 00:00:00".to_string();
+    ctx2.end_ts = "2026-10-30 00:00:00".to_string();
+
+    let p1 = build_dry_run_plan(&project, "prod", &ctx1).expect("plan 1 succeeds");
+    let p2 = build_dry_run_plan(&project, "prod", &ctx2).expect("plan 2 succeeds");
+    assert_ne!(p1.plan_id, p2.plan_id);
+
+    for model_name in [
+        "prod_ml.lakehouse.silver.orders",
+        "prod_ml.lakehouse.analytics.events",
+    ] {
+        let m1 = p1.models.iter().find(|m| m.name == model_name).unwrap();
+        let m2 = p2.models.iter().find(|m| m.name == model_name).unwrap();
+        assert_eq!(m1.fingerprints.data_hash, m2.fingerprints.data_hash);
+        assert_eq!(m1.fingerprints.snapshot_id, m2.fingerprints.snapshot_id);
+    }
+
+    let mut opts = PlanOptions::default();
+    opts.interval_batches.insert(
+        "prod_ml.lakehouse.silver.orders".to_string(),
+        vec![
+            (
+                "2026-10-28 00:00:00".to_string(),
+                "2026-10-29 00:00:00".to_string(),
+            ),
+            (
+                "2026-10-29 00:00:00".to_string(),
+                "2026-10-30 00:00:00".to_string(),
+            ),
+        ],
+    );
+    opts.interval_batches
+        .insert("prod_ml.lakehouse.analytics.events".to_string(), Vec::new());
+
+    let batch_plan = build_dry_run_plan_with_options(&project, "prod", &ctx1, None, &opts)
+        .expect("multi-batch plan succeeds");
+    let silver_batches: Vec<_> = batch_plan
+        .steps
+        .iter()
+        .filter_map(|s| match s {
+            PlanStep::RunIntervalBatch(b) if b.model == "prod_ml.lakehouse.silver.orders" => {
+                Some(b)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(silver_batches.len(), 2);
+    assert!(silver_batches[0].sql.contains("2026-10-28 00:00:00"));
+    assert!(silver_batches[1].sql.contains("2026-10-29 00:00:00"));
+    assert!(silver_batches[1].sql.contains("2026-10-30 00:00:00"));
+
+    let event_batches = batch_plan
+        .steps
+        .iter()
+        .filter(|s| {
+            matches!(
+                s,
+                PlanStep::RunIntervalBatch(b) if b.model == "prod_ml.lakehouse.analytics.events"
+            )
+        })
+        .count();
+    assert_eq!(event_batches, 0);
 }

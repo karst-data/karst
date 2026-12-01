@@ -4,9 +4,9 @@ use karst_adapter_doris::{MockSqlExecutor, QueryResult};
 use karst_core::{build_dry_run_plan, load_project, MacroContext};
 use karst_exec::{
     cancel_temporal_step, compile_audit_sql, execute_plan_locally, execute_temporal_step,
-    extract_temporal_step_requests, is_retry_safe, load_project_tests, render_model_test_sql,
-    rollback_environment, run_model_test, task_queue_for_step, EnvStrategyKind, ExecutionConfig,
-    RollbackConfig, StepStatus, TemporalStepRequest,
+    extract_temporal_step_requests, is_retry_safe, load_project_tests, populate_state_plan_options,
+    render_model_test_sql, rollback_environment, run_model_test, task_queue_for_step,
+    EnvStrategyKind, ExecutionConfig, RollbackConfig, StepStatus, TemporalStepRequest,
 };
 use karst_state::{SnapshotRecord, SqliteStateStore, StateStore};
 use karst_syntax::parse_file;
@@ -484,4 +484,129 @@ fn rollback_environment_swaps_views_and_advances_epoch_to_previous_plan() {
     for b in restored_bindings {
         assert_eq!(v1_bindings.get(&b.model_name), Some(&b.snapshot_id));
     }
+}
+
+#[test]
+fn state_aware_incremental_planning_skips_filled_intervals_and_applies_lookback() {
+    let project = load_project(&lakehouse_root()).expect("lakehouse project loads");
+    let state = SqliteStateStore::open_in_memory().expect("in-memory sqlite");
+
+    let silver_fqn = "prod_ml.lakehouse.silver.orders";
+    let events_fqn = "prod_ml.lakehouse.analytics.events";
+
+    // 1. Plan & execute [2026-10-28, 2026-10-30): silver_orders=2 daily batches, analytics.events=48 hourly batches
+    let mut ctx_initial = MacroContext::default_for_env("prod", "");
+    ctx_initial.start_ts = "2026-10-28 00:00:00".to_string();
+    ctx_initial.end_ts = "2026-10-30 00:00:00".to_string();
+
+    let mut opts1 = karst_core::PlanOptions::default();
+    populate_state_plan_options(
+        &project,
+        "prod",
+        &ctx_initial,
+        None,
+        &state,
+        false,
+        &mut opts1,
+    )
+    .expect("populate initial opts");
+    let plan1 =
+        karst_core::build_dry_run_plan_with_options(&project, "prod", &ctx_initial, None, &opts1)
+            .expect("plan1 builds");
+
+    let count_batches = |plan: &karst_core::ExecutionPlan, model: &str| -> usize {
+        plan.steps
+            .iter()
+            .filter(|s| matches!(s, karst_core::PlanStep::RunIntervalBatch(b) if b.model == model))
+            .count()
+    };
+    assert_eq!(count_batches(&plan1, silver_fqn), 2);
+    assert_eq!(count_batches(&plan1, events_fqn), 48);
+
+    let mut mock_sql = MockSqlExecutor::new();
+    let report = execute_plan_locally(
+        &project,
+        &plan1,
+        &mut mock_sql,
+        &state,
+        &ExecutionConfig {
+            env_name: "prod".to_string(),
+            view_cutoff_ts: "2026-10-30 00:00:00".to_string(),
+            strategy: EnvStrategyKind::DorisView,
+            fail_fast_on_audit: true,
+            now_ts: 1_793_404_800,
+            expires_at: None,
+            temporal_workflow_id: None,
+        },
+    )
+    .expect("plan1 execution succeeds");
+    assert!(report.succeeded);
+
+    // 2. Re-plan identical window -> analytics.events (lookback=0) emits 0 batches
+    let mut opts_same = karst_core::PlanOptions::default();
+    populate_state_plan_options(
+        &project,
+        "prod",
+        &ctx_initial,
+        None,
+        &state,
+        false,
+        &mut opts_same,
+    )
+    .expect("populate repeat opts");
+    let plan_same = karst_core::build_dry_run_plan_with_options(
+        &project,
+        "prod",
+        &ctx_initial,
+        None,
+        &opts_same,
+    )
+    .expect("repeat plan builds");
+    assert_eq!(count_batches(&plan_same, events_fqn), 0);
+
+    // 3. Extend window by 1 day [2026-10-28, 2026-10-31):
+    //    - analytics.events skips filled 48h and emits only the 24 new hours
+    //    - silver_orders (lookback 2) emits 2 batches (Oct 29..30 lookback + Oct 30..31 new), skipping Oct 28..29
+    let mut ctx_ext = MacroContext::default_for_env("prod", "");
+    ctx_ext.start_ts = "2026-10-28 00:00:00".to_string();
+    ctx_ext.end_ts = "2026-10-31 00:00:00".to_string();
+
+    let mut opts_ext = karst_core::PlanOptions::default();
+    populate_state_plan_options(
+        &project,
+        "prod",
+        &ctx_ext,
+        None,
+        &state,
+        false,
+        &mut opts_ext,
+    )
+    .expect("populate extended opts");
+    let plan_ext =
+        karst_core::build_dry_run_plan_with_options(&project, "prod", &ctx_ext, None, &opts_ext)
+            .expect("extended plan builds");
+    assert_eq!(count_batches(&plan_ext, events_fqn), 24);
+    assert_eq!(count_batches(&plan_ext, silver_fqn), 2);
+
+    // 4. --restate over [2026-10-28, 2026-10-30) re-emits all 48 hourly batches for analytics.events
+    let mut opts_restate = karst_core::PlanOptions::default();
+    populate_state_plan_options(
+        &project,
+        "prod",
+        &ctx_initial,
+        None,
+        &state,
+        true,
+        &mut opts_restate,
+    )
+    .expect("populate restate opts");
+    let plan_restate = karst_core::build_dry_run_plan_with_options(
+        &project,
+        "prod",
+        &ctx_initial,
+        None,
+        &opts_restate,
+    )
+    .expect("restate plan builds");
+    assert_eq!(count_batches(&plan_restate, events_fqn), 48);
 }

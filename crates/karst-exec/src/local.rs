@@ -8,13 +8,15 @@ use karst_adapter_doris::{
 };
 use karst_catalog_gravitino::{parse_json, JsonValue};
 use karst_core::{
-    render_plan_sql, ExecutionPlan, LoadedModel, LoadedProject, PlanStep, PlannedModel,
+    build_dry_run_plan_with_options, parse_batch_size_secs, render_plan_sql, ExecutionPlan,
+    ExternalMacroEvaluator, LoadedModel, LoadedProject, MacroContext, PlanOptions, PlanStep,
+    PlannedModel,
 };
 use karst_state::{
-    format_utc_timestamp, parse_utc_timestamp, EnvBindingRecord, PlanRecord, SnapshotRecord,
-    StateStore, TimeInterval,
+    compute_missing_batches, format_utc_timestamp, parse_utc_timestamp, EnvBindingRecord,
+    IntervalSet, PlanRecord, SnapshotRecord, StateStore, TimeInterval,
 };
-use karst_syntax::ast::StorageSpec;
+use karst_syntax::ast::{ModelKind, StorageSpec};
 
 use crate::audit::run_audit;
 
@@ -165,7 +167,7 @@ pub fn execute_plan_locally(
     let mut step_logs = Vec::with_capacity(plan.steps.len());
     let mut halted = false;
     let mut new_env_epoch = None;
-    let mut last_interval_by_model: BTreeMap<String, TimeInterval> = BTreeMap::new();
+    let mut hot_intervals_by_model: BTreeMap<String, Vec<TimeInterval>> = BTreeMap::new();
 
     for step in &plan.steps {
         let step_id = step.step_id().to_string();
@@ -260,7 +262,12 @@ pub fn execute_plan_locally(
                                 )
                                 .map_err(|e| e.to_string())?;
                         }
-                        last_interval_by_model.insert(s.model.clone(), iv);
+                        if s.tier != "cold" {
+                            hot_intervals_by_model
+                                .entry(s.model.clone())
+                                .or_default()
+                                .push(iv);
+                        }
                     }
                 }
                 step_logs.push(StepExecutionLog {
@@ -286,12 +293,14 @@ pub fn execute_plan_locally(
                     sql_exec.execute(&attributed)?;
                     executed.push(attributed);
                 }
-                if let (Some(snap_id), Some(&iv)) =
-                    (snap_by_model.get(model), last_interval_by_model.get(model))
+                if let (Some(snap_id), Some(ivs)) =
+                    (snap_by_model.get(model), hot_intervals_by_model.get(model))
                 {
-                    state
-                        .record_intervals(snap_id, "cold", &[iv], &plan.plan_id, cfg.now_ts)
-                        .map_err(|e| e.to_string())?;
+                    if !ivs.is_empty() {
+                        state
+                            .record_intervals(snap_id, "cold", ivs, &plan.plan_id, cfg.now_ts)
+                            .map_err(|e| e.to_string())?;
+                    }
                 }
                 step_logs.push(StepExecutionLog {
                     step_id,
@@ -488,6 +497,108 @@ pub fn execute_plan_locally(
         steps: step_logs,
         succeeded,
     })
+}
+
+/// Inspect `StateStore` bindings (`view_cutoff_ts`) and recorded `intervals` for `env_name`,
+/// populating `opts.view_cutoffs` and `opts.interval_batches` per incremental model according
+/// to each model's `batch_size`, `lookback`, and whether `--restate` was requested.
+pub fn populate_state_plan_options(
+    project: &LoadedProject,
+    env_name: &str,
+    ctx: &MacroContext,
+    plugin_eval: Option<&dyn ExternalMacroEvaluator>,
+    store: &dyn StateStore,
+    restate: bool,
+    opts: &mut PlanOptions,
+) -> Result<(), String> {
+    let bindings = store
+        .get_environment_bindings(env_name)
+        .map_err(|e| e.to_string())?;
+    for b in bindings {
+        if let Some(cutoff) = b.view_cutoff_ts {
+            opts.view_cutoffs
+                .entry(b.model_name)
+                .or_insert_with(|| format_utc_timestamp(cutoff));
+        }
+    }
+
+    if ctx.start_ts.is_empty() || ctx.end_ts.is_empty() {
+        return Ok(());
+    }
+    let start_ep = parse_utc_timestamp(&ctx.start_ts).map_err(|e| e.to_string())?;
+    let end_ep = parse_utc_timestamp(&ctx.end_ts).map_err(|e| e.to_string())?;
+    let Some(target) = TimeInterval::new(start_ep, end_ep) else {
+        return Ok(());
+    };
+
+    let baseline = build_dry_run_plan_with_options(
+        project,
+        env_name,
+        ctx,
+        plugin_eval,
+        &PlanOptions::default(),
+    )
+    .map_err(|errs| errs.join("; "))?;
+
+    let model_by_fqn: BTreeMap<String, &LoadedModel> = project
+        .models
+        .iter()
+        .map(|m| (m.canonical_name.display_fqn(), m))
+        .collect();
+
+    for pm in &baseline.models {
+        if opts.interval_batches.contains_key(&pm.name) {
+            continue;
+        }
+        let Some(lm) = model_by_fqn.get(&pm.name).copied() else {
+            continue;
+        };
+        let ModelKind::IncrementalByTimeRange {
+            batch_size,
+            lookback,
+            ..
+        } = &lm.def.header.kind
+        else {
+            continue;
+        };
+
+        let batch_secs = batch_size
+            .as_deref()
+            .and_then(parse_batch_size_secs)
+            .unwrap_or_else(|| target.duration_secs());
+        let lookback_batches = lookback.unwrap_or(0);
+
+        let filled = if restate {
+            IntervalSet::default()
+        } else if matches!(lm.def.header.storage, Some(StorageSpec::HybridTiered(_))) {
+            let hot = store
+                .get_intervals(&pm.fingerprints.snapshot_id, "hot")
+                .map_err(|e| e.to_string())?;
+            let cold = store
+                .get_intervals(&pm.fingerprints.snapshot_id, "cold")
+                .map_err(|e| e.to_string())?;
+            hot.union(&cold)
+        } else {
+            store
+                .get_intervals(&pm.fingerprints.snapshot_id, "primary")
+                .map_err(|e| e.to_string())?
+        };
+
+        let batches =
+            compute_missing_batches(target, &filled, &[], batch_secs, lookback_batches, true);
+        let windows: Vec<(String, String)> = batches
+            .into_iter()
+            .map(|iv| {
+                (
+                    format_utc_timestamp(iv.start_ts),
+                    format_utc_timestamp(iv.end_ts),
+                )
+            })
+            .collect();
+        opts.interval_batches.insert(pm.name.clone(), windows);
+    }
+
+    Ok(())
 }
 
 #[derive(Debug, Clone)]

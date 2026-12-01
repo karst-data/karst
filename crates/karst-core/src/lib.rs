@@ -29,8 +29,8 @@ pub use macros::{
 };
 pub use plan::{
     build_dry_run_plan, build_dry_run_plan_with_options, build_dry_run_plan_with_plugins,
-    ExecutionPlan, FullRefreshStep, IntervalBatchStep, PhysicalTarget, PlanOptions, PlanStep,
-    PlannedColumn, PlannedModel, WriteSemantics,
+    parse_batch_size_secs, ExecutionPlan, FullRefreshStep, IntervalBatchStep, PhysicalTarget,
+    PlanOptions, PlanStep, PlannedColumn, PlannedModel, WriteSemantics,
 };
 pub use render::{render_plan_sql, RenderedStepSql};
 pub use seed::{parse_csv_seed, render_seed_insert_sql, resolve_seed_path, SeedData};

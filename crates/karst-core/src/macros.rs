@@ -46,6 +46,20 @@ impl MacroContext {
             end_ds: "2026-12-01".to_string(),
         }
     }
+
+    /// Canonical window-invariant context used for `data_hash` / `snapshot_id` fingerprinting
+    /// so incremental models do not churn physical tables on every scheduled time window.
+    #[must_use]
+    pub fn for_fingerprint(env: &str, this_model: &str) -> Self {
+        Self {
+            env: env.to_string(),
+            this_model: this_model.to_string(),
+            start_ts: "@start_ts".to_string(),
+            end_ts: "@end_ts".to_string(),
+            start_ds: "@start_ds".to_string(),
+            end_ds: "@end_ds".to_string(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]

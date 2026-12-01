@@ -19,9 +19,9 @@ use karst_core::{
 use karst_dialects::{transpile_sql, SourceDialect};
 use karst_exec::{
     cancel_temporal_step, execute_plan_locally, execute_temporal_step,
-    extract_temporal_step_requests, load_project_tests, render_model_test_sql,
-    rollback_environment, run_model_test, EnvStrategyKind, ExecutionConfig, RollbackConfig,
-    StepStatus, TemporalStepRequest,
+    extract_temporal_step_requests, load_project_tests, populate_state_plan_options,
+    render_model_test_sql, rollback_environment, run_model_test, EnvStrategyKind, ExecutionConfig,
+    RollbackConfig, StepStatus, TemporalStepRequest,
 };
 use karst_semantics::{
     classify_hint, classify_model_diff, extract_file_dependencies, parse_data_type,
@@ -180,8 +180,8 @@ fn print_usage() {
            karst check   <file>\n  \
            karst init    <project_dir>\n  \
            karst dag     <project_dir> [--dot | --json]\n  \
-           karst plan    <project_dir> [--env <env>] [--state <db|postgres://...>] [--start <ts>] [--end <ts>] [--cutoff <ts>] [--evict-hot-before <ts>] [--plugin <file.wasm>] [--json]\n  \
-           karst apply   <project_dir> [--env <env>] --state <db|postgres://...> [--start <ts>] [--end <ts>] [--cutoff <ts>] [--evict-hot-before <ts>] [--ttl <secs>] [--gravitino <url>] --dry-run\n  \
+           karst plan    <project_dir> [--env <env>] [--state <db|postgres://...>] [--start <ts>] [--end <ts>] [--cutoff <ts>] [--evict-hot-before <ts>] [--restate] [--plugin <file.wasm>] [--json]\n  \
+           karst apply   <project_dir> [--env <env>] --state <db|postgres://...> [--start <ts>] [--end <ts>] [--cutoff <ts>] [--evict-hot-before <ts>] [--restate] [--ttl <secs>] [--gravitino <url>] --dry-run\n  \
            karst status  --state <db|postgres://...> [--env <env>]\n  \
            karst envs    --state <db|postgres://...>\n  \
            karst history --state <db|postgres://...> [--env <env>] [--limit <n>]\n  \
@@ -1094,21 +1094,6 @@ fn cmd_dag(root: &Path, flags: &[String]) {
     }
 }
 
-fn load_env_cutoffs_into(
-    store: &dyn karst_state::StateStore,
-    env_name: &str,
-    opts: &mut PlanOptions,
-) {
-    if let Ok(bindings) = store.get_environment_bindings(env_name) {
-        for b in bindings {
-            if let Some(ts) = b.view_cutoff_ts {
-                opts.view_cutoffs
-                    .insert(b.model_name, format_utc_timestamp(ts));
-            }
-        }
-    }
-}
-
 fn cmd_plan(root: &Path, flags: &[String]) {
     let mut project = match load_project(root) {
         Ok(p) => p,
@@ -1126,6 +1111,7 @@ fn cmd_plan(root: &Path, flags: &[String]) {
     let mut plugin_paths: Vec<String> = Vec::new();
     let mut cutoff_override: Option<String> = None;
     let mut evict_hot_before: Option<String> = None;
+    let mut restate = false;
     let mut ctx = MacroContext::default_for_env(&env_name, "");
 
     let mut i = 0;
@@ -1201,6 +1187,10 @@ fn cmd_plan(root: &Path, flags: &[String]) {
                 json_output = true;
                 i += 1;
             }
+            "--restate" => {
+                restate = true;
+                i += 1;
+            }
             other => {
                 eprintln!("error: unknown flag `{other}`");
                 process::exit(2);
@@ -1244,20 +1234,31 @@ fn cmd_plan(root: &Path, flags: &[String]) {
             process::exit(1);
         })
     });
+    let plugin_eval: Option<&dyn ExternalMacroEvaluator> = plugin_set
+        .as_ref()
+        .map(|s| s as &dyn ExternalMacroEvaluator);
+
     let mut plan_opts = PlanOptions {
         evict_hot_before,
         ..PlanOptions::default()
     };
     if let Some(ref store) = opened_store {
-        load_env_cutoffs_into(store.as_ref(), &env_name, &mut plan_opts);
+        if let Err(e) = populate_state_plan_options(
+            &project,
+            &env_name,
+            &ctx,
+            plugin_eval,
+            store.as_ref(),
+            restate,
+            &mut plan_opts,
+        ) {
+            eprintln!("plan state error: {e}");
+            process::exit(1);
+        }
     }
     if let Some(c) = cutoff_override {
         plan_opts.view_cutoffs.insert("*".to_string(), c);
     }
-
-    let plugin_eval: Option<&dyn ExternalMacroEvaluator> = plugin_set
-        .as_ref()
-        .map(|s| s as &dyn ExternalMacroEvaluator);
 
     match build_dry_run_plan_with_options(&project, &env_name, &ctx, plugin_eval, &plan_opts) {
         Ok(plan) => {
@@ -1387,6 +1388,7 @@ fn cmd_apply(root: &Path, flags: &[String]) {
     let mut gravitino_user: Option<String> = None;
     let mut gravitino_token: Option<String> = None;
     let mut ttl_secs: Option<i64> = None;
+    let mut restate = false;
     let mut doris = DorisCliOpts::default();
     let mut ctx = MacroContext::default_for_env(&env_name, "");
 
@@ -1467,6 +1469,10 @@ fn cmd_apply(root: &Path, flags: &[String]) {
                 dry_run = true;
                 i += 1;
             }
+            "--restate" => {
+                restate = true;
+                i += 1;
+            }
             "--ttl" => {
                 let raw = next_val();
                 let secs = raw
@@ -1507,7 +1513,18 @@ fn cmd_apply(root: &Path, flags: &[String]) {
         evict_hot_before,
         ..PlanOptions::default()
     };
-    load_env_cutoffs_into(store.as_ref(), &env_name, &mut plan_opts);
+    if let Err(e) = populate_state_plan_options(
+        &project,
+        &env_name,
+        &ctx,
+        None,
+        store.as_ref(),
+        restate,
+        &mut plan_opts,
+    ) {
+        eprintln!("plan state error: {e}");
+        process::exit(1);
+    }
     if let Some(ref c) = cutoff_override {
         plan_opts.view_cutoffs.insert("*".to_string(), c.clone());
     }
