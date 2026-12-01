@@ -6,8 +6,8 @@ use std::process;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use karst_adapter_doris::{
-    detect_doris_drift, detect_doris_drift_from_ddl, sync_doris_schema, DorisMysqlConfig,
-    DorisMysqlExecutor, DriftStatus, MockSqlExecutor, SqlExecutor,
+    detect_doris_drift, detect_doris_drift_from_ddl, sync_doris_schema, AlterPollConfig,
+    DorisMysqlConfig, DorisMysqlExecutor, DriftStatus, MockSqlExecutor, SqlExecutor,
 };
 use karst_catalog_gravitino::{GravitinoClient, HttpAuth, PromotionMetadata};
 use karst_core::{
@@ -19,9 +19,10 @@ use karst_core::{
 use karst_dialects::{transpile_sql, SourceDialect};
 use karst_exec::{
     cancel_temporal_step, execute_plan_locally, execute_temporal_step,
-    extract_temporal_step_requests, load_project_tests, populate_state_plan_options,
-    render_model_test_sql, rollback_environment, run_model_test, EnvStrategyKind, ExecutionConfig,
-    RollbackConfig, StepStatus, TemporalStepRequest,
+    extract_temporal_step_requests, load_project_tests, populate_online_alters_from_ddl_dir,
+    populate_online_alters_live, populate_state_plan_options, render_model_test_sql,
+    rollback_environment, run_model_test, EnvStrategyKind, ExecutionConfig, RollbackConfig,
+    StepStatus, TemporalStepRequest,
 };
 use karst_semantics::{
     classify_hint, classify_model_diff, extract_file_dependencies, parse_data_type,
@@ -180,19 +181,19 @@ fn print_usage() {
            karst check   <file>\n  \
            karst init    <project_dir>\n  \
            karst dag     <project_dir> [--select <sel>] [--dot | --json]\n  \
-           karst plan    <project_dir> [--env <env>] [--state <db|postgres://...>] [--select <sel>] [--start <ts>] [--end <ts>] [--cutoff <ts>] [--evict-hot-before <ts>] [--restate] [--plugin <file.wasm>] [--json]\n  \
-           karst apply   <project_dir> [--env <env>] --state <db|postgres://...> [--select <sel>] [--start <ts>] [--end <ts>] [--cutoff <ts>] [--evict-hot-before <ts>] [--restate] [--ttl <secs>] [--gravitino <url>] --dry-run\n  \
+           karst plan    <project_dir> [--env <env>] [--state <db|postgres://...>] [--select <sel>] [--live-ddl-dir <dir>] [--start <ts>] [--end <ts>] [--cutoff <ts>] [--evict-hot-before <ts>] [--restate] [--plugin <file.wasm>] [--json]\n  \
+           karst apply   <project_dir> [--env <env>] --state <db|postgres://...> [--select <sel>] [--live-ddl-dir <dir>] [--online-alter] [--start <ts>] [--end <ts>] [--cutoff <ts>] [--evict-hot-before <ts>] [--restate] [--ttl <secs>] [--gravitino <url>] --dry-run\n  \
            karst status  --state <db|postgres://...> [--env <env>]\n  \
            karst envs    --state <db|postgres://...>\n  \
            karst history --state <db|postgres://...> [--env <env>] [--limit <n>]\n  \
            karst rollback --state <db|postgres://...> [--env <env>] [--to-plan <id>] [--strategy <doris_view|iceberg_wap>] [--dry-run | --doris-host <h> ...]\n  \
            karst expire-env --state <db|postgres://...> --env <env> [--ttl <secs>]\n  \
            karst lineage      <project_dir> <model>.<column>\n  \
-           karst render       <project_dir> [--env <env>] [--state <db|postgres://...>] [--select <sel>] [--start <ts>] [--end <ts>] [--cutoff <ts>] [--restate]\n  \
+           karst render       <project_dir> [--env <env>] [--state <db|postgres://...>] [--select <sel>] [--live-ddl-dir <dir>] [--start <ts>] [--end <ts>] [--cutoff <ts>] [--restate]\n  \
            karst catalog-sync <--gravitino <url> --metalake <ml> --catalog <cat> --schema <sch> | --doris-host <h> --schema <sch>> [--out <catalog.toml>]\n  \
            karst drift        <project_dir> --model <name> <--live-ddl <sql_file> | --doris-host <h> ...>\n  \
            karst test         <project_dir> [--test <name>] [--render-only | --doris-host <h> ...]\n  \
-           karst export-steps <project_dir> [--env <env>] [--state <db|postgres://...>] [--select <sel>] [--start <ts>] [--end <ts>] [--restate] [--evict-hot-before <ts>] [--plugin <file.wasm>] [--workflow-id <id>] [--cutoff <ts>] [--task-queue <q>]\n  \
+           karst export-steps <project_dir> [--env <env>] [--state <db|postgres://...>] [--select <sel>] [--live-ddl-dir <dir>] [--start <ts>] [--end <ts>] [--restate] [--evict-hot-before <ts>] [--plugin <file.wasm>] [--workflow-id <id>] [--cutoff <ts>] [--task-queue <q>]\n  \
            karst exec-step    --payload <json_file> [--state <db|postgres://...>] [--dry-run | --doris-host <h> ...]\n  \
            karst gc           --state <db|postgres://...> [--keep-recent <n>] [--dry-run | --doris-host <h> ...]\n  \
            karst cancel-step  --connection-id <id> [--dry-run | --doris-host <h> ...]\n  \
@@ -777,6 +778,7 @@ fn cmd_render(root: &Path, flags: &[String]) {
 
     let mut env_name = project.config.default_env.clone();
     let mut state_path: Option<String> = None;
+    let mut live_ddl_dir: Option<String> = None;
     let mut cutoff_override: Option<String> = None;
     let mut restate = false;
     let mut model_selectors: Vec<String> = Vec::new();
@@ -799,6 +801,10 @@ fn cmd_render(root: &Path, flags: &[String]) {
             }
             "--state" => {
                 state_path = Some(next_val());
+                i += 2;
+            }
+            "--live-ddl-dir" => {
+                live_ddl_dir = Some(next_val());
                 i += 2;
             }
             "--start" => {
@@ -862,6 +868,16 @@ fn cmd_render(root: &Path, flags: &[String]) {
             .cloned()
             .unwrap_or_else(|| "2026-10-31 00:00:00".to_string())
     });
+    if let Some(ref dir) = live_ddl_dir {
+        apply_live_ddl_dir_alters(
+            &project,
+            &env_name,
+            &ctx,
+            None,
+            Path::new(dir),
+            &mut plan_opts,
+        );
+    }
 
     let plan = match build_dry_run_plan_with_options(&project, &env_name, &ctx, None, &plan_opts) {
         Ok(p) => p,
@@ -1195,6 +1211,7 @@ fn cmd_plan(root: &Path, flags: &[String]) {
 
     let mut env_name = project.config.default_env.clone();
     let mut state_path: Option<String> = None;
+    let mut live_ddl_dir: Option<String> = None;
     let mut json_output = false;
     let mut plugin_paths: Vec<String> = Vec::new();
     let mut cutoff_override: Option<String> = None;
@@ -1289,6 +1306,15 @@ fn cmd_plan(root: &Path, flags: &[String]) {
                     process::exit(2);
                 }
             }
+            "--live-ddl-dir" => {
+                if let Some(v) = flags.get(i + 1) {
+                    live_ddl_dir = Some(v.clone());
+                    i += 2;
+                } else {
+                    eprintln!("error: `--live-ddl-dir` requires a directory path");
+                    process::exit(2);
+                }
+            }
             other => {
                 eprintln!("error: unknown flag `{other}`");
                 process::exit(2);
@@ -1329,6 +1355,16 @@ fn cmd_plan(root: &Path, flags: &[String]) {
     }
     if let Some(c) = cutoff_override {
         plan_opts.view_cutoffs.insert("*".to_string(), c);
+    }
+    if let Some(ref dir) = live_ddl_dir {
+        apply_live_ddl_dir_alters(
+            &project,
+            &env_name,
+            &ctx,
+            plugin_eval,
+            Path::new(dir),
+            &mut plan_opts,
+        );
     }
 
     match build_dry_run_plan_with_options(&project, &env_name, &ctx, plugin_eval, &plan_opts) {
@@ -1450,6 +1486,8 @@ fn cmd_apply(root: &Path, flags: &[String]) {
 
     let mut env_name = project.config.default_env.clone();
     let mut state_path: Option<String> = None;
+    let mut live_ddl_dir: Option<String> = None;
+    let mut online_alter = false;
     let mut dry_run = false;
     let mut cutoff_override: Option<String> = None;
     let mut evict_hot_before: Option<String> = None;
@@ -1549,6 +1587,14 @@ fn cmd_apply(root: &Path, flags: &[String]) {
                 model_selectors.push(next_val());
                 i += 2;
             }
+            "--live-ddl-dir" => {
+                live_ddl_dir = Some(next_val());
+                i += 2;
+            }
+            "--online-alter" => {
+                online_alter = true;
+                i += 1;
+            }
             "--ttl" => {
                 let raw = next_val();
                 let secs = raw
@@ -1606,6 +1652,36 @@ fn cmd_apply(root: &Path, flags: &[String]) {
     if let Some(ref c) = cutoff_override {
         plan_opts.view_cutoffs.insert("*".to_string(), c.clone());
     }
+    if let Some(ref dir) = live_ddl_dir {
+        apply_live_ddl_dir_alters(
+            &project,
+            &env_name,
+            &ctx,
+            None,
+            Path::new(dir),
+            &mut plan_opts,
+        );
+    }
+
+    let mut exec = open_executor(dry_run, &doris);
+    if online_alter && !dry_run {
+        let baseline = build_dry_run_plan_with_options(&project, &env_name, &ctx, None, &plan_opts)
+            .unwrap_or_else(|errs| {
+                for e in errs {
+                    eprintln!("plan error: {e}");
+                }
+                process::exit(1);
+            });
+        let warnings =
+            populate_online_alters_live(&project, &baseline, exec.as_mut(), &mut plan_opts)
+                .unwrap_or_else(|e| {
+                    eprintln!("drift error: {e}");
+                    process::exit(1);
+                });
+        for w in warnings {
+            eprintln!("warning: {w}");
+        }
+    }
 
     let plan = match build_dry_run_plan_with_options(&project, &env_name, &ctx, None, &plan_opts) {
         Ok(p) => p,
@@ -1629,9 +1705,13 @@ fn cmd_apply(root: &Path, flags: &[String]) {
         expires_at: ttl_secs.map(|s| now_ts + s),
         temporal_workflow_id: workflow_id,
         preserve_unselected_bindings: preserve_unselected,
+        alter_poll: if dry_run {
+            None
+        } else {
+            Some(AlterPollConfig::default())
+        },
     };
 
-    let mut exec = open_executor(dry_run, &doris);
     let report = execute_plan_locally(&project, &plan, exec.as_mut(), store.as_ref(), &cfg)
         .unwrap_or_else(|e| {
             eprintln!("apply error: {e}");
@@ -1826,6 +1906,31 @@ fn cmd_test(root: &Path, flags: &[String]) {
     }
 }
 
+fn apply_live_ddl_dir_alters(
+    project: &karst_core::LoadedProject,
+    env_name: &str,
+    ctx: &MacroContext,
+    plugin_eval: Option<&dyn ExternalMacroEvaluator>,
+    ddl_dir: &Path,
+    plan_opts: &mut PlanOptions,
+) {
+    let baseline = build_dry_run_plan_with_options(project, env_name, ctx, plugin_eval, plan_opts)
+        .unwrap_or_else(|errs| {
+            for e in errs {
+                eprintln!("plan error: {e}");
+            }
+            process::exit(1);
+        });
+    let warnings = populate_online_alters_from_ddl_dir(project, &baseline, ddl_dir, plan_opts)
+        .unwrap_or_else(|e| {
+            eprintln!("drift error: {e}");
+            process::exit(1);
+        });
+    for w in warnings {
+        eprintln!("warning: {w}");
+    }
+}
+
 fn load_plugin_set(
     plugin_paths: &[String],
     project: &mut karst_core::LoadedProject,
@@ -1873,6 +1978,7 @@ fn cmd_export_steps(root: &Path, flags: &[String]) {
 
     let mut env_name = project.config.default_env.clone();
     let mut state_path: Option<String> = None;
+    let mut live_ddl_dir: Option<String> = None;
     let mut workflow_id = format!("env-apply-{env_name}");
     let mut cutoff_override: Option<String> = None;
     let mut evict_hot_before: Option<String> = None;
@@ -1937,6 +2043,10 @@ fn cmd_export_steps(root: &Path, flags: &[String]) {
             }
             "--select" => {
                 model_selectors.push(next_val());
+                i += 2;
+            }
+            "--live-ddl-dir" => {
+                live_ddl_dir = Some(next_val());
                 i += 2;
             }
             "--plugin" => {
@@ -2009,6 +2119,16 @@ fn cmd_export_steps(root: &Path, flags: &[String]) {
             .cloned()
             .unwrap_or_else(|| "2026-10-31 00:00:00".to_string())
     });
+    if let Some(ref dir) = live_ddl_dir {
+        apply_live_ddl_dir_alters(
+            &project,
+            &env_name,
+            &ctx,
+            plugin_eval,
+            Path::new(dir),
+            &mut plan_opts,
+        );
+    }
 
     let plan = build_dry_run_plan_with_options(&project, &env_name, &ctx, plugin_eval, &plan_opts)
         .unwrap_or_else(|errs| {

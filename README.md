@@ -42,26 +42,30 @@ nix develop -c cargo clippy --workspace --all-targets -- -D warnings
 ### Common CLI Commands
 
 ```sh
-# Scaffold a project, inspect model DAG, plan, and column lineage
+# Scaffold a project, inspect model DAG (full or subgraph), plan, and trace column lineage
 cargo run -q -p karst-cli -- init my_project
-cargo run -q -p karst-cli -- dag examples/lakehouse [--dot | --json]
-cargo run -q -p karst-cli -- plan examples/lakehouse
+cargo run -q -p karst-cli -- dag examples/lakehouse [--select +orders_daily_mv] [--dot | --json]
+cargo run -q -p karst-cli -- plan examples/lakehouse [--state karst.db] [--select silver.orders+] [--live-ddl-dir ddls/] [--restate]
 cargo run -q -p karst-cli -- plan examples/lakehouse --plugin /path/to/plugin.wasm
 cargo run -q -p karst-cli -- lineage examples/lakehouse <model>.<column>
-cargo run -q -p karst-cli -- render examples/lakehouse
+cargo run -q -p karst-cli -- render examples/lakehouse [--state karst.db] [--select <sel>] [--live-ddl-dir ddls/]
 
-# Execute, apply, cancel, garbage-collect, and inspect state (--state accepts SQLite path or postgres:// URL)
-cargo run -q -p karst-cli -- apply examples/lakehouse --state karst.db --dry-run
-cargo run -q -p karst-cli -- status --state postgres://postgres:secret@127.0.0.1:5432/karst
+# Execute, apply (with optional TTL, subgraph selection, online-alter, or restate), inspect, rollback, and GC
+cargo run -q -p karst-cli -- apply examples/lakehouse --state karst.db [--env pr_42 --ttl 3600] [--select <sel>] [--live-ddl-dir ddls/] [--restate] --dry-run
+cargo run -q -p karst-cli -- status --state postgres://postgres:secret@127.0.0.1:5432/karst --env prod
+cargo run -q -p karst-cli -- envs --state karst.db
+cargo run -q -p karst-cli -- history --state karst.db --env prod --limit 20
+cargo run -q -p karst-cli -- rollback --state karst.db --env pr_42 --dry-run
+cargo run -q -p karst-cli -- expire-env --state karst.db --env pr_42
 cargo run -q -p karst-cli -- gc --state karst.db --keep-recent 3 --dry-run
 cargo run -q -p karst-cli -- test examples/lakehouse --render-only
 
-# Catalog sync, drift, dialects, Temporal steps, and WASM plugins
+# Catalog sync, drift (DDL file or live Doris), dialects, Temporal steps, and WASM plugins
 cargo run -q -p karst-cli -- catalog-sync --gravitino <url> --metalake <ml> --catalog <cat> --schema <sch>
-cargo run -q -p karst-cli -- drift examples/lakehouse --model <name> --live-ddl <sql_file>
+cargo run -q -p karst-cli -- drift examples/lakehouse --model <name> <--live-ddl <sql_file> | --doris-host <h>>
 cargo run -q -p karst-cli -- transpile query.sql --from postgres --explain
 cargo run -q -p karst-cli -- plugin inspect /path/to/plugin.wasm
-cargo run -q -p karst-cli -- export-steps examples/lakehouse --env prod --workflow-id env-apply-prod
+cargo run -q -p karst-cli -- export-steps examples/lakehouse --env prod --state karst.db [--select <sel>] [--live-ddl-dir ddls/] --workflow-id env-apply-prod
 cargo run -q -p karst-cli -- exec-step --payload step.json --dry-run
 cargo run -q -p karst-cli -- cancel-step --connection-id 42 --dry-run
 cargo run -q -p karst-cli -- lsp

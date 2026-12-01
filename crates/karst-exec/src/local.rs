@@ -2,9 +2,12 @@
 //! pre-promotion audit gating, and pluggable virtual environment promotion.
 
 use std::collections::BTreeMap;
+use std::path::Path;
 
 use karst_adapter_doris::{
-    DorisViewEnv, IcebergBranchWapEnv, SqlExecutor, VirtualEnvBinding, VirtualEnvStrategy,
+    detect_doris_drift, detect_doris_drift_from_ddl, poll_alter_table_column, AlterJobState,
+    AlterPollConfig, DorisViewEnv, DriftStatus, IcebergBranchWapEnv, SqlExecutor,
+    VirtualEnvBinding, VirtualEnvStrategy,
 };
 use karst_catalog_gravitino::{parse_json, JsonValue};
 use karst_core::{
@@ -12,11 +15,12 @@ use karst_core::{
     ExternalMacroEvaluator, LoadedModel, LoadedProject, MacroContext, PlanOptions, PlanStep,
     PlannedModel,
 };
+use karst_semantics::{parse_data_type, ColumnMeta, DataType};
 use karst_state::{
     compute_missing_batches, format_utc_timestamp, parse_utc_timestamp, EnvBindingRecord,
     IntervalSet, PlanRecord, SnapshotRecord, StateStore, TimeInterval,
 };
-use karst_syntax::ast::{ModelKind, StorageSpec};
+use karst_syntax::ast::{DorisStorageSpec, HotTierSpec, ModelKind, StorageSpec};
 
 use crate::audit::run_audit;
 
@@ -38,6 +42,9 @@ pub struct ExecutionConfig {
     /// When true (used for `--select` subgraph runs), keep existing `environment_bindings`
     /// entries for models not included in this partial `ExecutionPlan`.
     pub preserve_unselected_bindings: bool,
+    /// When `Some(...)`, wait for Doris `SHOW ALTER TABLE COLUMN` jobs triggered by schema changes
+    /// (`ADD COLUMN`, `DROP COLUMN`, `MODIFY COLUMN`) before advancing to downstream steps.
+    pub alter_poll: Option<AlterPollConfig>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -188,7 +195,6 @@ pub fn execute_plan_locally(
 
         match step {
             PlanStep::CreatePhysicalTable { model, .. }
-            | PlanStep::AlterPhysicalTable { model, .. }
             | PlanStep::RefreshMaterializedView { model, .. }
             | PlanStep::LoadSeed { model, .. } => {
                 let stmts = sql_by_step.get(&step_id).cloned().unwrap_or_default();
@@ -207,6 +213,58 @@ pub fn execute_plan_locally(
                 step_logs.push(StepExecutionLog {
                     step_id,
                     kind: step_kind_name(step).to_string(),
+                    model: model.clone(),
+                    status: StepStatus::Succeeded,
+                    statements_executed: executed,
+                    message: None,
+                });
+            }
+            PlanStep::AlterPhysicalTable {
+                model,
+                physical_table,
+                ..
+            } => {
+                let stmts = sql_by_step.get(&step_id).cloned().unwrap_or_default();
+                let comment = query_attribution_comment(
+                    &plan.plan_id,
+                    model,
+                    &step_id,
+                    cfg.temporal_workflow_id.as_deref(),
+                );
+                let mut executed = Vec::with_capacity(stmts.len());
+                let mut triggers_schema_job = false;
+                for s in stmts {
+                    let upper = s.to_ascii_uppercase();
+                    if upper.contains("ADD COLUMN")
+                        || upper.contains("DROP COLUMN")
+                        || upper.contains("MODIFY COLUMN")
+                    {
+                        triggers_schema_job = true;
+                    }
+                    let attributed = format!("{comment}\n{s}");
+                    sql_exec.execute(&attributed)?;
+                    executed.push(attributed);
+                }
+                if triggers_schema_job {
+                    if let Some(ref poll_cfg) = cfg.alter_poll {
+                        match poll_alter_table_column(sql_exec, physical_table, poll_cfg)? {
+                            AlterJobState::Finished => {}
+                            AlterJobState::Cancelled(msg) => {
+                                return Err(format!(
+                                    "Doris ALTER TABLE COLUMN cancelled for `{physical_table}`: {msg}"
+                                ));
+                            }
+                            other => {
+                                return Err(format!(
+                                    "unexpected Doris ALTER TABLE COLUMN state for `{physical_table}`: {other:?}"
+                                ));
+                            }
+                        }
+                    }
+                }
+                step_logs.push(StepExecutionLog {
+                    step_id,
+                    kind: "AlterPhysicalTable".to_string(),
                     model: model.clone(),
                     status: StepStatus::Succeeded,
                     statements_executed: executed,
@@ -613,6 +671,142 @@ pub fn populate_state_plan_options(
     }
 
     Ok(())
+}
+
+fn doris_spec_for_model(m: &LoadedModel) -> Option<&DorisStorageSpec> {
+    match &m.def.header.storage {
+        Some(StorageSpec::Doris(d)) => Some(d),
+        Some(StorageSpec::HybridTiered(hyb)) => match &hyb.hot {
+            HotTierSpec::Managed(d) => Some(d),
+            HotTierSpec::External { .. } => None,
+        },
+        _ => None,
+    }
+}
+
+fn planned_cols_to_meta(pm: &PlannedModel) -> Vec<ColumnMeta> {
+    pm.output_columns
+        .iter()
+        .map(|c| ColumnMeta {
+            name: c.name.clone(),
+            data_type: c
+                .data_type
+                .as_deref()
+                .and_then(parse_data_type)
+                .unwrap_or(DataType::String),
+            nullable: c.nullable,
+            comment: None,
+            field_id: None,
+        })
+        .collect()
+}
+
+/// Inspect offline `SHOW CREATE TABLE` DDL snapshots under `ddl_dir` (`<fqn>.sql` or `<table>.sql`),
+/// populating `opts.online_alters` with online-alterable statements and returning warnings for
+/// models requiring an immutable rebuild.
+pub fn populate_online_alters_from_ddl_dir(
+    project: &LoadedProject,
+    baseline: &ExecutionPlan,
+    ddl_dir: &Path,
+    opts: &mut PlanOptions,
+) -> Result<Vec<String>, String> {
+    let model_by_fqn: BTreeMap<String, &LoadedModel> = project
+        .models
+        .iter()
+        .map(|m| (m.canonical_name.display_fqn(), m))
+        .collect();
+    let mut rebuild_warnings = Vec::new();
+
+    for pm in &baseline.models {
+        let Some(lm) = model_by_fqn.get(&pm.name).copied() else {
+            continue;
+        };
+        let Some(doris_spec) = doris_spec_for_model(lm) else {
+            continue;
+        };
+
+        let fqn_path = ddl_dir.join(format!("{}.sql", pm.name));
+        let short_path = ddl_dir.join(format!("{}.sql", lm.canonical_name.table));
+        let ddl_path = if fqn_path.exists() {
+            fqn_path
+        } else if short_path.exists() {
+            short_path
+        } else {
+            continue;
+        };
+
+        let live_ddl = std::fs::read_to_string(&ddl_path)
+            .map_err(|e| format!("failed reading `{}`: {e}", ddl_path.display()))?;
+        let target_table = pm
+            .physical_targets
+            .first()
+            .map_or(pm.name.as_str(), |t| t.table_fqn.as_str());
+        let cols = planned_cols_to_meta(pm);
+        let report = detect_doris_drift_from_ddl(target_table, doris_spec, &cols, &live_ddl)?;
+        match report.status {
+            DriftStatus::NoDrift => {}
+            DriftStatus::OnlineAlter(stmts) => {
+                opts.online_alters.insert(pm.name.clone(), stmts);
+            }
+            DriftStatus::ImmutableRebuild(reasons) => {
+                rebuild_warnings.push(format!(
+                    "{}: immutable rebuild required ({})",
+                    pm.name,
+                    reasons.join("; ")
+                ));
+            }
+        }
+    }
+
+    Ok(rebuild_warnings)
+}
+
+/// Query live Doris FE via `SHOW CREATE TABLE` for each Doris-backed model in `baseline`,
+/// populating `opts.online_alters` for existing tables that have online-alterable drift.
+pub fn populate_online_alters_live(
+    project: &LoadedProject,
+    baseline: &ExecutionPlan,
+    sql_exec: &mut dyn SqlExecutor,
+    opts: &mut PlanOptions,
+) -> Result<Vec<String>, String> {
+    let model_by_fqn: BTreeMap<String, &LoadedModel> = project
+        .models
+        .iter()
+        .map(|m| (m.canonical_name.display_fqn(), m))
+        .collect();
+    let mut rebuild_warnings = Vec::new();
+
+    for pm in &baseline.models {
+        let Some(lm) = model_by_fqn.get(&pm.name).copied() else {
+            continue;
+        };
+        let Some(doris_spec) = doris_spec_for_model(lm) else {
+            continue;
+        };
+        let target_table = pm
+            .physical_targets
+            .first()
+            .map_or(pm.name.as_str(), |t| t.table_fqn.as_str());
+        let cols = planned_cols_to_meta(pm);
+        let Ok(report) = detect_doris_drift(sql_exec, target_table, doris_spec, &cols) else {
+            continue;
+        };
+        match report.status {
+            DriftStatus::NoDrift => {}
+            DriftStatus::OnlineAlter(stmts) => {
+                opts.online_alters.insert(pm.name.clone(), stmts);
+            }
+            DriftStatus::ImmutableRebuild(reasons) => {
+                rebuild_warnings.push(format!(
+                    "{}: immutable rebuild required ({})",
+                    pm.name,
+                    reasons.join("; ")
+                ));
+            }
+        }
+    }
+
+    Ok(rebuild_warnings)
 }
 
 #[derive(Debug, Clone)]

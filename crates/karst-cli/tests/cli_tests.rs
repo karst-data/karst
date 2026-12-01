@@ -945,3 +945,104 @@ fn cli_select_subgraph_and_state_aware_export_steps_epoch_fencing() {
         .unwrap_or("")
         .contains("epoch mismatch"));
 }
+
+#[test]
+fn cli_live_ddl_dir_auto_plans_renders_and_exports_online_alters() {
+    let tmp = TempDir::new("karst_cli_e2e_live_ddl_dir");
+    let proj_dir = tmp.path().join("alter_proj");
+    let ddl_dir = tmp.path().join("live_ddls");
+    let state_db = tmp.path().join("state.db");
+    fs::create_dir_all(&ddl_dir).unwrap();
+
+    let proj = proj_dir.to_str().unwrap();
+    let ddls = ddl_dir.to_str().unwrap();
+    let db = state_db.to_str().unwrap();
+
+    let out = run_karst(&["init", proj]);
+    assert!(out.status.success(), "init stderr: {}", stderr_str(&out));
+
+    fs::write(
+        proj_dir.join("models/indexed_events.sql"),
+        r#"MODEL (
+  name lakehouse.raw.indexed_events,
+  kind FULL,
+  storage DORIS (
+    key DUPLICATE (event_id),
+    distributed_by HASH(event_id) BUCKETS 4,
+    indexes (INDEX idx_kind (event_kind) USING INVERTED)
+  )
+);
+
+SELECT order_id AS event_id, country_code AS event_kind
+FROM lakehouse.bronze.orders_raw;
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        ddl_dir.join("indexed_events.sql"),
+        "CREATE TABLE prod_ml.lakehouse.raw.indexed_events (\n\
+           event_id BIGINT,\n\
+           event_kind STRING\n\
+         )\n\
+         DUPLICATE KEY(event_id)\n\
+         DISTRIBUTED BY HASH(event_id) BUCKETS 4;\n",
+    )
+    .unwrap();
+
+    // 1. `plan --live-ddl-dir` emits AlterPhysicalTable step
+    let out = run_karst(&["plan", proj, "--live-ddl-dir", ddls, "--json"]);
+    assert!(out.status.success(), "plan stderr: {}", stderr_str(&out));
+    let plan_json = parse_json(&stdout_str(&out)).expect("plan JSON");
+    let alter_step = plan_json
+        .get("steps")
+        .and_then(JsonValue::as_array)
+        .expect("steps array")
+        .iter()
+        .find(|s| s.get("type").and_then(JsonValue::as_str) == Some("AlterPhysicalTable"))
+        .expect("AlterPhysicalTable step");
+    assert!(alter_step
+        .get("alter_sql")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("")
+        .contains("ADD INDEX idx_kind"));
+
+    // 2. `render --live-ddl-dir` renders ALTER TABLE statement
+    let out = run_karst(&["render", proj, "--live-ddl-dir", ddls]);
+    assert!(out.status.success(), "render stderr: {}", stderr_str(&out));
+    let rendered = stdout_str(&out);
+    assert!(rendered.contains("ALTER TABLE"));
+    assert!(rendered.contains("ADD INDEX idx_kind"));
+
+    // 3. `export-steps --live-ddl-dir` exports Temporal AlterPhysicalTable payload
+    let out = run_karst(&["export-steps", proj, "--live-ddl-dir", ddls]);
+    assert!(
+        out.status.success(),
+        "export-steps stderr: {}",
+        stderr_str(&out)
+    );
+    let steps_json = parse_json(&stdout_str(&out)).expect("export-steps JSON array");
+    let JsonValue::Array(steps) = steps_json else {
+        panic!("expected JSON array from export-steps");
+    };
+    assert!(steps.iter().any(|s| {
+        s.get("step_kind").and_then(JsonValue::as_str) == Some("AlterPhysicalTable")
+            && s.get("sql")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("")
+                .contains("ADD INDEX idx_kind")
+    }));
+
+    // 4. `apply --live-ddl-dir --dry-run` succeeds cleanly
+    let out = run_karst(&[
+        "apply",
+        proj,
+        "--state",
+        db,
+        "--live-ddl-dir",
+        ddls,
+        "--dry-run",
+    ]);
+    assert!(out.status.success(), "apply stderr: {}", stderr_str(&out));
+    assert!(stdout_str(&out).contains("env_epoch=1"));
+}

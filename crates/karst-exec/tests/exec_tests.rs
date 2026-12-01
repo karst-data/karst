@@ -1,12 +1,13 @@
 use std::path::PathBuf;
 
-use karst_adapter_doris::{MockSqlExecutor, QueryResult};
+use karst_adapter_doris::{AlterPollConfig, MockSqlExecutor, QueryResult};
 use karst_core::{build_dry_run_plan, load_project, MacroContext};
 use karst_exec::{
     cancel_temporal_step, compile_audit_sql, execute_plan_locally, execute_temporal_step,
-    extract_temporal_step_requests, is_retry_safe, load_project_tests, populate_state_plan_options,
-    render_model_test_sql, rollback_environment, run_model_test, task_queue_for_step,
-    EnvStrategyKind, ExecutionConfig, RollbackConfig, StepStatus, TemporalStepRequest,
+    extract_temporal_step_requests, is_retry_safe, load_project_tests,
+    populate_online_alters_from_ddl_dir, populate_state_plan_options, render_model_test_sql,
+    rollback_environment, run_model_test, task_queue_for_step, EnvStrategyKind, ExecutionConfig,
+    RollbackConfig, StepStatus, TemporalStepRequest,
 };
 use karst_state::{SnapshotRecord, SqliteStateStore, StateStore};
 use karst_syntax::parse_file;
@@ -35,6 +36,7 @@ fn local_executor_runs_lakehouse_plan_and_promotes_state() {
         expires_at: None,
         temporal_workflow_id: None,
         preserve_unselected_bindings: false,
+        alter_poll: None,
     };
 
     let report = execute_plan_locally(&project, &plan, &mut mock_sql, &state, &cfg)
@@ -101,6 +103,7 @@ fn audit_failure_halts_before_promotion_leaving_env_untouched() {
         expires_at: None,
         temporal_workflow_id: Some("env-apply-prod".to_string()),
         preserve_unselected_bindings: false,
+        alter_poll: None,
     };
 
     let report = execute_plan_locally(&project, &plan, &mut ordered_exec, &state, &cfg).unwrap();
@@ -333,6 +336,7 @@ fn evict_hot_partitions_enforces_watermark_invariant_in_local_and_temporal() {
         expires_at: None,
         temporal_workflow_id: None,
         preserve_unselected_bindings: false,
+        alter_poll: None,
     };
 
     let report = execute_plan_locally(&project, &plan, &mut mock_sql, &state, &cfg)
@@ -421,6 +425,7 @@ fn rollback_environment_swaps_views_and_advances_epoch_to_previous_plan() {
             expires_at: None,
             temporal_workflow_id: None,
             preserve_unselected_bindings: false,
+            alter_poll: None,
         },
     )
     .expect("v1 apply succeeds");
@@ -458,6 +463,7 @@ fn rollback_environment_swaps_views_and_advances_epoch_to_previous_plan() {
             expires_at: None,
             temporal_workflow_id: None,
             preserve_unselected_bindings: false,
+            alter_poll: None,
         },
     )
     .expect("v2 apply succeeds");
@@ -543,6 +549,7 @@ fn state_aware_incremental_planning_skips_filled_intervals_and_applies_lookback(
             expires_at: None,
             temporal_workflow_id: None,
             preserve_unselected_bindings: false,
+            alter_poll: None,
         },
     )
     .expect("plan1 execution succeeds");
@@ -640,6 +647,7 @@ fn partial_apply_with_preserve_unselected_bindings_keeps_other_env_models_intact
             expires_at: None,
             temporal_workflow_id: None,
             preserve_unselected_bindings: false,
+            alter_poll: None,
         },
     )
     .expect("full apply succeeds");
@@ -670,6 +678,7 @@ fn partial_apply_with_preserve_unselected_bindings_keeps_other_env_models_intact
             expires_at: None,
             temporal_workflow_id: None,
             preserve_unselected_bindings: true,
+            alter_poll: None,
         },
     )
     .expect("partial apply succeeds");
@@ -703,6 +712,7 @@ fn temporal_promote_environment_enforces_expected_env_epoch_fencing() {
             expires_at: None,
             temporal_workflow_id: None,
             preserve_unselected_bindings: false,
+            alter_poll: None,
         },
     )
     .expect("initial apply succeeds");
@@ -759,4 +769,169 @@ fn temporal_promote_environment_enforces_expected_env_epoch_fencing() {
         resp_ok.error
     );
     assert!(!ok_sql.executed_sql().is_empty());
+}
+
+#[test]
+fn online_alter_from_ddl_dir_emits_alter_step_and_polls_doris_until_finished() {
+    let parsed = parse_file(
+        r#"
+MODEL (
+  name lakehouse.raw.items,
+  kind FULL,
+  storage DORIS (
+    key DUPLICATE (id),
+    distributed_by HASH(id) BUCKETS 4,
+    indexes (INDEX idx_tag (tag) USING INVERTED)
+  )
+);
+
+SELECT
+  CAST(1 AS BIGINT) AS id,
+  CASE WHEN 1 = 1 THEN 'ok' END AS tag
+FROM lakehouse.bronze.orders_raw;
+"#,
+    );
+    assert!(parsed.diagnostics.is_empty());
+    let karst_syntax::ast::FileItem::Model(model_def) = parsed.value.into_iter().next().unwrap()
+    else {
+        panic!("expected Model");
+    };
+    let canonical_name =
+        karst_semantics::CanonicalTableRef::resolve(&model_def.header.name, Some("ml"), None, None)
+            .unwrap();
+    let loaded = karst_core::LoadedModel {
+        path: PathBuf::from("models/items.sql"),
+        canonical_name,
+        def: *model_def,
+        source: String::new(),
+    };
+    let project = karst_core::LoadedProject {
+        root: PathBuf::from("."),
+        config: karst_core::ProjectConfig::default(),
+        catalog: karst_semantics::CatalogSnapshot::default(),
+        macros: karst_core::MacroRegistry::default(),
+        models: vec![loaded],
+        audits: Vec::new(),
+    };
+
+    let tmp_dir = std::env::temp_dir().join(format!("karst_exec_ddl_dir_{}", std::process::id()));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    std::fs::write(
+        tmp_dir.join("items.sql"),
+        "CREATE TABLE lakehouse.raw.items (\n\
+           id BIGINT\n\
+         )\n\
+         DUPLICATE KEY(id)\n\
+         DISTRIBUTED BY HASH(id) BUCKETS 4;\n",
+    )
+    .unwrap();
+
+    let ctx = MacroContext::default_for_env("dev", "");
+    let baseline = build_dry_run_plan(&project, "dev", &ctx).expect("baseline plan succeeds");
+    let mut opts = karst_core::PlanOptions::default();
+    let warnings =
+        populate_online_alters_from_ddl_dir(&project, &baseline, &tmp_dir, &mut opts).unwrap();
+    assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+
+    let model_fqn = "ml.lakehouse.raw.items";
+    let alters = opts.online_alters.get(model_fqn).expect("online alters");
+    assert!(alters
+        .iter()
+        .any(|s| s.contains("ADD COLUMN tag STRING NULL")));
+    assert!(alters.iter().any(|s| s.contains("ADD INDEX idx_tag")));
+
+    let plan = karst_core::build_dry_run_plan_with_options(&project, "dev", &ctx, None, &opts)
+        .expect("plan with online alters succeeds");
+    let alter_pos = plan
+        .steps
+        .iter()
+        .position(|s| matches!(s, karst_core::PlanStep::AlterPhysicalTable { .. }))
+        .unwrap();
+    let refresh_pos = plan
+        .steps
+        .iter()
+        .position(|s| matches!(s, karst_core::PlanStep::RunFullRefresh(_)))
+        .unwrap();
+    assert!(alter_pos < refresh_pos);
+
+    let poll_cfg = AlterPollConfig {
+        max_attempts: 3,
+        poll_interval_ms: 0,
+    };
+
+    // 1. Poll transitions RUNNING -> FINISHED and succeeds
+    let mut mock_ok = MockSqlExecutor::new();
+    mock_ok.push_response(QueryResult::default()); // CREATE TABLE
+    mock_ok.push_response(QueryResult::default()); // ALTER TABLE ADD COLUMN
+    mock_ok.push_response(QueryResult {
+        columns: vec!["State".to_string(), "Msg".to_string()],
+        rows: vec![vec![Some("RUNNING".to_string()), Some(String::new())]],
+        ..QueryResult::default()
+    });
+    mock_ok.push_response(QueryResult {
+        columns: vec!["State".to_string(), "Msg".to_string()],
+        rows: vec![vec![Some("FINISHED".to_string()), Some(String::new())]],
+        ..QueryResult::default()
+    });
+
+    let state = SqliteStateStore::open_in_memory().unwrap();
+    let report = execute_plan_locally(
+        &project,
+        &plan,
+        &mut mock_ok,
+        &state,
+        &ExecutionConfig {
+            env_name: "dev".to_string(),
+            view_cutoff_ts: "2026-10-31 00:00:00".to_string(),
+            strategy: EnvStrategyKind::DorisView,
+            fail_fast_on_audit: true,
+            now_ts: 1_793_404_800,
+            expires_at: None,
+            temporal_workflow_id: None,
+            preserve_unselected_bindings: false,
+            alter_poll: Some(poll_cfg),
+        },
+    )
+    .expect("execution with ALTER polling succeeds");
+    assert!(report.succeeded);
+    assert!(mock_ok
+        .executed_sql()
+        .iter()
+        .any(|s| s.contains("SHOW ALTER TABLE COLUMN")));
+
+    // 2. CANCELLED ALTER job aborts before PromoteEnvironment runs
+    let mut mock_cancel = MockSqlExecutor::new();
+    mock_cancel.push_response(QueryResult::default());
+    mock_cancel.push_response(QueryResult::default());
+    mock_cancel.push_response(QueryResult {
+        columns: vec!["State".to_string(), "Msg".to_string()],
+        rows: vec![vec![
+            Some("CANCELLED".to_string()),
+            Some("aborted by user".to_string()),
+        ]],
+        ..QueryResult::default()
+    });
+    let state2 = SqliteStateStore::open_in_memory().unwrap();
+    let err = execute_plan_locally(
+        &project,
+        &plan,
+        &mut mock_cancel,
+        &state2,
+        &ExecutionConfig {
+            env_name: "dev".to_string(),
+            view_cutoff_ts: "2026-10-31 00:00:00".to_string(),
+            strategy: EnvStrategyKind::DorisView,
+            fail_fast_on_audit: true,
+            now_ts: 1_793_404_800,
+            expires_at: None,
+            temporal_workflow_id: None,
+            preserve_unselected_bindings: false,
+            alter_poll: Some(poll_cfg),
+        },
+    )
+    .unwrap_err();
+    assert!(err.contains("cancelled"), "unexpected error: {err}");
+    assert!(state2.get_environment("dev").unwrap().is_none());
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
 }

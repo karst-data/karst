@@ -12,9 +12,9 @@ pub use cte_test::{
     run_model_test, ExpectedOutput, MockInputColumn, MockInputTable, ModelTestSpec, TestOutcome,
 };
 pub use local::{
-    execute_plan_locally, populate_state_plan_options, query_attribution_comment,
-    rollback_environment, EnvStrategyKind, ExecutionConfig, ExecutionReport, RollbackConfig,
-    RollbackReport, StepExecutionLog, StepStatus,
+    execute_plan_locally, populate_online_alters_from_ddl_dir, populate_online_alters_live,
+    populate_state_plan_options, query_attribution_comment, rollback_environment, EnvStrategyKind,
+    ExecutionConfig, ExecutionReport, RollbackConfig, RollbackReport, StepExecutionLog, StepStatus,
 };
 pub use temporal::{
     cancel_temporal_step, execute_temporal_step, extract_temporal_step_requests, is_retry_safe,
