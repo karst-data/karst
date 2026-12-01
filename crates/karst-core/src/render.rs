@@ -59,9 +59,38 @@ pub fn render_plan_sql(
                 });
             }
             PlanStep::RunFullRefresh(s) => {
+                let loaded = model_def_by_fqn.get(&s.model).copied();
                 let planned = planned_by_name.get(s.model.as_str()).copied();
                 let cols = planned.map(|m| m.output_columns.as_slice()).unwrap_or(&[]);
                 let label = format!("karst_{plan_short}_{}", s.step_id);
+                if let Some(lm) = loaded {
+                    if let ModelKind::ScdType2 {
+                        unique_key,
+                        updated_at,
+                    } = &lm.def.header.kind
+                    {
+                        let (close_sql, insert_sql) = render_scd_type_2_statements(
+                            &s.physical_table,
+                            &label,
+                            cols,
+                            unique_key,
+                            updated_at.as_ref(),
+                            &s.sql,
+                            view_cutoff_ts,
+                        );
+                        out.push(RenderedStepSql {
+                            step_id: s.step_id.clone(),
+                            model: s.model.clone(),
+                            sql: close_sql,
+                        });
+                        out.push(RenderedStepSql {
+                            step_id: s.step_id.clone(),
+                            model: s.model.clone(),
+                            sql: insert_sql,
+                        });
+                        continue;
+                    }
+                }
                 let sql =
                     render_insert_step(s.write_semantics, &s.physical_table, &label, cols, &s.sql);
                 out.push(RenderedStepSql {
@@ -144,9 +173,106 @@ pub fn render_plan_sql(
                     });
                 }
             }
+            PlanStep::EvictHotPartitions {
+                step_id,
+                model,
+                hot_table,
+                watermark_column,
+                before_ts,
+                ..
+            } => {
+                out.push(RenderedStepSql {
+                    step_id: step_id.clone(),
+                    model: model.clone(),
+                    sql: format!(
+                        "DELETE FROM {hot_table} WHERE {watermark_column} < '{before_ts}';"
+                    ),
+                });
+            }
         }
     }
     out
+}
+
+fn render_scd_type_2_statements(
+    physical_table: &str,
+    label: &str,
+    cols: &[PlannedColumn],
+    unique_key: &[karst_syntax::ast::Ident],
+    updated_at: Option<&karst_syntax::ast::Ident>,
+    query_sql: &str,
+    view_cutoff_ts: &str,
+) -> (String, String) {
+    let biz_cols: Vec<&str> = cols
+        .iter()
+        .map(|c| c.name.as_str())
+        .filter(|name| {
+            !matches!(
+                name.to_ascii_lowercase().as_str(),
+                "valid_from" | "valid_to" | "is_current"
+            )
+        })
+        .collect();
+
+    let mut all_cols = biz_cols.clone();
+    all_cols.extend(["valid_from", "valid_to", "is_current"]);
+    let all_cols_csv = all_cols.join(", ");
+
+    let tgt_biz_csv = if biz_cols.is_empty() {
+        "tgt.*".to_string()
+    } else {
+        biz_cols
+            .iter()
+            .map(|c| format!("tgt.{c}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let src_biz_csv = if biz_cols.is_empty() {
+        "src.*".to_string()
+    } else {
+        biz_cols
+            .iter()
+            .map(|c| format!("src.{c}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+
+    let ts_expr = updated_at
+        .map(|u| format!("src.{}", u.value))
+        .unwrap_or_else(|| {
+            let ts = if view_cutoff_ts.is_empty() {
+                "1970-01-01 00:00:00"
+            } else {
+                view_cutoff_ts
+            };
+            format!("CAST('{ts}' AS DATETIME(6))")
+        });
+
+    let key_join = if unique_key.is_empty() {
+        "1 = 0".to_string()
+    } else {
+        unique_key
+            .iter()
+            .map(|k| format!("tgt.{} = src.{}", k.value, k.value))
+            .collect::<Vec<_>>()
+            .join(" AND ")
+    };
+
+    let body = query_sql.trim().trim_end_matches(';');
+    let close_sql = format!(
+        "INSERT INTO {physical_table} WITH LABEL {label}_close ({all_cols_csv})\n\
+         SELECT {tgt_biz_csv}, tgt.valid_from, {ts_expr} AS valid_to, FALSE AS is_current\n\
+         FROM {physical_table} AS tgt\n\
+         JOIN ({body}) AS src ON {key_join}\n\
+         WHERE tgt.is_current = TRUE;"
+    );
+    let insert_sql = format!(
+        "INSERT INTO {physical_table} WITH LABEL {label}_insert ({all_cols_csv})\n\
+         SELECT {src_biz_csv}, {ts_expr} AS valid_from, NULL AS valid_to, TRUE AS is_current\n\
+         FROM ({body}) AS src;"
+    );
+
+    (close_sql, insert_sql)
 }
 
 fn render_create_step(

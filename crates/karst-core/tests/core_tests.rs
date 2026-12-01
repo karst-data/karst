@@ -2,9 +2,10 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use karst_core::{
-    build_dag, build_dry_run_plan, build_project_lineage, compute_fingerprints, expand_query,
-    load_project, render_plan_sql, sha256_hex, trace_column_lineage, validate_project, LoadedModel,
-    LoadedProject, MacroContext, MacroRegistry, PlanStep, ProjectConfig, WriteSemantics,
+    build_dag, build_dry_run_plan, build_dry_run_plan_with_options, build_project_lineage,
+    compute_fingerprints, expand_query, load_project, render_plan_sql, sha256_hex,
+    trace_column_lineage, validate_project, LoadedModel, LoadedProject, MacroContext,
+    MacroRegistry, PlanOptions, PlanStep, ProjectConfig, WriteSemantics,
 };
 use karst_semantics::{CanonicalTableRef, CatalogSnapshot};
 use karst_syntax::ast::FileItem;
@@ -529,4 +530,157 @@ fn renders_lakehouse_plan_and_round_trips_through_doris_parser() {
         "rendered SQL failed round-trip parse: {:?}\nSQL:\n{combined}",
         reparsed.diagnostics
     );
+}
+
+#[test]
+fn scd_type_2_synthesizes_lifecycle_columns_and_renders_close_and_insert_sql() {
+    let scd = make_loaded_model(
+        r#"
+MODEL (
+  name analytics.dim_customers,
+  kind SCD_TYPE_2 (unique_key (customer_id), updated_at updated_at),
+  storage DORIS (
+    key DUPLICATE (customer_id, valid_from),
+    distributed_by HASH(customer_id) BUCKETS 4
+  )
+);
+SELECT
+  CAST(1 AS BIGINT) AS customer_id,
+  'alice' AS customer_name,
+  CAST('2026-11-30 00:00:00' AS DATETIME(6)) AS updated_at
+FROM raw.customers;
+"#,
+        Some("internal"),
+    );
+    let project = LoadedProject {
+        root: PathBuf::from("."),
+        config: ProjectConfig::default(),
+        catalog: CatalogSnapshot::default(),
+        macros: MacroRegistry::default(),
+        models: vec![scd],
+        audits: Vec::new(),
+    };
+
+    let ctx = MacroContext::default_for_env("prod", "");
+    let plan = build_dry_run_plan(&project, "prod", &ctx).expect("SCD_TYPE_2 plan succeeds");
+    assert_eq!(plan.models[0].write_semantics, WriteSemantics::UpsertMoW);
+    let col_names: Vec<&str> = plan.models[0]
+        .output_columns
+        .iter()
+        .map(|c| c.name.as_str())
+        .collect();
+    assert_eq!(
+        col_names,
+        vec![
+            "customer_id",
+            "customer_name",
+            "updated_at",
+            "valid_from",
+            "valid_to",
+            "is_current"
+        ]
+    );
+
+    let rendered = render_plan_sql(&project, &plan, "2026-11-30 00:00:00");
+    let refresh_sql: String = rendered
+        .iter()
+        .filter(|r| r.step_id.starts_with("refresh_"))
+        .map(|r| r.sql.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(refresh_sql.contains(
+        "_close (customer_id, customer_name, updated_at, valid_from, valid_to, is_current)"
+    ));
+    assert!(refresh_sql.contains("JOIN ("));
+    assert!(refresh_sql.contains("tgt.customer_id = src.customer_id"));
+    assert!(refresh_sql.contains("WHERE tgt.is_current = TRUE"));
+    assert!(refresh_sql.contains(
+        "_insert (customer_id, customer_name, updated_at, valid_from, valid_to, is_current)"
+    ));
+    assert!(refresh_sql.contains("src.updated_at AS valid_from"));
+    assert!(refresh_sql.contains("NULL AS valid_to"));
+    assert!(refresh_sql.contains("TRUE AS is_current"));
+
+    let reparsed = parse_file(&refresh_sql);
+    assert!(
+        reparsed.diagnostics.is_empty(),
+        "SCD_TYPE_2 SQL failed round-trip parse: {:?}\nSQL:\n{refresh_sql}",
+        reparsed.diagnostics
+    );
+}
+
+#[test]
+fn hybrid_tiered_backfill_routes_before_cutoff_to_cold_and_splits_straddling_intervals() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/lakehouse");
+    let project = load_project(&root).expect("lakehouse project loads");
+    let events_fqn = "prod_ml.lakehouse.analytics.events".to_string();
+
+    // Case 1: entire backfill window sits strictly before view_cutoff_ts -> cold tier only, no offload
+    let mut cold_only_ctx = MacroContext::default_for_env("prod", "");
+    cold_only_ctx.start_ts = "2026-10-25 00:00:00".to_string();
+    cold_only_ctx.end_ts = "2026-10-28 00:00:00".to_string();
+    let mut opts = PlanOptions::default();
+    opts.view_cutoffs
+        .insert(events_fqn.clone(), "2026-10-30 00:00:00".to_string());
+
+    let cold_plan = build_dry_run_plan_with_options(&project, "prod", &cold_only_ctx, None, &opts)
+        .expect("cold-only backfill plan succeeds");
+    let events_batches: Vec<_> = cold_plan
+        .steps
+        .iter()
+        .filter_map(|s| match s {
+            PlanStep::RunIntervalBatch(b) if b.model == events_fqn => Some(b),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(events_batches.len(), 1);
+    assert_eq!(events_batches[0].tier, "cold");
+    assert_eq!(events_batches[0].start_ts, "2026-10-25 00:00:00");
+    assert_eq!(events_batches[0].end_ts, "2026-10-28 00:00:00");
+    assert!(!cold_plan
+        .steps
+        .iter()
+        .any(|s| matches!(s, PlanStep::OffloadHotToCold { .. })));
+
+    // Case 2: straddling window [2026-10-29, 2026-11-01) across cutoff 2026-10-30 -> splits cold + hot + offload + evict
+    let mut split_ctx = MacroContext::default_for_env("prod", "");
+    split_ctx.start_ts = "2026-10-29 00:00:00".to_string();
+    split_ctx.end_ts = "2026-11-01 00:00:00".to_string();
+    opts.evict_hot_before = Some("2026-10-30 00:00:00".to_string());
+
+    let split_plan = build_dry_run_plan_with_options(&project, "prod", &split_ctx, None, &opts)
+        .expect("split backfill plan succeeds");
+    let split_batches: Vec<_> = split_plan
+        .steps
+        .iter()
+        .filter_map(|s| match s {
+            PlanStep::RunIntervalBatch(b) if b.model == events_fqn => Some(b),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(split_batches.len(), 2);
+    assert_eq!(split_batches[0].tier, "cold");
+    assert_eq!(split_batches[0].start_ts, "2026-10-29 00:00:00");
+    assert_eq!(split_batches[0].end_ts, "2026-10-30 00:00:00");
+    assert!(split_batches[0].sql.contains("2026-10-29 00:00:00"));
+    assert!(split_batches[0].sql.contains("2026-10-30 00:00:00"));
+    assert_eq!(split_batches[1].tier, "hot");
+    assert_eq!(split_batches[1].start_ts, "2026-10-30 00:00:00");
+    assert_eq!(split_batches[1].end_ts, "2026-11-01 00:00:00");
+    assert!(split_plan
+        .steps
+        .iter()
+        .any(|s| matches!(s, PlanStep::OffloadHotToCold { .. })));
+
+    let promote_pos = split_plan
+        .steps
+        .iter()
+        .position(|s| matches!(s, PlanStep::PromoteEnvironment { .. }))
+        .unwrap();
+    let evict_pos = split_plan
+        .steps
+        .iter()
+        .position(|s| matches!(s, PlanStep::EvictHotPartitions { .. }))
+        .unwrap();
+    assert!(promote_pos < evict_pos);
 }

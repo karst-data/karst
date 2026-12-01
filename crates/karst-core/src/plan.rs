@@ -132,6 +132,20 @@ pub enum PlanStep {
         binding_count: usize,
         depends_on: Vec<String>,
     },
+    EvictHotPartitions {
+        step_id: String,
+        model: String,
+        hot_table: String,
+        watermark_column: String,
+        before_ts: String,
+        depends_on: Vec<String>,
+    },
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PlanOptions {
+    pub view_cutoffs: BTreeMap<String, String>,
+    pub evict_hot_before: Option<String>,
 }
 
 impl PlanStep {
@@ -142,7 +156,8 @@ impl PlanStep {
             | Self::OffloadHotToCold { step_id, .. }
             | Self::RefreshMaterializedView { step_id, .. }
             | Self::RunAudit { step_id, .. }
-            | Self::PromoteEnvironment { step_id, .. } => step_id,
+            | Self::PromoteEnvironment { step_id, .. }
+            | Self::EvictHotPartitions { step_id, .. } => step_id,
             Self::RunFullRefresh(s) => &s.step_id,
             Self::RunIntervalBatch(s) => &s.step_id,
         }
@@ -239,7 +254,7 @@ pub fn build_dry_run_plan(
     env: &str,
     base_ctx: &MacroContext,
 ) -> Result<ExecutionPlan, Vec<String>> {
-    build_dry_run_plan_with_plugins(project, env, base_ctx, None)
+    build_dry_run_plan_with_options(project, env, base_ctx, None, &PlanOptions::default())
 }
 
 /// Build a dry-run `ExecutionPlan` with optional Tier-2 WASM plugin macro evaluation.
@@ -248,6 +263,17 @@ pub fn build_dry_run_plan_with_plugins(
     env: &str,
     base_ctx: &MacroContext,
     plugin_eval: Option<&dyn ExternalMacroEvaluator>,
+) -> Result<ExecutionPlan, Vec<String>> {
+    build_dry_run_plan_with_options(project, env, base_ctx, plugin_eval, &PlanOptions::default())
+}
+
+/// Build a dry-run `ExecutionPlan` with WASM plugins, per-model watermark cutoffs, and hot eviction options.
+pub fn build_dry_run_plan_with_options(
+    project: &LoadedProject,
+    env: &str,
+    base_ctx: &MacroContext,
+    plugin_eval: Option<&dyn ExternalMacroEvaluator>,
+    options: &PlanOptions,
 ) -> Result<ExecutionPlan, Vec<String>> {
     let dag = build_dag(project)?;
     let val_errors = validate_project(project);
@@ -287,10 +313,11 @@ pub fn build_dry_run_plan_with_plugins(
     }
 
     let mut data_hashes: BTreeMap<CanonicalTableRef, String> = BTreeMap::new();
-    let mut terminal_step_by_model: BTreeMap<CanonicalTableRef, String> = BTreeMap::new();
+    let mut terminal_step_by_model: BTreeMap<CanonicalTableRef, Vec<String>> = BTreeMap::new();
     let mut planned_models = Vec::new();
     let mut steps = Vec::new();
     let mut audit_step_ids = Vec::new();
+    let mut pending_evictions: Vec<(String, String, String, String)> = Vec::new();
     let mut step_seq = 0usize;
 
     let mut next_step_id = |prefix: &str| {
@@ -313,7 +340,7 @@ pub fn build_dry_run_plan_with_plugins(
             .get(name)
             .map(Vec::as_slice)
             .unwrap_or(&[]);
-        let output_columns: Vec<PlannedColumn> = lin
+        let mut output_columns: Vec<PlannedColumn> = lin
             .map(|l| {
                 l.columns
                     .iter()
@@ -325,6 +352,25 @@ pub fn build_dry_run_plan_with_plugins(
                     .collect()
             })
             .unwrap_or_default();
+
+        if matches!(model.def.header.kind, ModelKind::ScdType2 { .. }) {
+            for (col_name, col_type, nullable) in [
+                ("valid_from", "DATETIME(6)", false),
+                ("valid_to", "DATETIME(6)", true),
+                ("is_current", "BOOLEAN", false),
+            ] {
+                if !output_columns
+                    .iter()
+                    .any(|c| c.name.eq_ignore_ascii_case(col_name))
+                {
+                    output_columns.push(PlannedColumn {
+                        name: col_name.to_string(),
+                        data_type: Some(col_type.to_string()),
+                        nullable,
+                    });
+                }
+            }
+        }
 
         let mut upstream_hashes = BTreeMap::new();
         for up in &node.upstream_models {
@@ -348,19 +394,12 @@ pub fn build_dry_run_plan_with_plugins(
         let write_semantics = determine_write_semantics(model);
         let physical_targets = derive_physical_targets(model, &fingerprints.snapshot_id);
         let compute_group = extract_compute_group(model);
-        let expanded_sql = expanded_query.map(|q| {
-            format_file(
-                &[FileItem::Statement(Statement::Query(Box::new(q.clone())))],
-                &TriviaStore::default(),
-            )
-            .trim()
-            .to_string()
-        });
+        let expanded_sql = expanded_query.map(format_query_sql);
 
         let upstream_deps: Vec<String> = node
             .upstream_models
             .iter()
-            .filter_map(|u| terminal_step_by_model.get(u).cloned())
+            .flat_map(|u| terminal_step_by_model.get(u).into_iter().flatten().cloned())
             .collect();
 
         let mut model_exec_deps = Vec::new();
@@ -385,7 +424,7 @@ pub fn build_dry_run_plan_with_plugins(
         }
 
         let sql_text = expanded_sql.clone().unwrap_or_default();
-        let main_step_id = match (&model.def.header.kind, &model.def.header.storage) {
+        let main_step_ids: Vec<String> = match (&model.def.header.kind, &model.def.header.storage) {
             (ModelKind::MaterializedView { refresh, .. }, _) => {
                 let id = next_step_id("refresh_mv");
                 let mv_table = physical_targets
@@ -399,49 +438,162 @@ pub fn build_dry_run_plan_with_plugins(
                     refresh_mode: refresh.clone(),
                     depends_on: model_exec_deps,
                 });
-                Some(id)
+                vec![id]
             }
             (_, Some(StorageSpec::HybridTiered(hyb))) => {
                 let hot_target = &physical_targets[0];
                 let cold_target = &physical_targets[1];
-                let write_id = next_step_id("interval");
-                let write_tier = match hyb.write_mode {
-                    HybridWriteMode::HotFirst | HybridWriteMode::DualWrite => &hot_target.tier,
-                    HybridWriteMode::ColdFirst => &cold_target.tier,
-                };
-                let write_table = match hyb.write_mode {
-                    HybridWriteMode::HotFirst | HybridWriteMode::DualWrite => &hot_target.table_fqn,
-                    HybridWriteMode::ColdFirst => &cold_target.table_fqn,
-                };
-                steps.push(PlanStep::RunIntervalBatch(Box::new(IntervalBatchStep {
-                    step_id: write_id.clone(),
-                    model: model_fqn.clone(),
-                    tier: write_tier.clone(),
-                    physical_table: write_table.clone(),
-                    write_semantics,
-                    start_ts: model_ctx.start_ts.clone(),
-                    end_ts: model_ctx.end_ts.clone(),
-                    sql: sql_text,
-                    compute_group: compute_group.clone(),
-                    depends_on: model_exec_deps,
-                })));
+                if let HotTierSpec::Managed(_) = &hyb.hot {
+                    if let Some(before_ts) = &options.evict_hot_before {
+                        if !before_ts.is_empty() {
+                            pending_evictions.push((
+                                model_fqn.clone(),
+                                hot_target.table_fqn.clone(),
+                                hyb.watermark_column.value.clone(),
+                                before_ts.clone(),
+                            ));
+                        }
+                    }
+                }
 
-                if matches!(
-                    hyb.write_mode,
-                    HybridWriteMode::HotFirst | HybridWriteMode::DualWrite
-                ) {
-                    let offload_id = next_step_id("offload");
-                    steps.push(PlanStep::OffloadHotToCold {
-                        step_id: offload_id.clone(),
+                let cutoff = options
+                    .view_cutoffs
+                    .get(&model_fqn)
+                    .or_else(|| options.view_cutoffs.get("*"))
+                    .map(String::as_str)
+                    .unwrap_or("");
+                let start = model_ctx.start_ts.as_str();
+                let end = model_ctx.end_ts.as_str();
+
+                if !cutoff.is_empty() && !start.is_empty() && !end.is_empty() && end <= cutoff {
+                    let write_id = next_step_id("interval");
+                    steps.push(PlanStep::RunIntervalBatch(Box::new(IntervalBatchStep {
+                        step_id: write_id.clone(),
                         model: model_fqn.clone(),
-                        hot_table: hot_target.table_fqn.clone(),
-                        cold_table: cold_target.table_fqn.clone(),
-                        offload_after: hyb.offload_after.clone(),
-                        depends_on: vec![write_id],
-                    });
-                    Some(offload_id)
+                        tier: cold_target.tier.clone(),
+                        physical_table: cold_target.table_fqn.clone(),
+                        write_semantics,
+                        start_ts: start.to_string(),
+                        end_ts: end.to_string(),
+                        sql: sql_text,
+                        compute_group: compute_group.clone(),
+                        depends_on: model_exec_deps,
+                    })));
+                    vec![write_id]
+                } else if !cutoff.is_empty()
+                    && !start.is_empty()
+                    && !end.is_empty()
+                    && start < cutoff
+                    && cutoff < end
+                {
+                    let cold_sql = if let Some(q) = &model.def.query {
+                        let mut cold_ctx = model_ctx.clone();
+                        cold_ctx.end_ts = cutoff.to_string();
+                        cold_ctx.end_ds = cutoff.chars().take(10).collect();
+                        let (eq, _, _) =
+                            expand_query_with_plugins(q, &project.macros, &cold_ctx, plugin_eval)?;
+                        format_query_sql(&eq)
+                    } else {
+                        sql_text.clone()
+                    };
+                    let hot_sql = if let Some(q) = &model.def.query {
+                        let mut hot_ctx = model_ctx.clone();
+                        hot_ctx.start_ts = cutoff.to_string();
+                        hot_ctx.start_ds = cutoff.chars().take(10).collect();
+                        let (eq, _, _) =
+                            expand_query_with_plugins(q, &project.macros, &hot_ctx, plugin_eval)?;
+                        format_query_sql(&eq)
+                    } else {
+                        sql_text
+                    };
+
+                    let cold_id = next_step_id("interval");
+                    steps.push(PlanStep::RunIntervalBatch(Box::new(IntervalBatchStep {
+                        step_id: cold_id.clone(),
+                        model: model_fqn.clone(),
+                        tier: cold_target.tier.clone(),
+                        physical_table: cold_target.table_fqn.clone(),
+                        write_semantics,
+                        start_ts: start.to_string(),
+                        end_ts: cutoff.to_string(),
+                        sql: cold_sql,
+                        compute_group: compute_group.clone(),
+                        depends_on: model_exec_deps.clone(),
+                    })));
+
+                    let hot_id = next_step_id("interval");
+                    steps.push(PlanStep::RunIntervalBatch(Box::new(IntervalBatchStep {
+                        step_id: hot_id.clone(),
+                        model: model_fqn.clone(),
+                        tier: hot_target.tier.clone(),
+                        physical_table: hot_target.table_fqn.clone(),
+                        write_semantics,
+                        start_ts: cutoff.to_string(),
+                        end_ts: end.to_string(),
+                        sql: hot_sql,
+                        compute_group: compute_group.clone(),
+                        depends_on: model_exec_deps,
+                    })));
+
+                    if matches!(
+                        hyb.write_mode,
+                        HybridWriteMode::HotFirst | HybridWriteMode::DualWrite
+                    ) {
+                        let offload_id = next_step_id("offload");
+                        steps.push(PlanStep::OffloadHotToCold {
+                            step_id: offload_id.clone(),
+                            model: model_fqn.clone(),
+                            hot_table: hot_target.table_fqn.clone(),
+                            cold_table: cold_target.table_fqn.clone(),
+                            offload_after: hyb.offload_after.clone(),
+                            depends_on: vec![hot_id],
+                        });
+                        vec![cold_id, offload_id]
+                    } else {
+                        vec![cold_id, hot_id]
+                    }
                 } else {
-                    Some(write_id)
+                    let write_id = next_step_id("interval");
+                    let write_tier = match hyb.write_mode {
+                        HybridWriteMode::HotFirst | HybridWriteMode::DualWrite => &hot_target.tier,
+                        HybridWriteMode::ColdFirst => &cold_target.tier,
+                    };
+                    let write_table = match hyb.write_mode {
+                        HybridWriteMode::HotFirst | HybridWriteMode::DualWrite => {
+                            &hot_target.table_fqn
+                        }
+                        HybridWriteMode::ColdFirst => &cold_target.table_fqn,
+                    };
+                    steps.push(PlanStep::RunIntervalBatch(Box::new(IntervalBatchStep {
+                        step_id: write_id.clone(),
+                        model: model_fqn.clone(),
+                        tier: write_tier.clone(),
+                        physical_table: write_table.clone(),
+                        write_semantics,
+                        start_ts: model_ctx.start_ts.clone(),
+                        end_ts: model_ctx.end_ts.clone(),
+                        sql: sql_text,
+                        compute_group: compute_group.clone(),
+                        depends_on: model_exec_deps,
+                    })));
+
+                    if matches!(
+                        hyb.write_mode,
+                        HybridWriteMode::HotFirst | HybridWriteMode::DualWrite
+                    ) {
+                        let offload_id = next_step_id("offload");
+                        steps.push(PlanStep::OffloadHotToCold {
+                            step_id: offload_id.clone(),
+                            model: model_fqn.clone(),
+                            hot_table: hot_target.table_fqn.clone(),
+                            cold_table: cold_target.table_fqn.clone(),
+                            offload_after: hyb.offload_after.clone(),
+                            depends_on: vec![write_id],
+                        });
+                        vec![offload_id]
+                    } else {
+                        vec![write_id]
+                    }
                 }
             }
             (ModelKind::IncrementalByTimeRange { .. }, _) => {
@@ -462,7 +614,7 @@ pub fn build_dry_run_plan_with_plugins(
                     compute_group: compute_group.clone(),
                     depends_on: model_exec_deps,
                 })));
-                Some(id)
+                vec![id]
             }
             (
                 ModelKind::Full
@@ -484,14 +636,12 @@ pub fn build_dry_run_plan_with_plugins(
                     compute_group: compute_group.clone(),
                     depends_on: model_exec_deps,
                 })));
-                Some(id)
+                vec![id]
             }
-            (ModelKind::View | ModelKind::Seed | ModelKind::External, _) => {
-                model_exec_deps.last().cloned()
-            }
+            (ModelKind::View | ModelKind::Seed | ModelKind::External, _) => model_exec_deps,
         };
 
-        let mut model_terminal = main_step_id.clone();
+        let mut model_terminals = main_step_ids.clone();
         for audit_expr in &model.def.header.audits {
             let audit_id = next_step_id("audit");
             let rendered_audit = format_expr_inline(audit_expr);
@@ -499,14 +649,14 @@ pub fn build_dry_run_plan_with_plugins(
                 step_id: audit_id.clone(),
                 model: model_fqn.clone(),
                 audit_expr: rendered_audit,
-                depends_on: main_step_id.iter().cloned().collect(),
+                depends_on: main_step_ids.clone(),
             });
             audit_step_ids.push(audit_id.clone());
-            model_terminal = Some(audit_id);
+            model_terminals = vec![audit_id];
         }
 
-        if let Some(term) = model_terminal {
-            terminal_step_by_model.insert(name.clone(), term);
+        if !model_terminals.is_empty() {
+            terminal_step_by_model.insert(name.clone(), model_terminals);
         }
 
         planned_models.push(PlannedModel {
@@ -531,7 +681,7 @@ pub fn build_dry_run_plan_with_plugins(
         });
     }
 
-    let mut promote_deps: Vec<String> = terminal_step_by_model.values().cloned().collect();
+    let mut promote_deps: Vec<String> = terminal_step_by_model.into_values().flatten().collect();
     for a_id in audit_step_ids {
         if !promote_deps.contains(&a_id) {
             promote_deps.push(a_id);
@@ -539,11 +689,22 @@ pub fn build_dry_run_plan_with_plugins(
     }
     let promote_id = next_step_id("promote");
     steps.push(PlanStep::PromoteEnvironment {
-        step_id: promote_id,
+        step_id: promote_id.clone(),
         env: env.to_string(),
         binding_count: planned_models.len(),
         depends_on: promote_deps,
     });
+    for (model, hot_table, watermark_column, before_ts) in pending_evictions {
+        let evict_id = next_step_id("evict");
+        steps.push(PlanStep::EvictHotPartitions {
+            step_id: evict_id,
+            model,
+            hot_table,
+            watermark_column,
+            before_ts,
+            depends_on: vec![promote_id.clone()],
+        });
+    }
 
     let mut plan_seed = format!("env:{env}");
     for m in &planned_models {
@@ -562,6 +723,15 @@ pub fn build_dry_run_plan_with_plugins(
         models: planned_models,
         steps,
     })
+}
+
+fn format_query_sql(q: &karst_syntax::ast::Query) -> String {
+    format_file(
+        &[FileItem::Statement(Statement::Query(Box::new(q.clone())))],
+        &TriviaStore::default(),
+    )
+    .trim()
+    .to_string()
 }
 
 fn determine_write_semantics(model: &LoadedModel) -> WriteSemantics {
@@ -763,6 +933,16 @@ fn describe_step(step: &PlanStep) -> String {
             binding_count,
             ..
         } => format!("{step_id}: PROMOTE env={env} ({binding_count} binding(s))"),
+        PlanStep::EvictHotPartitions {
+            step_id,
+            model,
+            hot_table,
+            watermark_column,
+            before_ts,
+            ..
+        } => format!(
+            "{step_id}: EVICT_HOT {model} ({hot_table} WHERE {watermark_column} < '{before_ts}')"
+        ),
     }
 }
 
@@ -949,6 +1129,25 @@ fn write_step_json(step: &PlanStep, out: &mut String) {
                 "\"step_id\": \"{}\", \"type\": \"PromoteEnvironment\", \"env\": \"{}\", \"binding_count\": {binding_count}, \"depends_on\": {}",
                 json_escape(step_id),
                 json_escape(env),
+                json_str_array(depends_on)
+            );
+        }
+        PlanStep::EvictHotPartitions {
+            step_id,
+            model,
+            hot_table,
+            watermark_column,
+            before_ts,
+            depends_on,
+        } => {
+            let _ = write!(
+                out,
+                "\"step_id\": \"{}\", \"type\": \"EvictHotPartitions\", \"model\": \"{}\", \"hot_table\": \"{}\", \"watermark_column\": \"{}\", \"before_ts\": \"{}\", \"depends_on\": {}",
+                json_escape(step_id),
+                json_escape(model),
+                json_escape(hot_table),
+                json_escape(watermark_column),
+                json_escape(before_ts),
                 json_str_array(depends_on)
             );
         }

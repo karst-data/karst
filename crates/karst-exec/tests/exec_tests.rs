@@ -301,3 +301,79 @@ fn temporal_gc_sweep_drops_expired_unreferenced_snapshots() {
         .iter()
         .any(|s| s.contains("DROP TABLE IF EXISTS internal.mesh__gold.old_tbl__deadbeef;")));
 }
+
+#[test]
+fn evict_hot_partitions_enforces_watermark_invariant_in_local_and_temporal() {
+    let project = load_project(&lakehouse_root()).expect("lakehouse project loads");
+    let mut ctx = MacroContext::default_for_env("prod", "");
+    ctx.start_ts = "2026-10-30 00:00:00".to_string();
+    ctx.end_ts = "2026-10-31 00:00:00".to_string();
+
+    let mut opts = karst_core::PlanOptions {
+        view_cutoffs: Default::default(),
+        evict_hot_before: Some("2026-10-31 00:00:00".to_string()),
+    };
+    opts.view_cutoffs.insert(
+        "prod_ml.lakehouse.analytics.events".to_string(),
+        "2026-10-31 00:00:00".to_string(),
+    );
+
+    let plan = karst_core::build_dry_run_plan_with_options(&project, "prod", &ctx, None, &opts)
+        .expect("plan with eviction succeeds");
+    let state = SqliteStateStore::open_in_memory().expect("in-memory sqlite");
+    let mut mock_sql = MockSqlExecutor::new();
+    let cfg = ExecutionConfig {
+        env_name: "prod".to_string(),
+        view_cutoff_ts: "2026-10-31 00:00:00".to_string(),
+        strategy: EnvStrategyKind::DorisView,
+        fail_fast_on_audit: true,
+        now_ts: 1_793_404_800,
+        expires_at: None,
+        temporal_workflow_id: None,
+    };
+
+    let report = execute_plan_locally(&project, &plan, &mut mock_sql, &state, &cfg)
+        .expect("valid eviction succeeds");
+    assert!(report.succeeded);
+    assert!(mock_sql.executed_sql().iter().any(|s| s
+        .contains("DELETE FROM internal.mesh__analytics.events__")
+        && s.contains("WHERE event_ts < '2026-10-31 00:00:00';")));
+
+    // Premature eviction past view_cutoff_ts must fail in both LocalExecutor and Temporal runner
+    let mut bad_opts = opts;
+    bad_opts.evict_hot_before = Some("2026-11-05 00:00:00".to_string());
+    let bad_plan =
+        karst_core::build_dry_run_plan_with_options(&project, "prod", &ctx, None, &bad_opts)
+            .expect("plan builds");
+
+    let mut bad_sql = MockSqlExecutor::new();
+    let err = execute_plan_locally(&project, &bad_plan, &mut bad_sql, &state, &cfg).unwrap_err();
+    assert!(err.contains("exceeds view_cutoff_ts"));
+    assert!(!bad_sql
+        .executed_sql()
+        .iter()
+        .any(|s| s.contains("DELETE FROM internal.mesh__analytics.events__")));
+
+    let step_reqs = extract_temporal_step_requests(
+        &project,
+        &bad_plan,
+        "wf-evict-test",
+        report.new_env_epoch.unwrap(),
+        "2026-10-31 00:00:00",
+        "karst-env-apply",
+        None,
+    );
+    let evict_req = step_reqs
+        .iter()
+        .find(|r| r.step_kind == "EvictHotPartitions")
+        .expect("EvictHotPartitions request present");
+    let mut t_sql = MockSqlExecutor::new();
+    let t_resp = execute_temporal_step(evict_req, &mut t_sql, Some(&state), &[], 1_793_404_900);
+    assert_eq!(t_resp.status, "non_retryable");
+    assert!(t_resp
+        .error
+        .as_deref()
+        .unwrap_or("")
+        .contains("exceeds view_cutoff_ts"));
+    assert!(t_sql.executed_sql().is_empty());
+}

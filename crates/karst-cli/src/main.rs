@@ -11,9 +11,10 @@ use karst_adapter_doris::{
 };
 use karst_catalog_gravitino::{GravitinoClient, HttpAuth};
 use karst_core::{
-    build_dag, build_dry_run_plan, build_dry_run_plan_with_plugins, build_project_lineage,
+    build_dag, build_dry_run_plan, build_dry_run_plan_with_options, build_project_lineage,
     expand_query, inject_virtual_model, load_project, render_catalog_toml, render_plan_sql,
-    trace_column_lineage, validate_project, ExternalMacroEvaluator, MacroContext, PlannedModel,
+    trace_column_lineage, validate_project, ExternalMacroEvaluator, MacroContext, PlanOptions,
+    PlannedModel,
 };
 use karst_dialects::{transpile_sql, SourceDialect};
 use karst_exec::{
@@ -26,7 +27,7 @@ use karst_semantics::{
     validate_type_for_storage, ColumnMeta, DataType, HintClass, ModelSnapshotSummary,
     StorageTarget,
 };
-use karst_state::{open_state_store, EnvBindingRecord};
+use karst_state::{format_utc_timestamp, open_state_store, EnvBindingRecord};
 use karst_syntax::ast::{
     Expr, FileItem, Hint, ModelDef, Query, SetExpr, Statement, StorageSpec, TableWithJoins,
 };
@@ -146,8 +147,8 @@ fn print_usage() {
            karst deps    <file>\n  \
            karst check   <file>\n  \
            karst dag     <project_dir>\n  \
-           karst plan    <project_dir> [--env <env>] [--state <db|postgres://...>] [--start <ts>] [--end <ts>] [--plugin <file.wasm>] [--json]\n  \
-           karst apply   <project_dir> [--env <env>] --state <db|postgres://...> [--start <ts>] [--end <ts>] --dry-run\n  \
+           karst plan    <project_dir> [--env <env>] [--state <db|postgres://...>] [--start <ts>] [--end <ts>] [--cutoff <ts>] [--evict-hot-before <ts>] [--plugin <file.wasm>] [--json]\n  \
+           karst apply   <project_dir> [--env <env>] --state <db|postgres://...> [--start <ts>] [--end <ts>] [--cutoff <ts>] [--evict-hot-before <ts>] --dry-run\n  \
            karst status  --state <db|postgres://...> [--env <env>]\n  \
            karst lineage      <project_dir> <model>.<column>\n  \
            karst render       <project_dir> [--env <env>] [--cutoff <ts>]\n  \
@@ -903,6 +904,21 @@ fn cmd_dag(root: &Path) {
     }
 }
 
+fn load_env_cutoffs_into(
+    store: &dyn karst_state::StateStore,
+    env_name: &str,
+    opts: &mut PlanOptions,
+) {
+    if let Ok(bindings) = store.get_environment_bindings(env_name) {
+        for b in bindings {
+            if let Some(ts) = b.view_cutoff_ts {
+                opts.view_cutoffs
+                    .insert(b.model_name, format_utc_timestamp(ts));
+            }
+        }
+    }
+}
+
 fn cmd_plan(root: &Path, flags: &[String]) {
     let mut project = match load_project(root) {
         Ok(p) => p,
@@ -918,6 +934,8 @@ fn cmd_plan(root: &Path, flags: &[String]) {
     let mut state_path: Option<String> = None;
     let mut json_output = false;
     let mut plugin_paths: Vec<String> = Vec::new();
+    let mut cutoff_override: Option<String> = None;
+    let mut evict_hot_before: Option<String> = None;
     let mut ctx = MacroContext::default_for_env(&env_name, "");
 
     let mut i = 0;
@@ -971,6 +989,24 @@ fn cmd_plan(root: &Path, flags: &[String]) {
                     process::exit(2);
                 }
             }
+            "--cutoff" => {
+                if let Some(v) = flags.get(i + 1) {
+                    cutoff_override = Some(v.clone());
+                    i += 2;
+                } else {
+                    eprintln!("error: `--cutoff` requires a timestamp");
+                    process::exit(2);
+                }
+            }
+            "--evict-hot-before" => {
+                if let Some(v) = flags.get(i + 1) {
+                    evict_hot_before = Some(v.clone());
+                    i += 2;
+                } else {
+                    eprintln!("error: `--evict-hot-before` requires a timestamp");
+                    process::exit(2);
+                }
+            }
             "--json" => {
                 json_output = true;
                 i += 1;
@@ -1012,22 +1048,35 @@ fn cmd_plan(root: &Path, flags: &[String]) {
         }
     }
 
+    let opened_store = state_path.as_deref().map(|spec| {
+        open_state_store(spec).unwrap_or_else(|e| {
+            eprintln!("state error: {e}");
+            process::exit(1);
+        })
+    });
+    let mut plan_opts = PlanOptions {
+        evict_hot_before,
+        ..PlanOptions::default()
+    };
+    if let Some(ref store) = opened_store {
+        load_env_cutoffs_into(store.as_ref(), &env_name, &mut plan_opts);
+    }
+    if let Some(c) = cutoff_override {
+        plan_opts.view_cutoffs.insert("*".to_string(), c);
+    }
+
     let plugin_eval: Option<&dyn ExternalMacroEvaluator> = plugin_set
         .as_ref()
         .map(|s| s as &dyn ExternalMacroEvaluator);
 
-    match build_dry_run_plan_with_plugins(&project, &env_name, &ctx, plugin_eval) {
+    match build_dry_run_plan_with_options(&project, &env_name, &ctx, plugin_eval, &plan_opts) {
         Ok(plan) => {
             if json_output {
                 println!("{}", plan.to_json());
             } else {
                 print!("{}", plan.render_summary());
             }
-            if let Some(db_path) = state_path {
-                let store = open_state_store(&db_path).unwrap_or_else(|e| {
-                    eprintln!("state error: {e}");
-                    process::exit(1);
-                });
+            if let (Some(ref store), Some(ref db_path)) = (&opened_store, &state_path) {
                 let bindings = store
                     .get_environment_bindings(&env_name)
                     .unwrap_or_else(|e| {
@@ -1141,6 +1190,7 @@ fn cmd_apply(root: &Path, flags: &[String]) {
     let mut state_path: Option<String> = None;
     let mut dry_run = false;
     let mut cutoff_override: Option<String> = None;
+    let mut evict_hot_before: Option<String> = None;
     let mut strategy = EnvStrategyKind::DorisView;
     let mut workflow_id: Option<String> = None;
     let mut doris = DorisCliOpts::default();
@@ -1185,6 +1235,10 @@ fn cmd_apply(root: &Path, flags: &[String]) {
                 cutoff_override = Some(next_val());
                 i += 2;
             }
+            "--evict-hot-before" => {
+                evict_hot_before = Some(next_val());
+                i += 2;
+            }
             "--strategy" => {
                 let v = next_val();
                 strategy = match v.to_ascii_lowercase().as_str() {
@@ -1224,7 +1278,20 @@ fn cmd_apply(root: &Path, flags: &[String]) {
         process::exit(2);
     };
 
-    let plan = match build_dry_run_plan(&project, &env_name, &ctx) {
+    let store = open_state_store(&db_path).unwrap_or_else(|e| {
+        eprintln!("state error: {e}");
+        process::exit(1);
+    });
+    let mut plan_opts = PlanOptions {
+        evict_hot_before,
+        ..PlanOptions::default()
+    };
+    load_env_cutoffs_into(store.as_ref(), &env_name, &mut plan_opts);
+    if let Some(ref c) = cutoff_override {
+        plan_opts.view_cutoffs.insert("*".to_string(), c.clone());
+    }
+
+    let plan = match build_dry_run_plan_with_options(&project, &env_name, &ctx, None, &plan_opts) {
         Ok(p) => p,
         Err(errs) => {
             for e in errs {
@@ -1233,11 +1300,6 @@ fn cmd_apply(root: &Path, flags: &[String]) {
             process::exit(1);
         }
     };
-
-    let store = open_state_store(&db_path).unwrap_or_else(|e| {
-        eprintln!("state error: {e}");
-        process::exit(1);
-    });
     let now_ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() as i64);

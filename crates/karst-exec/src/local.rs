@@ -429,6 +429,36 @@ pub fn execute_plan_locally(
                     message: Some(format!("promoted env_epoch={epoch}")),
                 });
             }
+            PlanStep::EvictHotPartitions {
+                model, before_ts, ..
+            } => {
+                let before_epoch = parse_utc_timestamp(before_ts).map_err(|e| e.to_string())?;
+                state
+                    .can_evict_hot_partitions(&cfg.env_name, model, before_epoch)
+                    .map_err(|e| e.to_string())?;
+
+                let stmts = sql_by_step.get(&step_id).cloned().unwrap_or_default();
+                let comment = query_attribution_comment(
+                    &plan.plan_id,
+                    model,
+                    &step_id,
+                    cfg.temporal_workflow_id.as_deref(),
+                );
+                let mut executed = Vec::with_capacity(stmts.len());
+                for stmt in stmts {
+                    let attributed = format!("{comment}\n{stmt}");
+                    sql_exec.execute(&attributed)?;
+                    executed.push(attributed);
+                }
+                step_logs.push(StepExecutionLog {
+                    step_id,
+                    kind: "EvictHotPartitions".to_string(),
+                    model: model.clone(),
+                    status: StepStatus::Succeeded,
+                    statements_executed: executed,
+                    message: None,
+                });
+            }
         }
     }
 
@@ -477,6 +507,7 @@ const fn step_kind_name(step: &PlanStep) -> &'static str {
         PlanStep::RefreshMaterializedView { .. } => "RefreshMaterializedView",
         PlanStep::RunAudit { .. } => "RunAudit",
         PlanStep::PromoteEnvironment { .. } => "PromoteEnvironment",
+        PlanStep::EvictHotPartitions { .. } => "EvictHotPartitions",
     }
 }
 
@@ -485,7 +516,8 @@ fn step_model_name(step: &PlanStep) -> &str {
         PlanStep::CreatePhysicalTable { model, .. }
         | PlanStep::OffloadHotToCold { model, .. }
         | PlanStep::RefreshMaterializedView { model, .. }
-        | PlanStep::RunAudit { model, .. } => model,
+        | PlanStep::RunAudit { model, .. }
+        | PlanStep::EvictHotPartitions { model, .. } => model,
         PlanStep::RunFullRefresh(s) => &s.model,
         PlanStep::RunIntervalBatch(s) => &s.model,
         PlanStep::PromoteEnvironment { env, .. } => env,

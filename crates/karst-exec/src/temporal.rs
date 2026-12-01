@@ -417,6 +417,36 @@ pub fn extract_temporal_step_requests(
                     snapshot_id: None,
                 });
             }
+            PlanStep::EvictHotPartitions {
+                model,
+                hot_table,
+                before_ts,
+                ..
+            } => {
+                let pm = planned_by_name.get(model.as_str()).copied();
+                let cg = pm.and_then(|p| p.compute_group.clone());
+                out.push(TemporalStepRequest {
+                    plan_id: plan.plan_id.clone(),
+                    workflow_id: workflow_id.to_string(),
+                    env_name: plan.env.clone(),
+                    expected_env_epoch,
+                    step_id,
+                    step_kind: "EvictHotPartitions".to_string(),
+                    model: model.clone(),
+                    doris_profile: doris_profile.map(str::to_string),
+                    compute_group: cg.clone(),
+                    task_queue: task_queue_for_step(base_task_queue, cg.as_deref()),
+                    write_semantics: "overwrite_partition".to_string(),
+                    retry_safe: true,
+                    sql,
+                    physical_table: Some(hot_table.clone()),
+                    audit_expr: None,
+                    tier: Some("hot".to_string()),
+                    start_ts: None,
+                    end_ts: Some(before_ts.clone()),
+                    snapshot_id: pm.map(|p| p.fingerprints.snapshot_id.clone()),
+                });
+            }
         }
     }
     out
@@ -437,6 +467,36 @@ pub fn execute_temporal_step(
         Some(&req.workflow_id),
     );
     let conn_id = sql_exec.connection_id();
+
+    if req.step_kind == "EvictHotPartitions" {
+        if let (Some(st), Some(before_ts)) = (state, req.end_ts.as_deref()) {
+            let before_epoch = match parse_utc_timestamp(before_ts) {
+                Ok(t) => t,
+                Err(e) => {
+                    return TemporalStepResponse {
+                        step_id: req.step_id.clone(),
+                        status: "non_retryable".to_string(),
+                        rows_affected: 0,
+                        connection_id: conn_id,
+                        task_queue: req.task_queue.clone(),
+                        audit_passed: None,
+                        error: Some(e.to_string()),
+                    };
+                }
+            };
+            if let Err(e) = st.can_evict_hot_partitions(&req.env_name, &req.model, before_epoch) {
+                return TemporalStepResponse {
+                    step_id: req.step_id.clone(),
+                    status: "non_retryable".to_string(),
+                    rows_affected: 0,
+                    connection_id: conn_id,
+                    task_queue: req.task_queue.clone(),
+                    audit_passed: None,
+                    error: Some(e.to_string()),
+                };
+            }
+        }
+    }
 
     if req.step_kind == "gc_sweep" || req.step_kind == "GcSweep" {
         let Some(st) = state else {

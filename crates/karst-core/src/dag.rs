@@ -145,6 +145,13 @@ pub fn validate_project(project: &LoadedProject) -> Vec<String> {
 
     for model in &project.models {
         let model_name = model.canonical_name.display_fqn();
+        if let ModelKind::ScdType2 { unique_key, .. } = &model.def.header.kind {
+            if unique_key.is_empty() {
+                errors.push(format!(
+                    "model `{model_name}`: SCD_TYPE_2 requires non-empty `unique_key (...)`"
+                ));
+            }
+        }
         match &model.def.header.storage {
             Some(StorageSpec::Iceberg(ice)) => {
                 if let ModelKind::IncrementalByTimeRange {
