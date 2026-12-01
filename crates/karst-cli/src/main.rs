@@ -3,14 +3,20 @@ use std::env;
 use std::fs;
 use std::path::Path;
 use std::process;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use karst_core::{
     build_dag, build_dry_run_plan, build_project_lineage, expand_query, load_project,
-    render_plan_sql, trace_column_lineage, validate_project, MacroContext,
+    render_plan_sql, trace_column_lineage, validate_project, MacroContext, PlannedModel,
 };
 use karst_semantics::{
-    classify_hint, extract_file_dependencies, parse_data_type, validate_type_for_storage,
-    HintClass, StorageTarget,
+    classify_hint, classify_model_diff, extract_file_dependencies, parse_data_type,
+    validate_type_for_storage, ColumnMeta, DataType, HintClass, ModelSnapshotSummary,
+    StorageTarget,
+};
+use karst_state::{
+    parse_utc_timestamp, EnvBindingRecord, PlanRecord, SnapshotRecord, SqliteStateStore,
+    StateStore, TimeInterval,
 };
 use karst_syntax::ast::{
     Expr, FileItem, Hint, ModelDef, Query, SetExpr, Statement, StorageSpec, TableWithJoins,
@@ -25,6 +31,11 @@ fn main() {
     }
 
     let subcmd = args[0].as_str();
+    if subcmd == "status" {
+        cmd_status(&args[1..]);
+        return;
+    }
+
     let Some(path) = args.get(1) else {
         eprintln!("error: missing path argument for `{subcmd}`");
         print_usage();
@@ -38,6 +49,10 @@ fn main() {
         }
         "plan" => {
             cmd_plan(Path::new(path), &args[2..]);
+            return;
+        }
+        "apply" => {
+            cmd_apply(Path::new(path), &args[2..]);
             return;
         }
         "lineage" => {
@@ -86,7 +101,9 @@ fn print_usage() {
            karst deps    <file>\n  \
            karst check   <file>\n  \
            karst dag     <project_dir>\n  \
-           karst plan    <project_dir> [--env <env>] [--start <ts>] [--end <ts>] [--json]\n  \
+           karst plan    <project_dir> [--env <env>] [--state <db>] [--start <ts>] [--end <ts>] [--json]\n  \
+           karst apply   <project_dir> [--env <env>] --state <db> [--start <ts>] [--end <ts>] --dry-run\n  \
+           karst status  --state <db> [--env <env>]\n  \
            karst lineage <project_dir> <model>.<column>\n  \
            karst render  <project_dir> [--env <env>] [--cutoff <ts>]"
     );
@@ -326,6 +343,7 @@ fn cmd_plan(root: &Path, flags: &[String]) {
     };
 
     let mut env_name = project.config.default_env.clone();
+    let mut state_path: Option<String> = None;
     let mut json_output = false;
     let mut ctx = MacroContext::default_for_env(&env_name, "");
 
@@ -339,6 +357,15 @@ fn cmd_plan(root: &Path, flags: &[String]) {
                     i += 2;
                 } else {
                     eprintln!("error: `--env` requires a value");
+                    process::exit(2);
+                }
+            }
+            "--state" => {
+                if let Some(v) = flags.get(i + 1) {
+                    state_path = Some(v.clone());
+                    i += 2;
+                } else {
+                    eprintln!("error: `--state` requires a value");
                     process::exit(2);
                 }
             }
@@ -380,6 +407,73 @@ fn cmd_plan(root: &Path, flags: &[String]) {
             } else {
                 print!("{}", plan.render_summary());
             }
+            if let Some(db_path) = state_path {
+                let store = SqliteStateStore::open(Path::new(&db_path)).unwrap_or_else(|e| {
+                    eprintln!("state error: {e}");
+                    process::exit(1);
+                });
+                let bindings = store
+                    .get_environment_bindings(&env_name)
+                    .unwrap_or_else(|e| {
+                        eprintln!("state error: {e}");
+                        process::exit(1);
+                    });
+                let binding_by_model: BTreeMap<&str, &EnvBindingRecord> = bindings
+                    .iter()
+                    .map(|b| (b.model_name.as_str(), b))
+                    .collect();
+                let storage_by_model: BTreeMap<String, StorageTarget> = project
+                    .models
+                    .iter()
+                    .filter_map(|m| {
+                        m.def
+                            .header
+                            .storage
+                            .as_ref()
+                            .map(|s| (m.canonical_name.display_fqn(), storage_target(s)))
+                    })
+                    .collect();
+
+                if !json_output {
+                    println!("State Diff vs `{env_name}` ({db_path}):");
+                    for m in &plan.models {
+                        let status = match binding_by_model.get(m.name.as_str()) {
+                            None => "new".to_string(),
+                            Some(b) => {
+                                let prev = store.get_snapshot(&b.snapshot_id).unwrap_or(None);
+                                match prev {
+                                    None => "new".to_string(),
+                                    Some(old_snap) => {
+                                        let old_summary = ModelSnapshotSummary {
+                                            data_hash: old_snap.data_hash,
+                                            physical_hash: old_snap.physical_hash,
+                                            meta_hash: old_snap.meta_hash,
+                                            storage: None,
+                                            columns: deserialize_schema_tsv(&old_snap.schema_json),
+                                        };
+                                        let new_summary = ModelSnapshotSummary {
+                                            data_hash: m.fingerprints.data_hash.clone(),
+                                            physical_hash: m.fingerprints.physical_hash.clone(),
+                                            meta_hash: m.fingerprints.meta_hash.clone(),
+                                            storage: None,
+                                            columns: planned_to_column_metas(m),
+                                        };
+                                        let target = storage_by_model
+                                            .get(&m.name)
+                                            .copied()
+                                            .unwrap_or(StorageTarget::DorisInternal);
+                                        classify_model_diff(&old_summary, &new_summary, target)
+                                            .category
+                                            .as_str()
+                                            .to_string()
+                                    }
+                                }
+                            }
+                        };
+                        println!("  - {} => {status}", m.name);
+                    }
+                }
+            }
         }
         Err(errs) => {
             for e in errs {
@@ -388,6 +482,374 @@ fn cmd_plan(root: &Path, flags: &[String]) {
             process::exit(1);
         }
     }
+}
+
+fn cmd_apply(root: &Path, flags: &[String]) {
+    let project = match load_project(root) {
+        Ok(p) => p,
+        Err(errs) => {
+            for e in errs {
+                eprintln!("{e}");
+            }
+            process::exit(1);
+        }
+    };
+
+    let mut env_name = project.config.default_env.clone();
+    let mut state_path: Option<String> = None;
+    let mut dry_run = false;
+    let mut ctx = MacroContext::default_for_env(&env_name, "");
+
+    let mut i = 0;
+    while i < flags.len() {
+        match flags[i].as_str() {
+            "--env" => {
+                if let Some(v) = flags.get(i + 1) {
+                    env_name = v.clone();
+                    ctx.env = env_name.clone();
+                    i += 2;
+                } else {
+                    eprintln!("error: `--env` requires a value");
+                    process::exit(2);
+                }
+            }
+            "--state" => {
+                if let Some(v) = flags.get(i + 1) {
+                    state_path = Some(v.clone());
+                    i += 2;
+                } else {
+                    eprintln!("error: `--state` requires a value");
+                    process::exit(2);
+                }
+            }
+            "--start" => {
+                if let Some(v) = flags.get(i + 1) {
+                    ctx.start_ts = v.clone();
+                    ctx.start_ds = v.chars().take(10).collect();
+                    i += 2;
+                } else {
+                    eprintln!("error: `--start` requires a value");
+                    process::exit(2);
+                }
+            }
+            "--end" => {
+                if let Some(v) = flags.get(i + 1) {
+                    ctx.end_ts = v.clone();
+                    ctx.end_ds = v.chars().take(10).collect();
+                    i += 2;
+                } else {
+                    eprintln!("error: `--end` requires a value");
+                    process::exit(2);
+                }
+            }
+            "--dry-run" => {
+                dry_run = true;
+                i += 1;
+            }
+            other => {
+                eprintln!("error: unknown flag `{other}`");
+                process::exit(2);
+            }
+        }
+    }
+
+    if !dry_run {
+        eprintln!("error: live Doris execution is Phase 2B; pass `--dry-run` to persist plan/intervals/bindings to SQLite StateStore");
+        process::exit(2);
+    }
+
+    let Some(db_path) = state_path else {
+        eprintln!("error: `apply` requires `--state <db_path>`");
+        process::exit(2);
+    };
+
+    let plan = match build_dry_run_plan(&project, &env_name, &ctx) {
+        Ok(p) => p,
+        Err(errs) => {
+            for e in errs {
+                eprintln!("plan error: {e}");
+            }
+            process::exit(1);
+        }
+    };
+
+    let start_epoch = parse_utc_timestamp(&ctx.start_ts).unwrap_or_else(|e| {
+        eprintln!("timestamp error: {e}");
+        process::exit(1);
+    });
+    let end_epoch = parse_utc_timestamp(&ctx.end_ts).unwrap_or_else(|e| {
+        eprintln!("timestamp error: {e}");
+        process::exit(1);
+    });
+    let batch_iv = TimeInterval::new(start_epoch, end_epoch).unwrap_or_else(|| {
+        eprintln!("error: `--start` must be strictly before `--end`");
+        process::exit(2);
+    });
+
+    let store = SqliteStateStore::open(Path::new(&db_path)).unwrap_or_else(|e| {
+        eprintln!("state error: {e}");
+        process::exit(1);
+    });
+    let now_ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64);
+
+    let expected_epoch = store
+        .get_environment(&env_name)
+        .unwrap_or_else(|e| {
+            eprintln!("state error: {e}");
+            process::exit(1);
+        })
+        .map_or(0, |e| e.env_epoch);
+
+    let mut bindings = Vec::with_capacity(plan.models.len());
+    for m in &plan.models {
+        let storage_kind = m
+            .physical_targets
+            .first()
+            .map_or("view", |p| p.storage_kind.as_str())
+            .to_string();
+        let targets_str = m
+            .physical_targets
+            .iter()
+            .map(|p| format!("{}:{}:{}", p.tier, p.storage_kind, p.table_fqn))
+            .collect::<Vec<_>>()
+            .join(",");
+
+        let snap = SnapshotRecord {
+            snapshot_id: m.fingerprints.snapshot_id.clone(),
+            model_name: m.name.clone(),
+            data_hash: m.fingerprints.data_hash.clone(),
+            physical_hash: m.fingerprints.physical_hash.clone(),
+            meta_hash: m.fingerprints.meta_hash.clone(),
+            storage_kind,
+            physical_targets_json: targets_str,
+            schema_json: serialize_schema_tsv(m),
+            upstream_ids_json: m.upstream_models.join(","),
+            created_at: now_ts,
+        };
+        store.put_snapshot(&snap).unwrap_or_else(|e| {
+            eprintln!("state error: {e}");
+            process::exit(1);
+        });
+
+        let has_cold = m.physical_targets.iter().any(|p| p.tier == "cold");
+        if has_cold {
+            store
+                .record_intervals(
+                    &m.fingerprints.snapshot_id,
+                    "hot",
+                    &[batch_iv],
+                    &plan.plan_id,
+                    now_ts,
+                )
+                .unwrap_or_else(|e| {
+                    eprintln!("state error: {e}");
+                    process::exit(1);
+                });
+            store
+                .record_intervals(
+                    &m.fingerprints.snapshot_id,
+                    "cold",
+                    &[batch_iv],
+                    &plan.plan_id,
+                    now_ts,
+                )
+                .unwrap_or_else(|e| {
+                    eprintln!("state error: {e}");
+                    process::exit(1);
+                });
+        } else {
+            store
+                .record_intervals(
+                    &m.fingerprints.snapshot_id,
+                    "primary",
+                    &[batch_iv],
+                    &plan.plan_id,
+                    now_ts,
+                )
+                .unwrap_or_else(|e| {
+                    eprintln!("state error: {e}");
+                    process::exit(1);
+                });
+        }
+
+        bindings.push(EnvBindingRecord {
+            env_name: env_name.clone(),
+            model_name: m.name.clone(),
+            snapshot_id: m.fingerprints.snapshot_id.clone(),
+            virtual_ref: format!("{env_name}.{}", m.name),
+            view_cutoff_ts: if has_cold { Some(end_epoch) } else { None },
+        });
+    }
+
+    store
+        .record_plan(&PlanRecord {
+            plan_id: plan.plan_id.clone(),
+            env_name: env_name.clone(),
+            base_env_epoch: expected_epoch,
+            status: "planned".to_string(),
+            plan_json: plan.to_json(),
+            catalog_snapshot_json: "{}".to_string(),
+            temporal_workflow_id: None,
+            created_at: now_ts,
+            completed_at: None,
+        })
+        .unwrap_or_else(|e| {
+            eprintln!("state error: {e}");
+            process::exit(1);
+        });
+
+    let new_epoch = store
+        .promote_environment(
+            &env_name,
+            expected_epoch,
+            &plan.plan_id,
+            &bindings,
+            None,
+            now_ts,
+        )
+        .unwrap_or_else(|e| {
+            eprintln!("promote error: {e}");
+            process::exit(1);
+        });
+
+    println!(
+        "Applied plan {} to `{env_name}` (dry-run): env_epoch={new_epoch}, models={}, interval={batch_iv}",
+        plan.plan_id,
+        bindings.len()
+    );
+}
+
+fn cmd_status(flags: &[String]) {
+    let mut env_name = "dev".to_string();
+    let mut state_path: Option<String> = None;
+
+    let mut i = 0;
+    while i < flags.len() {
+        match flags[i].as_str() {
+            "--env" => {
+                if let Some(v) = flags.get(i + 1) {
+                    env_name = v.clone();
+                    i += 2;
+                } else {
+                    eprintln!("error: `--env` requires a value");
+                    process::exit(2);
+                }
+            }
+            "--state" => {
+                if let Some(v) = flags.get(i + 1) {
+                    state_path = Some(v.clone());
+                    i += 2;
+                } else {
+                    eprintln!("error: `--state` requires a value");
+                    process::exit(2);
+                }
+            }
+            other => {
+                eprintln!("error: unknown flag `{other}`");
+                process::exit(2);
+            }
+        }
+    }
+
+    let Some(db_path) = state_path else {
+        eprintln!("error: `status` requires `--state <db_path>`");
+        process::exit(2);
+    };
+
+    let store = SqliteStateStore::open(Path::new(&db_path)).unwrap_or_else(|e| {
+        eprintln!("state error: {e}");
+        process::exit(1);
+    });
+
+    let Some(env_rec) = store.get_environment(&env_name).unwrap_or_else(|e| {
+        eprintln!("state error: {e}");
+        process::exit(1);
+    }) else {
+        println!("Environment `{env_name}` has not been initialized in {db_path}.");
+        return;
+    };
+
+    println!(
+        "Environment `{}` (epoch={}, active_plan={})",
+        env_rec.env_name,
+        env_rec.env_epoch,
+        env_rec.active_plan_id.as_deref().unwrap_or("none")
+    );
+    let bindings = store
+        .get_environment_bindings(&env_name)
+        .unwrap_or_default();
+    for b in bindings {
+        println!(
+            "  - {} -> snapshot={}.. (view_cutoff={})",
+            b.model_name,
+            &b.snapshot_id[..12.min(b.snapshot_id.len())],
+            b.view_cutoff_ts
+                .map_or_else(|| "none".to_string(), |t| t.to_string())
+        );
+        for tier in ["primary", "hot", "cold"] {
+            if let Ok(ivs) = store.get_intervals(&b.snapshot_id, tier) {
+                if !ivs.is_empty() {
+                    let rendered: Vec<String> =
+                        ivs.ranges().iter().map(ToString::to_string).collect();
+                    println!("      intervals[{tier}]: {}", rendered.join(", "));
+                }
+            }
+        }
+    }
+}
+
+fn serialize_schema_tsv(m: &PlannedModel) -> String {
+    m.output_columns
+        .iter()
+        .map(|c| {
+            format!(
+                "{}|{}|{}",
+                c.name,
+                c.data_type.as_deref().unwrap_or("STRING"),
+                c.nullable
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn deserialize_schema_tsv(raw: &str) -> Vec<ColumnMeta> {
+    raw.lines()
+        .filter(|l| !l.trim().is_empty())
+        .filter_map(|line| {
+            let mut parts = line.split('|');
+            let name = parts.next()?.to_string();
+            let ty_str = parts.next()?;
+            let nullable = parts.next().is_some_and(|v| v == "true");
+            let data_type = parse_data_type(ty_str).unwrap_or(DataType::String);
+            Some(ColumnMeta {
+                name,
+                data_type,
+                nullable,
+                comment: None,
+                field_id: None,
+            })
+        })
+        .collect()
+}
+
+fn planned_to_column_metas(m: &PlannedModel) -> Vec<ColumnMeta> {
+    m.output_columns
+        .iter()
+        .map(|c| ColumnMeta {
+            name: c.name.clone(),
+            data_type: c
+                .data_type
+                .as_deref()
+                .and_then(parse_data_type)
+                .unwrap_or(DataType::String),
+            nullable: c.nullable,
+            comment: None,
+            field_id: None,
+        })
+        .collect()
 }
 
 fn report_diagnostics(path: &str, source: &str, diags: &[Diagnostic]) -> bool {

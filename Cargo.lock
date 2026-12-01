@@ -8,6 +8,7 @@ version = "0.1.0"
 dependencies = [
  "karst-core",
  "karst-semantics",
+ "karst-state",
  "karst-syntax",
 ]
 
@@ -23,6 +24,15 @@ dependencies = [
 name = "karst-semantics"
 version = "0.1.0"
 dependencies = [
+ "karst-syntax",
+]
+
+[[package]]
+name = "karst-state"
+version = "0.1.0"
+dependencies = [
+ "karst-core",
+ "karst-semantics",
  "karst-syntax",
 ]
 

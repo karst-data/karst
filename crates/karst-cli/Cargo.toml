@@ -12,3 +12,4 @@ path = "src/main.rs"
 karst-syntax = { path = "../karst-syntax" }
 karst-semantics = { path = "../karst-semantics" }
 karst-core = { path = "../karst-core" }
+karst-state = { path = "../karst-state" }
