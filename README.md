@@ -8,12 +8,12 @@ A Rust SQL compiler frontend and state-aware virtual-environment transformation 
 crates/
 ├── karst-syntax      # Lexer (spans, trivia, /*+ ... */ hints), Doris 4.x + Iceberg + @macro parser, formatter
 ├── karst-semantics   # 4-part catalog refs, canonical DataType & drift guards, hint classification, CTE-aware deps
-├── karst-core        # Project loader, Tier-1 @macro expander, topological DAG & safety guards, 3-way hashing, ExecutionPlan
-└── karst-cli         # CLI: parse, fmt, deps, check, dag, plan
+├── karst-core        # Project loader, Tier-1 @macro expander, topological DAG & safety guards, 3-way hashing, ExecutionPlan, column lineage
+└── karst-cli         # CLI: parse, fmt, deps, check, dag, plan, lineage
 docs/
 └── ARCHITECTURE.md   # Full Architecture RFC (compiler, macros/WASM, hybrid lifecycle, StateStore, Temporal)
 examples/
-└── lakehouse/        # Sample Doris internal, Gravitino Iceberg, HYBRID_TIERED, and MTMV models
+└── lakehouse/        # Sample Doris internal, Gravitino Iceberg, HYBRID_TIERED, and MTMV models + catalog.toml
 ```
 
 ## Quickstart
@@ -28,6 +28,7 @@ cargo run -p karst-cli -- deps examples/lakehouse/models/gold_events_hybrid.sql
 cargo run -p karst-cli -- check examples/lakehouse/models/silver_orders.sql
 cargo run -p karst-cli -- dag examples/lakehouse
 cargo run -p karst-cli -- plan examples/lakehouse --json
+cargo run -p karst-cli -- lineage examples/lakehouse orders_daily_mv.total_avg_price
 ```
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full system specification.

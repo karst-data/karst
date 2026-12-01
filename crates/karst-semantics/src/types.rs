@@ -1,5 +1,7 @@
 //! Canonical DataType system and Doris / Gravitino Iceberg type & drift guards.
 
+use std::fmt;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TimestampTz {
     Ntz,
@@ -31,6 +33,158 @@ pub enum DataType {
     Bitmap,
     Hll,
     QuantileState,
+}
+
+impl DataType {
+    #[must_use]
+    pub fn display_sql(&self) -> String {
+        match self {
+            Self::Boolean => "BOOLEAN".to_string(),
+            Self::TinyInt => "TINYINT".to_string(),
+            Self::SmallInt => "SMALLINT".to_string(),
+            Self::Int => "INT".to_string(),
+            Self::BigInt => "BIGINT".to_string(),
+            Self::LargeInt => "LARGEINT".to_string(),
+            Self::Float => "FLOAT".to_string(),
+            Self::Double => "DOUBLE".to_string(),
+            Self::Decimal { precision, scale } => format!("DECIMAL({precision}, {scale})"),
+            Self::String => "STRING".to_string(),
+            Self::VarChar(n) => format!("VARCHAR({n})"),
+            Self::Char(n) => format!("CHAR({n})"),
+            Self::Binary => "BINARY".to_string(),
+            Self::Date => "DATE".to_string(),
+            Self::Timestamp { precision, tz } => match tz {
+                TimestampTz::Ntz => format!("DATETIME({precision})"),
+                TimestampTz::Utc => format!("TIMESTAMPTZ({precision})"),
+            },
+            Self::Array(inner) => format!("ARRAY<{}>", inner.display_sql()),
+            Self::Map(k, v) => format!("MAP<{}, {}>", k.display_sql(), v.display_sql()),
+            Self::Struct(fields) => {
+                let inner: Vec<String> = fields
+                    .iter()
+                    .map(|(n, t)| format!("{n}:{}", t.display_sql()))
+                    .collect();
+                format!("STRUCT<{}>", inner.join(", "))
+            }
+            Self::Json => "JSON".to_string(),
+            Self::Variant => "VARIANT".to_string(),
+            Self::Bitmap => "BITMAP".to_string(),
+            Self::Hll => "HLL".to_string(),
+            Self::QuantileState => "QUANTILE_STATE".to_string(),
+        }
+    }
+}
+
+impl fmt::Display for DataType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.display_sql())
+    }
+}
+
+/// Parse a SQL / Doris / Iceberg type string into a canonical `DataType`.
+#[must_use]
+pub fn parse_data_type(raw: &str) -> Option<DataType> {
+    let trimmed = raw.trim();
+    let upper = trimmed.to_ascii_uppercase();
+
+    if let Some(inner) = strip_delimited(&upper, "ARRAY<", ">") {
+        return parse_data_type(inner).map(|t| DataType::Array(Box::new(t)));
+    }
+    if let Some(inner) = strip_delimited(&upper, "MAP<", ">") {
+        let (k_raw, v_raw) = split_top_level_comma(inner)?;
+        let k = parse_data_type(k_raw)?;
+        let v = parse_data_type(v_raw)?;
+        return Some(DataType::Map(Box::new(k), Box::new(v)));
+    }
+
+    let (base, params) = match upper.find('(') {
+        Some(idx) if upper.ends_with(')') => {
+            (upper[..idx].trim(), Some(&upper[idx + 1..upper.len() - 1]))
+        }
+        _ => (upper.as_str(), None),
+    };
+
+    match base {
+        "BOOLEAN" | "BOOL" => Some(DataType::Boolean),
+        "TINYINT" | "BYTE" => Some(DataType::TinyInt),
+        "SMALLINT" | "SHORT" => Some(DataType::SmallInt),
+        "INT" | "INTEGER" => Some(DataType::Int),
+        "BIGINT" | "LONG" => Some(DataType::BigInt),
+        "LARGEINT" => Some(DataType::LargeInt),
+        "FLOAT" => Some(DataType::Float),
+        "DOUBLE" => Some(DataType::Double),
+        "DECIMAL" | "DECIMALV3" => {
+            let mut nums = params
+                .unwrap_or("10, 0")
+                .split(',')
+                .map(|s| s.trim().parse::<u8>().ok());
+            let precision = nums.next().flatten().unwrap_or(10);
+            let scale = nums.next().flatten().unwrap_or(0);
+            Some(DataType::Decimal { precision, scale })
+        }
+        "STRING" | "TEXT" => Some(DataType::String),
+        "VARCHAR" => {
+            let n = params
+                .and_then(|p| p.trim().parse::<u32>().ok())
+                .unwrap_or(65533);
+            Some(DataType::VarChar(n))
+        }
+        "CHAR" => {
+            let n = params
+                .and_then(|p| p.trim().parse::<u32>().ok())
+                .unwrap_or(1);
+            Some(DataType::Char(n))
+        }
+        "BINARY" | "VARBINARY" => Some(DataType::Binary),
+        "DATE" | "DATEV2" => Some(DataType::Date),
+        "DATETIME" | "DATETIMEV2" | "TIMESTAMP" => {
+            let precision = params
+                .and_then(|p| p.trim().parse::<u8>().ok())
+                .unwrap_or(0);
+            Some(DataType::Timestamp {
+                precision,
+                tz: TimestampTz::Ntz,
+            })
+        }
+        "TIMESTAMPTZ" => {
+            let precision = params
+                .and_then(|p| p.trim().parse::<u8>().ok())
+                .unwrap_or(6);
+            Some(DataType::Timestamp {
+                precision,
+                tz: TimestampTz::Utc,
+            })
+        }
+        "JSON" | "JSONB" => Some(DataType::Json),
+        "VARIANT" => Some(DataType::Variant),
+        "BITMAP" => Some(DataType::Bitmap),
+        "HLL" => Some(DataType::Hll),
+        "QUANTILE_STATE" => Some(DataType::QuantileState),
+        _ => None,
+    }
+}
+
+fn strip_delimited<'a>(s: &'a str, prefix: &str, suffix: &str) -> Option<&'a str> {
+    let rest = s.strip_prefix(prefix)?.trim_start();
+    rest.strip_suffix(suffix).map(str::trim)
+}
+
+fn split_top_level_comma(s: &str) -> Option<(&str, &str)> {
+    let mut angle = 0usize;
+    let mut paren = 0usize;
+    for (idx, ch) in s.char_indices() {
+        match ch {
+            '<' => angle += 1,
+            '>' => angle = angle.saturating_sub(1),
+            '(' => paren += 1,
+            ')' => paren = paren.saturating_sub(1),
+            ',' if angle == 0 && paren == 0 => {
+                return Some((s[..idx].trim(), s[idx + 1..].trim()));
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -1,0 +1,15 @@
+# Offline Gravitino / Iceberg catalog snapshot for the lakehouse example
+
+[[table]]
+name = "prod_ml.lakehouse.bronze.orders_raw"
+storage = "iceberg"
+upstream_version = "snap_orders_001"
+tags = "tier:bronze,domain:commerce"
+columns = "order_id:BIGINT:not_null, customer_id:BIGINT:not_null, order_ts:DATETIME(6):not_null, net_revenue:DECIMAL(18,2), item_count:INT"
+
+[[table]]
+name = "prod_ml.lakehouse.bronze.events_raw"
+storage = "iceberg"
+upstream_version = "snap_events_001"
+tags = "tier:bronze,domain:telemetry"
+columns = "event_ts:DATETIME(6):not_null, event_id:BIGINT:not_null, user_id:BIGINT:not_null, event_name:STRING"

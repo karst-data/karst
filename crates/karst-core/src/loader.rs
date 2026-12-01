@@ -4,10 +4,11 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use karst_semantics::CanonicalTableRef;
+use karst_semantics::{CanonicalTableRef, CatalogSnapshot};
 use karst_syntax::ast::{AuditDef, FileItem, ModelDef};
 use karst_syntax::{parse_file, Severity};
 
+use crate::catalog_file::parse_catalog_toml;
 use crate::config::{parse_karst_toml, ProjectConfig};
 use crate::macros::MacroRegistry;
 
@@ -23,6 +24,7 @@ pub struct LoadedModel {
 pub struct LoadedProject {
     pub root: PathBuf,
     pub config: ProjectConfig,
+    pub catalog: CatalogSnapshot,
     pub macros: MacroRegistry,
     pub models: Vec<LoadedModel>,
     pub audits: Vec<AuditDef>,
@@ -49,6 +51,28 @@ pub fn load_project(root: &Path) -> Result<LoadedProject, Vec<String>> {
         }
     } else {
         ProjectConfig::default()
+    };
+
+    let catalog_path = root.join("catalog.toml");
+    let catalog = if catalog_path.exists() {
+        match fs::read_to_string(&catalog_path) {
+            Ok(raw) => match parse_catalog_toml(&raw) {
+                Ok(c) => c,
+                Err(err) => {
+                    errors.push(err);
+                    CatalogSnapshot::default()
+                }
+            },
+            Err(err) => {
+                errors.push(format!(
+                    "failed to read `{}`: {err}",
+                    catalog_path.display()
+                ));
+                CatalogSnapshot::default()
+            }
+        }
+    } else {
+        CatalogSnapshot::default()
     };
 
     let mut macros = MacroRegistry::default();
@@ -123,6 +147,7 @@ pub fn load_project(root: &Path) -> Result<LoadedProject, Vec<String>> {
         Ok(LoadedProject {
             root: root.to_path_buf(),
             config,
+            catalog,
             macros,
             models,
             audits,

@@ -12,6 +12,7 @@ use karst_syntax::token::TriviaStore;
 
 use crate::dag::{build_dag, validate_project};
 use crate::fingerprint::{compute_fingerprints, sha256_hex, ModelFingerprints};
+use crate::lineage::{build_project_lineage, validate_bound_output_types};
 use crate::loader::{LoadedModel, LoadedProject};
 use crate::macros::{expand_query, MacroContext};
 
@@ -47,12 +48,20 @@ pub struct PhysicalTarget {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlannedColumn {
+    pub name: String,
+    pub data_type: Option<String>,
+    pub nullable: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlannedModel {
     pub name: String,
     pub kind: String,
     pub write_semantics: WriteSemantics,
     pub fingerprints: ModelFingerprints,
     pub physical_targets: Vec<PhysicalTarget>,
+    pub output_columns: Vec<PlannedColumn>,
     pub upstream_models: Vec<String>,
     pub external_sources: Vec<String>,
     pub compute_group: Option<String>,
@@ -171,6 +180,14 @@ impl ExecutionPlan {
                     pt.tier, pt.storage_kind, pt.table_fqn
                 );
             }
+            if !m.output_columns.is_empty() {
+                let cols: Vec<String> = m
+                    .output_columns
+                    .iter()
+                    .map(|c| format!("{}:{}", c.name, c.data_type.as_deref().unwrap_or("UNKNOWN")))
+                    .collect();
+                let _ = writeln!(out, "      schema=[{}]", cols.join(", "));
+            }
         }
         let _ = writeln!(out, "Steps ({}):", self.steps.len());
         for s in &self.steps {
@@ -234,6 +251,27 @@ pub fn build_dry_run_plan(
         .map(|m| (&m.canonical_name, m))
         .collect();
 
+    let mut macro_expanded_queries = BTreeMap::new();
+    let mut used_macros_by_model: BTreeMap<CanonicalTableRef, Vec<String>> = BTreeMap::new();
+    for name in &dag.topo_order {
+        let model = model_by_name[name];
+        let mut model_ctx = base_ctx.clone();
+        model_ctx.env = env.to_string();
+        model_ctx.this_model = name.display_fqn();
+
+        if let Some(q) = &model.def.query {
+            let (eq, used) = expand_query(q, &project.macros, &model_ctx)?;
+            macro_expanded_queries.insert(name.clone(), eq);
+            used_macros_by_model.insert(name.clone(), used);
+        }
+    }
+
+    let lineage = build_project_lineage(project, &dag, &macro_expanded_queries);
+    let type_errors = validate_bound_output_types(project, &lineage);
+    if !type_errors.is_empty() {
+        return Err(type_errors);
+    }
+
     let mut data_hashes: BTreeMap<CanonicalTableRef, String> = BTreeMap::new();
     let mut terminal_step_by_model: BTreeMap<CanonicalTableRef, String> = BTreeMap::new();
     let mut planned_models = Vec::new();
@@ -255,13 +293,24 @@ pub fn build_dry_run_plan(
         model_ctx.env = env.to_string();
         model_ctx.this_model = model_fqn.clone();
 
-        let (expanded_query, used_macros) = match &model.def.query {
-            Some(q) => {
-                let (eq, used) = expand_query(q, &project.macros, &model_ctx)?;
-                (Some(eq), used)
-            }
-            None => (None, Vec::new()),
-        };
+        let lin = lineage.models.get(name);
+        let expanded_query = lin.and_then(|l| l.expanded_query.as_ref());
+        let used_macros = used_macros_by_model
+            .get(name)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let output_columns: Vec<PlannedColumn> = lin
+            .map(|l| {
+                l.columns
+                    .iter()
+                    .map(|c| PlannedColumn {
+                        name: c.name.clone(),
+                        data_type: c.data_type.as_ref().map(|d| d.display_sql()),
+                        nullable: c.nullable,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
 
         let mut upstream_hashes = BTreeMap::new();
         for up in &node.upstream_models {
@@ -272,8 +321,8 @@ pub fn build_dry_run_plan(
 
         let fingerprints = compute_fingerprints(
             model,
-            expanded_query.as_ref(),
-            &used_macros,
+            expanded_query,
+            used_macros,
             &project.macros,
             &upstream_hashes,
         );
@@ -282,7 +331,7 @@ pub fn build_dry_run_plan(
         let write_semantics = determine_write_semantics(model);
         let physical_targets = derive_physical_targets(model, &fingerprints.snapshot_id);
         let compute_group = extract_compute_group(model);
-        let expanded_sql = expanded_query.as_ref().map(|q| {
+        let expanded_sql = expanded_query.map(|q| {
             format_file(
                 &[FileItem::Statement(Statement::Query(Box::new(q.clone())))],
                 &TriviaStore::default(),
@@ -449,6 +498,7 @@ pub fn build_dry_run_plan(
             write_semantics,
             fingerprints,
             physical_targets,
+            output_columns,
             upstream_models: node
                 .upstream_models
                 .iter()
@@ -747,6 +797,24 @@ fn write_planned_model_json(m: &PlannedModel, out: &mut String) {
             json_escape(&pt.tier),
             json_escape(&pt.storage_kind),
             json_escape(&pt.table_fqn)
+        );
+    }
+    out.push_str("],\n");
+    out.push_str("      \"output_columns\": [");
+    for (i, col) in m.output_columns.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        let ty = col
+            .data_type
+            .as_deref()
+            .map(|t| format!("\"{}\"", json_escape(t)))
+            .unwrap_or_else(|| "null".to_string());
+        let _ = write!(
+            out,
+            "{{\"name\": \"{}\", \"data_type\": {ty}, \"nullable\": {}}}",
+            json_escape(&col.name),
+            col.nullable
         );
     }
     out.push_str("]\n    }");

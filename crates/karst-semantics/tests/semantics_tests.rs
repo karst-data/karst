@@ -1,9 +1,16 @@
+use std::collections::{BTreeMap, BTreeSet};
+
 use karst_semantics::{
-    classify_hint, extract_file_dependencies, types_equivalent_for_target,
-    validate_type_for_storage, CanonicalTableRef, DataType, HintClass, StorageTarget, TimestampTz,
+    bind_query, classify_hint, classify_model_diff, extract_file_dependencies, parse_data_type,
+    types_equivalent_for_target, validate_type_for_storage, BindContext, CanonicalTableRef,
+    ChangeCategory, ColumnMeta, ColumnOrigin, DataType, HintClass, InMemoryCatalog,
+    ModelSnapshotSummary, StorageKind, StorageTarget, TableMeta, TimestampTz, TransformKind,
 };
-use karst_syntax::ast::{Expr, Hint, Ident, TableRef};
-use karst_syntax::{parse_file, Span};
+use karst_syntax::ast::{
+    DorisBuckets, DorisDistribution, DorisKeyModel, DorisKeyType, DorisStorageSpec, Expr, Hint,
+    Ident, SetExpr, StorageSpec, TableRef,
+};
+use karst_syntax::{parse_file, parse_query, Span};
 
 #[test]
 fn validates_iceberg_and_doris_type_guards() {
@@ -148,4 +155,289 @@ fn canonical_table_ref_resolves_4_parts() {
     };
     let resolved = CanonicalTableRef::resolve(&tr, Some("prod_ml"), None, None).unwrap();
     assert_eq!(resolved.display_fqn(), "prod_ml.lakehouse.silver.orders");
+}
+
+#[test]
+fn parses_canonical_sql_data_types() {
+    assert_eq!(parse_data_type("BOOLEAN"), Some(DataType::Boolean));
+    assert_eq!(
+        parse_data_type("DECIMAL(18, 2)"),
+        Some(DataType::Decimal {
+            precision: 18,
+            scale: 2
+        })
+    );
+    assert_eq!(
+        parse_data_type("DATETIME(6)"),
+        Some(DataType::Timestamp {
+            precision: 6,
+            tz: TimestampTz::Ntz
+        })
+    );
+    assert_eq!(
+        parse_data_type("ARRAY<BIGINT>"),
+        Some(DataType::Array(Box::new(DataType::BigInt)))
+    );
+    assert_eq!(
+        parse_data_type("MAP<STRING, INT>"),
+        Some(DataType::Map(
+            Box::new(DataType::String),
+            Box::new(DataType::Int)
+        ))
+    );
+    assert_eq!(parse_data_type("VARIANT"), Some(DataType::Variant));
+    assert_eq!(parse_data_type("BITMAP"), Some(DataType::Bitmap));
+}
+
+#[test]
+fn binder_expands_select_star_tracks_cte_and_union_lineage() {
+    let mut catalog = InMemoryCatalog::default();
+    let orders_ref = CanonicalTableRef {
+        metalake: Some("prod_ml".to_string()),
+        catalog: Some("lakehouse".to_string()),
+        schema: Some("bronze".to_string()),
+        table: "orders".to_string(),
+    };
+    catalog.insert(TableMeta {
+        table: orders_ref.clone(),
+        storage: StorageKind::Iceberg,
+        columns: vec![
+            ColumnMeta {
+                name: "order_id".to_string(),
+                data_type: DataType::BigInt,
+                nullable: false,
+                comment: None,
+                field_id: Some(1),
+            },
+            ColumnMeta {
+                name: "amount".to_string(),
+                data_type: DataType::Decimal {
+                    precision: 18,
+                    scale: 2,
+                },
+                nullable: true,
+                comment: None,
+                field_id: Some(2),
+            },
+        ],
+        partition_keys: Vec::new(),
+        properties: BTreeMap::new(),
+        tags: BTreeSet::new(),
+        upstream_version: None,
+    });
+
+    let ctx = BindContext {
+        default_metalake: Some("prod_ml".to_string()),
+        default_catalog: Some("lakehouse".to_string()),
+        default_schema: None,
+    };
+
+    // 1. SELECT o.* expansion + CTE passthrough + aggregate/window inference
+    let q = parse_query(
+        r#"
+        WITH staged AS (
+          SELECT o.* FROM lakehouse.bronze.orders o
+        )
+        SELECT
+          order_id,
+          SUM(amount) AS total_amt,
+          ROW_NUMBER() OVER (ORDER BY order_id) AS rn,
+          CAST(amount AS DOUBLE) AS amt_dbl
+        FROM staged
+        GROUP BY order_id, amount
+        "#,
+    )
+    .value
+    .unwrap();
+    let bound = bind_query(&q, &catalog, &ctx);
+    assert!(bound.warnings.is_empty());
+    let SetExpr::Select(cte_sel) = &bound.expanded_query.with[0].query.body else {
+        panic!("expected CTE select");
+    };
+    assert_eq!(cte_sel.projection.len(), 2);
+    assert_eq!(bound.columns.len(), 4);
+    assert_eq!(bound.columns[0].data_type, Some(DataType::BigInt));
+    assert_eq!(
+        bound.columns[1].data_type,
+        Some(DataType::Decimal {
+            precision: 18,
+            scale: 2
+        })
+    );
+    assert_eq!(bound.columns[1].transform, TransformKind::Aggregate);
+    assert_eq!(bound.columns[2].transform, TransformKind::Window);
+    assert_eq!(bound.columns[2].data_type, Some(DataType::BigInt));
+    assert_eq!(bound.columns[3].data_type, Some(DataType::Double));
+    assert_eq!(
+        bound.columns[1].origins,
+        vec![ColumnOrigin {
+            table: orders_ref.clone(),
+            column: "amount".to_string(),
+        }]
+    );
+
+    // 2. UNION ALL merges origins from both branches
+    let refunds_ref = CanonicalTableRef {
+        table: "refunds".to_string(),
+        ..orders_ref.clone()
+    };
+    catalog.insert(TableMeta {
+        table: refunds_ref.clone(),
+        storage: StorageKind::Iceberg,
+        columns: vec![ColumnMeta {
+            name: "refund_amt".to_string(),
+            data_type: DataType::Decimal {
+                precision: 18,
+                scale: 2,
+            },
+            nullable: false,
+            comment: None,
+            field_id: Some(1),
+        }],
+        partition_keys: Vec::new(),
+        properties: BTreeMap::new(),
+        tags: BTreeSet::new(),
+        upstream_version: None,
+    });
+    let union_q = parse_query(
+        "SELECT amount AS val FROM lakehouse.bronze.orders UNION ALL SELECT refund_amt AS val FROM lakehouse.bronze.refunds",
+    )
+    .value
+    .unwrap();
+    let bound_u = bind_query(&union_q, &catalog, &ctx);
+    assert_eq!(bound_u.columns[0].origins.len(), 2);
+}
+
+#[test]
+fn classifies_all_five_model_diff_categories_and_iceberg_non_drift() {
+    let sp = Span::default();
+    let doris_v1 = Some(StorageSpec::Doris(DorisStorageSpec {
+        key_model: Some(DorisKeyModel {
+            key_type: DorisKeyType::Unique,
+            columns: vec![Ident::new("id", false, sp)],
+        }),
+        distributed_by: Some(DorisDistribution::Hash {
+            columns: vec![Ident::new("id", false, sp)],
+            buckets: DorisBuckets::Auto,
+        }),
+        ..DorisStorageSpec::default()
+    }));
+    let doris_v2_props = Some(StorageSpec::Doris(DorisStorageSpec {
+        properties: vec![("replication_num".to_string(), "3".to_string())],
+        ..match doris_v1.clone().unwrap() {
+            StorageSpec::Doris(d) => d,
+            _ => unreachable!(),
+        }
+    }));
+    let doris_v3_buckets = Some(StorageSpec::Doris(DorisStorageSpec {
+        distributed_by: Some(DorisDistribution::Hash {
+            columns: vec![Ident::new("id", false, sp)],
+            buckets: DorisBuckets::Count(16),
+        }),
+        ..match doris_v1.clone().unwrap() {
+            StorageSpec::Doris(d) => d,
+            _ => unreachable!(),
+        }
+    }));
+
+    let col_id = ColumnMeta {
+        name: "id".to_string(),
+        data_type: DataType::BigInt,
+        nullable: false,
+        comment: None,
+        field_id: None,
+    };
+    let col_small = ColumnMeta {
+        name: "code".to_string(),
+        data_type: DataType::TinyInt,
+        nullable: true,
+        comment: None,
+        field_id: None,
+    };
+    let col_int = ColumnMeta {
+        name: "code".to_string(),
+        data_type: DataType::Int,
+        nullable: true,
+        comment: None,
+        field_id: None,
+    };
+    let col_note = ColumnMeta {
+        name: "note".to_string(),
+        data_type: DataType::String,
+        nullable: true,
+        comment: None,
+        field_id: None,
+    };
+
+    let base = ModelSnapshotSummary {
+        data_hash: "d1".into(),
+        physical_hash: "p1".into(),
+        meta_hash: "m1".into(),
+        storage: doris_v1.clone(),
+        columns: vec![col_id.clone(), col_small],
+    };
+
+    // 1. NoChange
+    assert_eq!(
+        classify_model_diff(&base, &base, StorageTarget::DorisInternal).category,
+        ChangeCategory::NoChange
+    );
+
+    // 2. MetadataOnly
+    let meta_only = ModelSnapshotSummary {
+        meta_hash: "m2".into(),
+        ..base.clone()
+    };
+    assert_eq!(
+        classify_model_diff(&base, &meta_only, StorageTarget::DorisInternal).category,
+        ChangeCategory::MetadataOnly
+    );
+
+    // 3. OnlineAlter
+    let online_alter = ModelSnapshotSummary {
+        physical_hash: "p2".into(),
+        storage: doris_v2_props,
+        ..base.clone()
+    };
+    assert_eq!(
+        classify_model_diff(&base, &online_alter, StorageTarget::DorisInternal).category,
+        ChangeCategory::OnlineAlter
+    );
+
+    // 4. NonBreakingForward (additive nullable column + Iceberg TinyInt->Int non-drift)
+    let additive_iceberg = ModelSnapshotSummary {
+        data_hash: "d2".into(),
+        columns: vec![col_id.clone(), col_int, col_note],
+        ..base.clone()
+    };
+    let diff_nb = classify_model_diff(
+        &base,
+        &additive_iceberg,
+        StorageTarget::Iceberg { format_version: 2 },
+    );
+    assert_eq!(diff_nb.category, ChangeCategory::NonBreakingForward);
+    assert_eq!(diff_nb.added_columns, vec!["note".to_string()]);
+    assert!(diff_nb.changed_types.is_empty());
+
+    // 5. BreakingBackfill (immutable bucket change)
+    let breaking_buckets = ModelSnapshotSummary {
+        physical_hash: "p3".into(),
+        storage: doris_v3_buckets,
+        ..base.clone()
+    };
+    assert_eq!(
+        classify_model_diff(&base, &breaking_buckets, StorageTarget::DorisInternal).category,
+        ChangeCategory::BreakingBackfill
+    );
+
+    // 6. BreakingBackfill (removed column)
+    let removed_col = ModelSnapshotSummary {
+        data_hash: "d3".into(),
+        columns: vec![col_id],
+        ..base
+    };
+    assert_eq!(
+        classify_model_diff(&meta_only, &removed_col, StorageTarget::DorisInternal).category,
+        ChangeCategory::BreakingBackfill
+    );
 }

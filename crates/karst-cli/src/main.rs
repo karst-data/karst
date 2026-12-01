@@ -1,12 +1,16 @@
+use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 use std::path::Path;
 use std::process;
 
-use karst_core::{build_dag, build_dry_run_plan, load_project, validate_project, MacroContext};
+use karst_core::{
+    build_dag, build_dry_run_plan, build_project_lineage, expand_query, load_project,
+    trace_column_lineage, validate_project, MacroContext,
+};
 use karst_semantics::{
-    classify_hint, extract_file_dependencies, validate_type_for_storage, DataType, HintClass,
-    StorageTarget, TimestampTz,
+    classify_hint, extract_file_dependencies, parse_data_type, validate_type_for_storage,
+    HintClass, StorageTarget,
 };
 use karst_syntax::ast::{
     Expr, FileItem, Hint, ModelDef, Query, SetExpr, Statement, StorageSpec, TableWithJoins,
@@ -34,6 +38,15 @@ fn main() {
         }
         "plan" => {
             cmd_plan(Path::new(path), &args[2..]);
+            return;
+        }
+        "lineage" => {
+            let Some(target) = args.get(2) else {
+                eprintln!("error: `lineage` requires `<model>.<column>`");
+                print_usage();
+                process::exit(2);
+            };
+            cmd_lineage(Path::new(path), target);
             return;
         }
         _ => {}
@@ -64,13 +77,129 @@ fn print_usage() {
     eprintln!(
         "karst — Doris 4.x + Gravitino Iceberg SQL compiler & transformation CLI\n\n\
          USAGE:\n  \
-           karst parse <file>\n  \
-           karst fmt   <file>\n  \
-           karst deps  <file>\n  \
-           karst check <file>\n  \
-           karst dag   <project_dir>\n  \
-           karst plan  <project_dir> [--env <env>] [--start <ts>] [--end <ts>] [--json]"
+           karst parse   <file>\n  \
+           karst fmt     <file>\n  \
+           karst deps    <file>\n  \
+           karst check   <file>\n  \
+           karst dag     <project_dir>\n  \
+           karst plan    <project_dir> [--env <env>] [--start <ts>] [--end <ts>] [--json]\n  \
+           karst lineage <project_dir> <model>.<column>"
     );
+}
+
+fn cmd_lineage(root: &Path, target: &str) {
+    let Some((raw_model, col_name)) = target.rsplit_once('.') else {
+        eprintln!("error: expected `<model>.<column>`, got `{target}`");
+        process::exit(2);
+    };
+
+    let project = match load_project(root) {
+        Ok(p) => p,
+        Err(errs) => {
+            for e in errs {
+                eprintln!("{e}");
+            }
+            process::exit(1);
+        }
+    };
+
+    let dag = match build_dag(&project) {
+        Ok(d) => d,
+        Err(errs) => {
+            for e in errs {
+                eprintln!("dag error: {e}");
+            }
+            process::exit(1);
+        }
+    };
+
+    let mut expanded_queries = BTreeMap::new();
+    for m in &project.models {
+        if let Some(q) = &m.def.query {
+            let ctx = MacroContext::default_for_env(
+                &project.config.default_env,
+                &m.canonical_name.display_fqn(),
+            );
+            match expand_query(q, &project.macros, &ctx) {
+                Ok((eq, _)) => {
+                    expanded_queries.insert(m.canonical_name.clone(), eq);
+                }
+                Err(errs) => {
+                    for e in errs {
+                        eprintln!("macro error: {e}");
+                    }
+                    process::exit(1);
+                }
+            }
+        }
+    }
+
+    let lineage = build_project_lineage(&project, &dag, &expanded_queries);
+    let needle = raw_model.to_ascii_lowercase();
+    let matches: Vec<_> = lineage
+        .models
+        .keys()
+        .filter(|k| {
+            let fqn = k.display_fqn();
+            fqn == needle || fqn.ends_with(&format!(".{needle}"))
+        })
+        .collect();
+
+    let model_ref = match matches.as_slice() {
+        [single] => (*single).clone(),
+        [] => {
+            eprintln!("error: model `{raw_model}` not found in project");
+            process::exit(1);
+        }
+        many => {
+            let names: Vec<_> = many.iter().map(|m| m.display_fqn()).collect();
+            eprintln!(
+                "error: model `{raw_model}` is ambiguous: {}",
+                names.join(", ")
+            );
+            process::exit(1);
+        }
+    };
+
+    let model_lin = &lineage.models[&model_ref];
+    let Some(bound_col) = model_lin
+        .columns
+        .iter()
+        .find(|c| c.name.eq_ignore_ascii_case(col_name))
+    else {
+        eprintln!(
+            "error: column `{col_name}` not found on `{}`",
+            model_ref.display_fqn()
+        );
+        process::exit(1);
+    };
+
+    let ty_str = bound_col
+        .data_type
+        .as_ref()
+        .map_or_else(|| "UNKNOWN".to_string(), |d| d.display_sql());
+    println!(
+        "Lineage for {}.{} ({ty_str}, {}):",
+        model_ref.display_fqn(),
+        bound_col.name,
+        bound_col.transform.as_str()
+    );
+
+    let hops = trace_column_lineage(&lineage, &model_ref, col_name);
+    if hops.is_empty() {
+        println!("  (no upstream column origins)");
+    } else {
+        for hop in hops {
+            println!(
+                "  {}.{}  --[{}]-->  {}.{}",
+                hop.from_table.display_fqn(),
+                hop.from_column,
+                hop.transform.as_str(),
+                hop.to_table.display_fqn(),
+                hop.to_column
+            );
+        }
+    }
 }
 
 fn cmd_dag(root: &Path) {
@@ -257,7 +386,7 @@ fn cmd_check(path: &str, source: &str) {
             if let Some(storage) = &ct.storage {
                 let target = storage_target(storage);
                 for col in &ct.columns {
-                    if let Some(dt) = parse_rough_data_type(&col.data_type) {
+                    if let Some(dt) = parse_data_type(&col.data_type) {
                         for msg in validate_type_for_storage(&dt, target) {
                             eprintln!(
                                 "check error: column `{}` on `{}`: {msg}",
@@ -314,7 +443,7 @@ fn check_model(model: &ModelDef, check_failed: &mut bool) {
             let mut casts = Vec::new();
             collect_query_casts(q, &mut casts);
             for raw_ty in casts {
-                if let Some(dt) = parse_rough_data_type(&raw_ty) {
+                if let Some(dt) = parse_data_type(&raw_ty) {
                     for msg in validate_type_for_storage(&dt, target) {
                         eprintln!("check error: CAST AS {raw_ty} in `{name}`: {msg}");
                         *check_failed = true;
@@ -343,47 +472,6 @@ fn iceberg_format_version(props: &[(String, String)]) -> u8 {
         .find(|(k, _)| k == "format-version")
         .and_then(|(_, v)| v.parse::<u8>().ok())
         .unwrap_or(2)
-}
-
-fn parse_rough_data_type(raw: &str) -> Option<DataType> {
-    let upper = raw.trim().to_ascii_uppercase();
-    if upper.starts_with("LARGEINT") {
-        Some(DataType::LargeInt)
-    } else if upper.starts_with("VARIANT") {
-        Some(DataType::Variant)
-    } else if upper.starts_with("BITMAP") {
-        Some(DataType::Bitmap)
-    } else if upper.starts_with("HLL") {
-        Some(DataType::Hll)
-    } else if upper.starts_with("QUANTILE_STATE") {
-        Some(DataType::QuantileState)
-    } else if upper.starts_with("DECIMAL") {
-        let inner = upper
-            .split('(')
-            .nth(1)
-            .and_then(|s| s.split(')').next())
-            .unwrap_or("10,0");
-        let mut nums = inner
-            .split(',')
-            .map(|s| s.trim().parse::<u8>().unwrap_or(0));
-        Some(DataType::Decimal {
-            precision: nums.next().unwrap_or(10),
-            scale: nums.next().unwrap_or(0),
-        })
-    } else if upper.starts_with("DATETIME") {
-        let precision = upper
-            .split('(')
-            .nth(1)
-            .and_then(|s| s.split(')').next())
-            .and_then(|s| s.trim().parse::<u8>().ok())
-            .unwrap_or(0);
-        Some(DataType::Timestamp {
-            precision,
-            tz: TimestampTz::Ntz,
-        })
-    } else {
-        None
-    }
 }
 
 fn collect_query_hints(q: &Query, out: &mut Vec<Hint>) {

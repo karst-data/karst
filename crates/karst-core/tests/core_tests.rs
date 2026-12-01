@@ -2,11 +2,11 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use karst_core::{
-    build_dag, build_dry_run_plan, compute_fingerprints, expand_query, load_project, sha256_hex,
-    validate_project, LoadedModel, LoadedProject, MacroContext, MacroRegistry, PlanStep,
-    ProjectConfig, WriteSemantics,
+    build_dag, build_dry_run_plan, build_project_lineage, compute_fingerprints, expand_query,
+    load_project, sha256_hex, trace_column_lineage, validate_project, LoadedModel, LoadedProject,
+    MacroContext, MacroRegistry, PlanStep, ProjectConfig, WriteSemantics,
 };
-use karst_semantics::CanonicalTableRef;
+use karst_semantics::{CanonicalTableRef, CatalogSnapshot};
 use karst_syntax::ast::FileItem;
 use karst_syntax::{parse_file, parse_query};
 
@@ -210,6 +210,7 @@ fn detects_dependency_cycles() {
     let project = LoadedProject {
         root: PathBuf::from("."),
         config,
+        catalog: CatalogSnapshot::default(),
         macros: MacroRegistry::default(),
         models: vec![a, b],
         audits: Vec::new(),
@@ -282,6 +283,7 @@ SELECT ts FROM raw.t;
     let p_bad = LoadedProject {
         root: PathBuf::from("."),
         config: ProjectConfig::default(),
+        catalog: CatalogSnapshot::default(),
         macros: MacroRegistry::default(),
         models: vec![unsafe_iceberg],
         audits: Vec::new(),
@@ -291,6 +293,7 @@ SELECT ts FROM raw.t;
     let p_good = LoadedProject {
         root: PathBuf::from("."),
         config: ProjectConfig::default(),
+        catalog: CatalogSnapshot::default(),
         macros: MacroRegistry::default(),
         models: vec![safe_iceberg, safe_hybrid],
         audits: Vec::new(),
@@ -300,6 +303,7 @@ SELECT ts FROM raw.t;
     let p_ret = LoadedProject {
         root: PathBuf::from("."),
         config: ProjectConfig::default(),
+        catalog: CatalogSnapshot::default(),
         macros: MacroRegistry::default(),
         models: vec![bad_retention_hybrid],
         audits: Vec::new(),
@@ -343,6 +347,7 @@ SELECT 1 AS user_id;
     let project = LoadedProject {
         root: PathBuf::from("."),
         config: ProjectConfig::default(),
+        catalog: CatalogSnapshot::default(),
         macros: MacroRegistry::default(),
         models: vec![m1, m2],
         audits: Vec::new(),
@@ -371,6 +376,7 @@ SELECT dt, user_id, SUM(cnt) AS cnt FROM raw.events GROUP BY dt, user_id;
     let project = LoadedProject {
         root: PathBuf::from("."),
         config: ProjectConfig::default(),
+        catalog: CatalogSnapshot::default(),
         macros: MacroRegistry::default(),
         models: vec![agg],
         audits: Vec::new(),
@@ -378,4 +384,117 @@ SELECT dt, user_id, SUM(cnt) AS cnt FROM raw.events GROUP BY dt, user_id;
     let plan =
         build_dry_run_plan(&project, "dev", &MacroContext::default_for_env("dev", "")).unwrap();
     assert_eq!(plan.models[0].write_semantics, WriteSemantics::AppendMerge);
+}
+
+#[test]
+fn multi_hop_column_lineage_across_lakehouse_example() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/lakehouse");
+    let project = load_project(&root).expect("lakehouse project should load");
+    assert_eq!(project.catalog.tables.len(), 2);
+
+    let dag = build_dag(&project).unwrap();
+    let mut expanded = BTreeMap::new();
+    for m in &project.models {
+        if let Some(q) = &m.def.query {
+            let ctx = MacroContext::default_for_env("prod", &m.canonical_name.display_fqn());
+            let (eq, _) = expand_query(q, &project.macros, &ctx).unwrap();
+            expanded.insert(m.canonical_name.clone(), eq);
+        }
+    }
+
+    let lineage = build_project_lineage(&project, &dag, &expanded);
+    let mv_ref = CanonicalTableRef {
+        metalake: Some("prod_ml".to_string()),
+        catalog: Some("internal".to_string()),
+        schema: Some("gold".to_string()),
+        table: "orders_daily_mv".to_string(),
+    };
+    let hops = trace_column_lineage(&lineage, &mv_ref, "total_avg_price");
+    let sources: Vec<String> = hops
+        .iter()
+        .map(|h| format!("{}.{}", h.from_table.display_fqn(), h.from_column))
+        .collect();
+
+    assert!(sources.contains(&"prod_ml.lakehouse.silver.orders.avg_item_price".to_string()));
+    assert!(sources.contains(&"prod_ml.lakehouse.bronze.orders_raw.net_revenue".to_string()));
+    assert!(sources.contains(&"prod_ml.lakehouse.bronze.orders_raw.item_count".to_string()));
+
+    let plan =
+        build_dry_run_plan(&project, "prod", &MacroContext::default_for_env("prod", "")).unwrap();
+    let silver = plan
+        .models
+        .iter()
+        .find(|m| m.name == "prod_ml.lakehouse.silver.orders")
+        .unwrap();
+    assert_eq!(silver.output_columns.len(), 4);
+    assert_eq!(
+        silver.output_columns[0].data_type.as_deref(),
+        Some("BIGINT")
+    );
+    assert!(plan.to_json().contains("\"output_columns\":"));
+}
+
+#[test]
+fn select_star_expands_from_upstream_model_schema() {
+    let up = make_loaded_model(
+        "MODEL (name lakehouse.silver.up, kind FULL); SELECT CAST(1 AS BIGINT) AS id, 'ok' AS label;",
+        Some("lakehouse"),
+    );
+    let down = make_loaded_model(
+        "MODEL (name lakehouse.gold.down, kind FULL); SELECT * FROM lakehouse.silver.up;",
+        Some("lakehouse"),
+    );
+    let config = ProjectConfig {
+        default_metalake: Some("ml".to_string()),
+        default_catalog: Some("lakehouse".to_string()),
+        ..ProjectConfig::default()
+    };
+    let project = LoadedProject {
+        root: PathBuf::from("."),
+        config,
+        catalog: CatalogSnapshot::default(),
+        macros: MacroRegistry::default(),
+        models: vec![up, down],
+        audits: Vec::new(),
+    };
+
+    let plan =
+        build_dry_run_plan(&project, "dev", &MacroContext::default_for_env("dev", "")).unwrap();
+    let down_model = plan
+        .models
+        .iter()
+        .find(|m| m.name == "ml.lakehouse.gold.down")
+        .unwrap();
+    let sql = down_model.expanded_sql.as_deref().unwrap();
+    assert!(!sql.contains("SELECT\n  *"));
+    assert!(sql.contains("id"));
+    assert!(sql.contains("label"));
+    assert_eq!(down_model.output_columns.len(), 2);
+}
+
+#[test]
+fn rejects_illegal_inferred_output_type_for_iceberg_target() {
+    let bad = make_loaded_model(
+        r#"
+MODEL (
+  name lakehouse.silver.bad_types,
+  kind FULL,
+  storage ICEBERG (properties ('format-version' = '2'))
+);
+SELECT CAST(1 AS LARGEINT) AS big_id, BITMAP_UNION(b) AS bm FROM raw.t;
+"#,
+        Some("lakehouse"),
+    );
+    let project = LoadedProject {
+        root: PathBuf::from("."),
+        config: ProjectConfig::default(),
+        catalog: CatalogSnapshot::default(),
+        macros: MacroRegistry::default(),
+        models: vec![bad],
+        audits: Vec::new(),
+    };
+    let errs =
+        build_dry_run_plan(&project, "dev", &MacroContext::default_for_env("dev", "")).unwrap_err();
+    assert!(errs.iter().any(|e| e.contains("LARGEINT")));
+    assert!(errs.iter().any(|e| e.contains("BITMAP")));
 }
