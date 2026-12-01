@@ -23,6 +23,124 @@ pub struct ProjectDag {
     pub nodes: BTreeMap<CanonicalTableRef, ModelNode>,
 }
 
+impl ProjectDag {
+    /// Export the DAG in Graphviz DOT format (`digraph karst_dag`).
+    #[must_use]
+    pub fn to_dot(&self, project: &LoadedProject) -> String {
+        use std::fmt::Write as _;
+
+        let mut model_info: BTreeMap<String, (&str, &str)> = BTreeMap::new();
+        for m in &project.models {
+            let kind = match &m.def.header.kind {
+                ModelKind::View => "VIEW",
+                ModelKind::Full => "FULL",
+                ModelKind::IncrementalByTimeRange { .. } => "INCREMENTAL_BY_TIME_RANGE",
+                ModelKind::IncrementalByUniqueKey { .. } => "INCREMENTAL_BY_UNIQUE_KEY",
+                ModelKind::MaterializedView { .. } => "MATERIALIZED_VIEW",
+                ModelKind::ScdType2 { .. } => "SCD_TYPE_2",
+                ModelKind::Seed => "SEED",
+                ModelKind::External => "EXTERNAL",
+            };
+            let storage = match &m.def.header.storage {
+                Some(StorageSpec::Doris(_)) => "DORIS",
+                Some(StorageSpec::Iceberg(_)) => "ICEBERG",
+                Some(StorageSpec::HybridTiered(_)) => "HYBRID_TIERED",
+                None => "VIRTUAL",
+            };
+            model_info.insert(m.canonical_name.display_fqn(), (kind, storage));
+        }
+
+        let mut out = String::new();
+        out.push_str("digraph karst_dag {\n");
+        out.push_str("  rankdir=LR;\n");
+        out.push_str("  node [fontname=\"Helvetica\", fontsize=11];\n");
+
+        let mut ext_sources = BTreeSet::new();
+        for node in self.nodes.values() {
+            for ext in &node.external_sources {
+                ext_sources.insert(ext.display_fqn());
+            }
+        }
+        for ext in &ext_sources {
+            let _ = writeln!(
+                out,
+                "  \"{ext}\" [label=\"{ext}\\n[EXTERNAL]\", shape=cylinder, style=filled, fillcolor=\"#f4f1ea\"];"
+            );
+        }
+
+        for name in &self.topo_order {
+            let fqn = name.display_fqn();
+            let (kind, storage) = model_info
+                .get(&fqn)
+                .copied()
+                .unwrap_or(("MODEL", "VIRTUAL"));
+            let shape = match kind {
+                "VIEW" | "MATERIALIZED_VIEW" => "note",
+                _ => "box",
+            };
+            let _ = writeln!(
+                out,
+                "  \"{fqn}\" [label=\"{fqn}\\n[{kind} / {storage}]\", shape={shape}];"
+            );
+        }
+
+        for name in &self.topo_order {
+            let fqn = name.display_fqn();
+            let node = &self.nodes[name];
+            for ext in &node.external_sources {
+                let _ = writeln!(out, "  \"{}\" -> \"{fqn}\";", ext.display_fqn());
+            }
+            for up in &node.upstream_models {
+                let _ = writeln!(out, "  \"{}\" -> \"{fqn}\";", up.display_fqn());
+            }
+        }
+
+        out.push_str("}\n");
+        out
+    }
+
+    /// Export the DAG and topological order as JSON.
+    #[must_use]
+    pub fn to_json(&self) -> String {
+        use std::fmt::Write as _;
+
+        let mut out = String::new();
+        out.push_str("{\n  \"topo_order\": [");
+        for (i, n) in self.topo_order.iter().enumerate() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            let _ = write!(out, "\"{}\"", crate::plan::json_escape(&n.display_fqn()));
+        }
+        out.push_str("],\n  \"nodes\": [\n");
+        for (i, name) in self.topo_order.iter().enumerate() {
+            if i > 0 {
+                out.push_str(",\n");
+            }
+            let node = &self.nodes[name];
+            let ups: Vec<String> = node
+                .upstream_models
+                .iter()
+                .map(|u| format!("\"{}\"", crate::plan::json_escape(&u.display_fqn())))
+                .collect();
+            let exts: Vec<String> = node
+                .external_sources
+                .iter()
+                .map(|e| format!("\"{}\"", crate::plan::json_escape(&e.display_fqn())))
+                .collect();
+            let _ = write!(
+                out,
+                "    {{\"name\": \"{}\", \"upstream_models\": [{}], \"external_sources\": [{}]}}",
+                crate::plan::json_escape(&name.display_fqn()),
+                ups.join(", "),
+                exts.join(", ")
+            );
+        }
+        out.push_str("\n  ]\n}");
+        out
+    }
+}
+
 /// Build a deterministic topological DAG over all models in `project`.
 pub fn build_dag(project: &LoadedProject) -> Result<ProjectDag, Vec<String>> {
     let model_set: BTreeSet<CanonicalTableRef> = project

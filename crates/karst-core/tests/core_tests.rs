@@ -684,3 +684,119 @@ fn hybrid_tiered_backfill_routes_before_cutoff_to_cold_and_splits_straddling_int
         .unwrap();
     assert!(promote_pos < evict_pos);
 }
+
+#[test]
+fn seed_model_infers_csv_schema_hashes_contents_and_renders_sql() {
+    let tmp = std::env::temp_dir().join(format!("karst_seed_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(tmp.join("seeds")).unwrap();
+    let csv_path = tmp.join("seeds/rates.csv");
+    std::fs::write(
+        &csv_path,
+        "currency,rate,active,note\nUSD,1.0,true,\"Base, USD\"\nEUR,0.92,true,\"Euro \"\"area\"\"\"\nJPY,150,false,\n",
+    )
+    .unwrap();
+
+    let model_sql = r#"
+MODEL (
+  name lakehouse.raw.rates,
+  kind SEED,
+  path 'seeds/rates.csv',
+  storage DORIS (
+    key DUPLICATE (currency),
+    distributed_by HASH(currency) BUCKETS 4
+  )
+);
+"#;
+    let model = make_loaded_model(model_sql, Some("lakehouse"));
+    let project = LoadedProject {
+        root: tmp.clone(),
+        config: ProjectConfig::default(),
+        catalog: CatalogSnapshot::default(),
+        macros: MacroRegistry::default(),
+        models: vec![model],
+        audits: Vec::new(),
+    };
+
+    let ctx = MacroContext::default_for_env("dev", "");
+    let plan1 = build_dry_run_plan(&project, "dev", &ctx).expect("seed plan succeeds");
+    assert_eq!(plan1.models[0].write_semantics, WriteSemantics::FullReplace);
+    let cols: Vec<(&str, Option<&str>, bool)> = plan1.models[0]
+        .output_columns
+        .iter()
+        .map(|c| (c.name.as_str(), c.data_type.as_deref(), c.nullable))
+        .collect();
+    assert_eq!(
+        cols,
+        vec![
+            ("currency", Some("STRING"), false),
+            ("rate", Some("DOUBLE"), false),
+            ("active", Some("BOOLEAN"), false),
+            ("note", Some("STRING"), true),
+        ]
+    );
+    assert!(plan1
+        .steps
+        .iter()
+        .any(|s| matches!(s, PlanStep::LoadSeed { row_count: 3, .. })));
+
+    let rendered = render_plan_sql(&project, &plan1, "");
+    let seed_sql = rendered
+        .iter()
+        .find(|r| r.step_id.starts_with("seed_"))
+        .expect("rendered seed SQL")
+        .sql
+        .clone();
+    assert!(seed_sql.contains("INSERT OVERWRITE TABLE"));
+    assert!(seed_sql.contains("WITH LABEL karst_"));
+    assert!(seed_sql.contains("'Base, USD'"));
+    assert!(seed_sql.contains("'Euro \"area\"'"));
+    assert!(seed_sql.contains("NULL"));
+    assert!(seed_sql.contains("UNION ALL"));
+    let reparsed = parse_file(&seed_sql);
+    assert!(
+        reparsed.diagnostics.is_empty(),
+        "seed SQL failed round-trip parse: {:?}\nSQL:\n{seed_sql}",
+        reparsed.diagnostics
+    );
+
+    // Changing CSV rows changes data_hash and snapshot_id
+    std::fs::write(
+        &csv_path,
+        "currency,rate,active,note\nUSD,1.0,true,\"Base, USD\"\n",
+    )
+    .unwrap();
+    let plan2 = build_dry_run_plan(&project, "dev", &ctx).expect("updated seed plan succeeds");
+    assert_ne!(
+        plan1.models[0].fingerprints.data_hash,
+        plan2.models[0].fingerprints.data_hash
+    );
+    assert_ne!(
+        plan1.models[0].fingerprints.snapshot_id,
+        plan2.models[0].fingerprints.snapshot_id
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn project_dag_renders_graphviz_dot_and_json() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/lakehouse");
+    let project = load_project(&root).expect("lakehouse project loads");
+    let dag = build_dag(&project).expect("DAG builds");
+
+    let dot = dag.to_dot(&project);
+    assert!(dot.starts_with("digraph karst_dag {"));
+    assert!(dot.contains("shape=cylinder"));
+    assert!(dot.contains(
+        "\"prod_ml.lakehouse.bronze.orders_raw\" -> \"prod_ml.lakehouse.silver.orders\";"
+    ));
+    assert!(dot.contains(
+        "\"prod_ml.lakehouse.silver.orders\" -> \"prod_ml.internal.gold.orders_daily_mv\";"
+    ));
+
+    let json = dag.to_json();
+    assert!(json.contains("\"topo_order\": ["));
+    assert!(json.contains("\"upstream_models\":"));
+    assert!(json.contains("\"external_sources\":"));
+}

@@ -42,8 +42,9 @@ nix develop -c cargo clippy --workspace --all-targets -- -D warnings
 ### Common CLI Commands
 
 ```sh
-# Inspect model DAG, plan, and column lineage
-cargo run -q -p karst-cli -- dag examples/lakehouse
+# Scaffold a project, inspect model DAG, plan, and column lineage
+cargo run -q -p karst-cli -- init my_project
+cargo run -q -p karst-cli -- dag examples/lakehouse [--dot | --json]
 cargo run -q -p karst-cli -- plan examples/lakehouse
 cargo run -q -p karst-cli -- plan examples/lakehouse --plugin /path/to/plugin.wasm
 cargo run -q -p karst-cli -- lineage examples/lakehouse <model>.<column>

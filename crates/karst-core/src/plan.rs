@@ -126,6 +126,14 @@ pub enum PlanStep {
         audit_expr: String,
         depends_on: Vec<String>,
     },
+    LoadSeed {
+        step_id: String,
+        model: String,
+        physical_table: String,
+        seed_path: String,
+        row_count: usize,
+        depends_on: Vec<String>,
+    },
     PromoteEnvironment {
         step_id: String,
         env: String,
@@ -156,6 +164,7 @@ impl PlanStep {
             | Self::OffloadHotToCold { step_id, .. }
             | Self::RefreshMaterializedView { step_id, .. }
             | Self::RunAudit { step_id, .. }
+            | Self::LoadSeed { step_id, .. }
             | Self::PromoteEnvironment { step_id, .. }
             | Self::EvictHotPartitions { step_id, .. } => step_id,
             Self::RunFullRefresh(s) => &s.step_id,
@@ -372,6 +381,18 @@ pub fn build_dry_run_plan_with_options(
             }
         }
 
+        let mut resolved_seed = None;
+        if matches!(model.def.header.kind, ModelKind::Seed) {
+            if let Some(seed_path) = crate::seed::resolve_seed_path(&project.root, model) {
+                if let Ok(seed) = crate::seed::parse_csv_seed(&seed_path) {
+                    if output_columns.is_empty() {
+                        output_columns.clone_from(&seed.columns);
+                    }
+                    resolved_seed = Some((seed_path, seed));
+                }
+            }
+        }
+
         let mut upstream_hashes = BTreeMap::new();
         for up in &node.upstream_models {
             if let Some(h) = data_hashes.get(up) {
@@ -381,7 +402,7 @@ pub fn build_dry_run_plan_with_options(
 
         let empty_plugins = BTreeMap::new();
         let plugin_hashes = plugin_hashes_by_model.get(name).unwrap_or(&empty_plugins);
-        let fingerprints = compute_fingerprints_with_plugins(
+        let mut fingerprints = compute_fingerprints_with_plugins(
             model,
             expanded_query,
             used_macros,
@@ -389,6 +410,21 @@ pub fn build_dry_run_plan_with_options(
             &upstream_hashes,
             plugin_hashes,
         );
+        if let Some((ref seed_path, _)) = resolved_seed {
+            if let Ok(bytes) = std::fs::read(seed_path) {
+                let seed_sha = sha256_hex(&bytes);
+                fingerprints.data_hash = sha256_hex(
+                    format!("{}:seed_csv={seed_sha}", fingerprints.data_hash).as_bytes(),
+                );
+                fingerprints.snapshot_id = sha256_hex(
+                    format!(
+                        "{model_fqn}:{}:{}",
+                        fingerprints.data_hash, fingerprints.physical_hash
+                    )
+                    .as_bytes(),
+                );
+            }
+        }
         data_hashes.insert(name.clone(), fingerprints.data_hash.clone());
 
         let write_semantics = determine_write_semantics(model);
@@ -638,7 +674,27 @@ pub fn build_dry_run_plan_with_options(
                 })));
                 vec![id]
             }
-            (ModelKind::View | ModelKind::Seed | ModelKind::External, _) => model_exec_deps,
+            (ModelKind::Seed, _) => {
+                let id = next_step_id("seed");
+                let target = physical_targets
+                    .first()
+                    .map(|p| p.table_fqn.clone())
+                    .unwrap_or_else(|| model_fqn.clone());
+                let (seed_path_str, row_count) = match &resolved_seed {
+                    Some((p, seed)) => (p.to_string_lossy().to_string(), seed.rows.len()),
+                    None => (String::new(), 0),
+                };
+                steps.push(PlanStep::LoadSeed {
+                    step_id: id.clone(),
+                    model: model_fqn.clone(),
+                    physical_table: target,
+                    seed_path: seed_path_str,
+                    row_count,
+                    depends_on: model_exec_deps,
+                });
+                vec![id]
+            }
+            (ModelKind::View | ModelKind::External, _) => model_exec_deps,
         };
 
         let mut model_terminals = main_step_ids.clone();
@@ -927,6 +983,13 @@ fn describe_step(step: &PlanStep) -> String {
             audit_expr,
             ..
         } => format!("{step_id}: AUDIT {model} :: {audit_expr}"),
+        PlanStep::LoadSeed {
+            step_id,
+            model,
+            physical_table,
+            row_count,
+            ..
+        } => format!("{step_id}: LOAD_SEED {model} -> {physical_table} ({row_count} row(s))"),
         PlanStep::PromoteEnvironment {
             step_id,
             env,
@@ -1118,6 +1181,24 @@ fn write_step_json(step: &PlanStep, out: &mut String) {
                 json_str_array(depends_on)
             );
         }
+        PlanStep::LoadSeed {
+            step_id,
+            model,
+            physical_table,
+            seed_path,
+            row_count,
+            depends_on,
+        } => {
+            let _ = write!(
+                out,
+                "\"step_id\": \"{}\", \"type\": \"LoadSeed\", \"model\": \"{}\", \"physical_table\": \"{}\", \"seed_path\": \"{}\", \"row_count\": {row_count}, \"depends_on\": {}",
+                json_escape(step_id),
+                json_escape(model),
+                json_escape(physical_table),
+                json_escape(seed_path),
+                json_str_array(depends_on)
+            );
+        }
         PlanStep::PromoteEnvironment {
             step_id,
             env,
@@ -1163,7 +1244,7 @@ fn json_str_array(items: &[String]) -> String {
     format!("[{}]", inner.join(", "))
 }
 
-fn json_escape(s: &str) -> String {
+pub(crate) fn json_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
         match ch {

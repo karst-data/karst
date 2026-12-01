@@ -181,7 +181,8 @@ pub fn execute_plan_locally(
 
         match step {
             PlanStep::CreatePhysicalTable { model, .. }
-            | PlanStep::RefreshMaterializedView { model, .. } => {
+            | PlanStep::RefreshMaterializedView { model, .. }
+            | PlanStep::LoadSeed { model, .. } => {
                 let stmts = sql_by_step.get(&step_id).cloned().unwrap_or_default();
                 let comment = query_attribution_comment(
                     &plan.plan_id,
@@ -506,6 +507,7 @@ const fn step_kind_name(step: &PlanStep) -> &'static str {
         PlanStep::OffloadHotToCold { .. } => "OffloadHotToCold",
         PlanStep::RefreshMaterializedView { .. } => "RefreshMaterializedView",
         PlanStep::RunAudit { .. } => "RunAudit",
+        PlanStep::LoadSeed { .. } => "LoadSeed",
         PlanStep::PromoteEnvironment { .. } => "PromoteEnvironment",
         PlanStep::EvictHotPartitions { .. } => "EvictHotPartitions",
     }
@@ -517,6 +519,7 @@ fn step_model_name(step: &PlanStep) -> &str {
         | PlanStep::OffloadHotToCold { model, .. }
         | PlanStep::RefreshMaterializedView { model, .. }
         | PlanStep::RunAudit { model, .. }
+        | PlanStep::LoadSeed { model, .. }
         | PlanStep::EvictHotPartitions { model, .. } => model,
         PlanStep::RunFullRefresh(s) => &s.model,
         PlanStep::RunIntervalBatch(s) => &s.model,

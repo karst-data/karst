@@ -162,6 +162,30 @@ pub fn render_plan_sql(
                     sql: format!("-- audit {model}: {audit_expr}"),
                 });
             }
+            PlanStep::LoadSeed {
+                step_id,
+                model,
+                physical_table,
+                seed_path,
+                ..
+            } => {
+                let label = format!("karst_{plan_short}_{step_id}");
+                let sql = if seed_path.is_empty() {
+                    format!("-- seed `{model}`: no CSV path specified")
+                } else {
+                    match crate::seed::parse_csv_seed(std::path::Path::new(seed_path)) {
+                        Ok(seed) => {
+                            crate::seed::render_seed_insert_sql(physical_table, &label, &seed)
+                        }
+                        Err(e) => format!("-- seed `{model}` error: {e}"),
+                    }
+                };
+                out.push(RenderedStepSql {
+                    step_id: step_id.clone(),
+                    model: model.clone(),
+                    sql,
+                });
+            }
             PlanStep::PromoteEnvironment { step_id, env, .. } => {
                 for m in &plan.models {
                     let loaded = model_def_by_fqn.get(&m.name).copied();

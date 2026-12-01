@@ -10,6 +10,7 @@ pub mod loader;
 pub mod macros;
 pub mod plan;
 pub mod render;
+pub mod seed;
 
 pub use catalog_file::{parse_catalog_toml, render_catalog_toml};
 pub use config::{parse_karst_toml, EnvConfig, ProjectConfig};
@@ -32,3 +33,4 @@ pub use plan::{
     PlannedColumn, PlannedModel, WriteSemantics,
 };
 pub use render::{render_plan_sql, RenderedStepSql};
+pub use seed::{parse_csv_seed, render_seed_insert_sql, resolve_seed_path, SeedData};

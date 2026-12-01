@@ -80,8 +80,12 @@ fn main() {
     };
 
     match subcmd {
+        "init" => {
+            cmd_init(Path::new(path));
+            return;
+        }
         "dag" => {
-            cmd_dag(Path::new(path));
+            cmd_dag(Path::new(path), &args[2..]);
             return;
         }
         "plan" => {
@@ -157,7 +161,8 @@ fn print_usage() {
            karst fmt     <file>\n  \
            karst deps    <file>\n  \
            karst check   <file>\n  \
-           karst dag     <project_dir>\n  \
+           karst init    <project_dir>\n  \
+           karst dag     <project_dir> [--dot | --json]\n  \
            karst plan    <project_dir> [--env <env>] [--state <db|postgres://...>] [--start <ts>] [--end <ts>] [--cutoff <ts>] [--evict-hot-before <ts>] [--plugin <file.wasm>] [--json]\n  \
            karst apply   <project_dir> [--env <env>] --state <db|postgres://...> [--start <ts>] [--end <ts>] [--cutoff <ts>] [--evict-hot-before <ts>] [--gravitino <url>] --dry-run\n  \
            karst status  --state <db|postgres://...> [--env <env>]\n  \
@@ -894,7 +899,109 @@ fn cmd_lineage(root: &Path, target: &str) {
     }
 }
 
-fn cmd_dag(root: &Path) {
+fn cmd_init(root: &Path) {
+    let toml_path = root.join("karst.toml");
+    if toml_path.exists() {
+        eprintln!(
+            "error: `{}` already exists; refusing to overwrite existing project",
+            toml_path.display()
+        );
+        process::exit(1);
+    }
+
+    for sub in ["models", "macros", "audits", "seeds"] {
+        if let Err(e) = fs::create_dir_all(root.join(sub)) {
+            eprintln!("error creating directory `{sub}`: {e}");
+            process::exit(1);
+        }
+    }
+
+    let proj_name = root
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("karst_starter");
+
+    let karst_toml = format!(
+        "[project]\nname = \"{proj_name}\"\ndefault_env = \"dev\"\n\n\
+         [defaults]\nmetalake = \"prod_ml\"\ncatalog = \"lakehouse\"\n\n\
+         [paths]\nmodels = \"models\"\nmacros = \"macros\"\naudits = \"audits\"\n\n\
+         [environments.dev]\nvirtual_strategy = \"doris_view\"\n\n\
+         [environments.prod]\nvirtual_strategy = \"doris_view\"\n"
+    );
+    let catalog_toml = r#"[[table]]
+name = "prod_ml.lakehouse.bronze.orders_raw"
+storage = "iceberg"
+upstream_version = "snap_init_001"
+tags = "tier:bronze"
+columns = "order_id:BIGINT:not_null, customer_id:BIGINT:not_null, country_code:STRING:not_null, net_revenue:DECIMAL(18,2), item_count:INT"
+"#;
+    let macro_sql = "MACRO safe_div(num, den) AS\n  CASE WHEN @den = 0 OR @den IS NULL THEN NULL ELSE @num / @den END;\n";
+    let seed_csv = "code,country_name\nUS,United States\nCA,Canada\nGB,United Kingdom\n";
+    let seed_sql = r#"MODEL (
+  name lakehouse.raw.country_codes,
+  kind SEED,
+  path 'seeds/country_codes.csv',
+  storage DORIS (
+    key DUPLICATE (code),
+    distributed_by HASH(code) BUCKETS 4
+  )
+);
+"#;
+    let model_sql = r#"MODEL (
+  name lakehouse.gold.orders,
+  kind FULL,
+  storage DORIS (
+    key DUPLICATE (order_id),
+    distributed_by HASH(order_id) BUCKETS 8
+  )
+);
+
+SELECT
+  o.order_id,
+  o.customer_id,
+  c.country_name,
+  @safe_div(o.net_revenue, o.item_count) AS avg_item_price
+FROM lakehouse.bronze.orders_raw AS o
+JOIN lakehouse.raw.country_codes AS c
+  ON o.country_code = c.code;
+"#;
+
+    let files = [
+        (toml_path, karst_toml),
+        (root.join("catalog.toml"), catalog_toml.to_string()),
+        (root.join("macros/common.sql"), macro_sql.to_string()),
+        (root.join("seeds/country_codes.csv"), seed_csv.to_string()),
+        (root.join("models/country_codes.sql"), seed_sql.to_string()),
+        (root.join("models/orders.sql"), model_sql.to_string()),
+    ];
+    for (path, content) in files {
+        if let Err(e) = fs::write(&path, content) {
+            eprintln!("error writing `{}`: {e}", path.display());
+            process::exit(1);
+        }
+    }
+
+    println!(
+        "Initialized karst project `{proj_name}` at {}",
+        root.display()
+    );
+}
+
+fn cmd_dag(root: &Path, flags: &[String]) {
+    let mut dot_output = false;
+    let mut json_output = false;
+    for flag in flags {
+        match flag.as_str() {
+            "--dot" => dot_output = true,
+            "--json" => json_output = true,
+            other => {
+                eprintln!("error: unknown flag `{other}`");
+                process::exit(2);
+            }
+        }
+    }
+
     let project = match load_project(root) {
         Ok(p) => p,
         Err(errs) => {
@@ -920,20 +1027,26 @@ fn cmd_dag(root: &Path) {
         eprintln!("validation error: {e}");
     }
 
-    println!(
-        "Project `{}` ({} model(s), {} macro(s)):",
-        project.config.project_name,
-        project.models.len(),
-        project.macros.len()
-    );
-    for (idx, name) in dag.topo_order.iter().enumerate() {
-        let node = &dag.nodes[name];
-        println!("  {}. {}", idx + 1, name.display_fqn());
-        for up in &node.upstream_models {
-            println!("      <- model: {}", up.display_fqn());
-        }
-        for ext in &node.external_sources {
-            println!("      <- external: {}", ext.display_fqn());
+    if dot_output {
+        print!("{}", dag.to_dot(&project));
+    } else if json_output {
+        println!("{}", dag.to_json());
+    } else {
+        println!(
+            "Project `{}` ({} model(s), {} macro(s)):",
+            project.config.project_name,
+            project.models.len(),
+            project.macros.len()
+        );
+        for (idx, name) in dag.topo_order.iter().enumerate() {
+            let node = &dag.nodes[name];
+            println!("  {}. {}", idx + 1, name.display_fqn());
+            for up in &node.upstream_models {
+                println!("      <- model: {}", up.display_fqn());
+            }
+            for ext in &node.external_sources {
+                println!("      <- external: {}", ext.display_fqn());
+            }
         }
     }
 
