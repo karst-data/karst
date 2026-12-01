@@ -30,6 +30,7 @@ dependencies = [
  "karst-semantics",
  "karst-state",
  "karst-syntax",
+ "karst-wasm",
 ]
 
 [[package]]
@@ -78,3 +79,12 @@ dependencies = [
 [[package]]
 name = "karst-syntax"
 version = "0.1.0"
+
+[[package]]
+name = "karst-wasm"
+version = "0.1.0"
+dependencies = [
+ "karst-catalog-gravitino",
+ "karst-core",
+ "karst-syntax",
+]

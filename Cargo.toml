@@ -9,6 +9,7 @@ members = [
   "crates/karst-adapter-doris",
   "crates/karst-exec",
   "crates/karst-dialects",
+  "crates/karst-wasm",
   "crates/karst-cli",
 ]
 

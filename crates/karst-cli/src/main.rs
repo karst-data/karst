@@ -31,6 +31,7 @@ use karst_syntax::ast::{
     Expr, FileItem, Hint, ModelDef, Query, SetExpr, Statement, StorageSpec, TableWithJoins,
 };
 use karst_syntax::{format_sql, normalize_file, parse_file, Diagnostic, Severity};
+use karst_wasm::{build_static_abi_v1_plugin, MacroRequest, WasmPlugin, ABI_VERSION, DEFAULT_FUEL};
 
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -50,6 +51,10 @@ fn main() {
     }
     if subcmd == "exec-step" {
         cmd_exec_step(&args[1..]);
+        return;
+    }
+    if subcmd == "plugin" {
+        cmd_plugin(&args[1..]);
         return;
     }
 
@@ -141,8 +146,221 @@ fn print_usage() {
            karst test         <project_dir> [--test <name>] [--render-only | --doris-host <h> ...]\n  \
            karst export-steps <project_dir> [--env <env>] [--workflow-id <id>] [--cutoff <ts>] [--task-queue <q>]\n  \
            karst exec-step    --payload <json_file> [--state <db>] [--dry-run | --doris-host <h> ...]\n  \
-           karst transpile    <file> --from <spark|hive|postgres|trino|doris> [--explain] [--out <file>]"
+           karst transpile    <file> --from <spark|hive|postgres|trino|doris> [--explain] [--out <file>]\n  \
+           karst plugin       <inspect|lint|eval-macro|init-sample> [options]"
     );
+}
+
+fn cmd_plugin(args: &[String]) {
+    let Some(action) = args.first().map(String::as_str) else {
+        eprintln!("error: `plugin` requires an action: inspect | lint | eval-macro | init-sample");
+        process::exit(2);
+    };
+
+    match action {
+        "init-sample" => {
+            let mut out_path: Option<String> = None;
+            let mut i = 1usize;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--out" => {
+                        out_path = args.get(i + 1).cloned();
+                        i += 2;
+                    }
+                    other => {
+                        eprintln!("error: unknown flag `{other}`");
+                        process::exit(2);
+                    }
+                }
+            }
+            let Some(out) = out_path else {
+                eprintln!("error: `plugin init-sample` requires `--out <file.wasm>`");
+                process::exit(2);
+            };
+            let bytes = build_static_abi_v1_plugin(
+                ABI_VERSION,
+                Some(r#"{"sql_fragment": "COALESCE(amount, 0)"}"#),
+                None,
+                Some(
+                    r#"{"diagnostics":[{"severity":"warning","model":"orders_daily_mv","message":"sample WASM lint advisory"}]}"#,
+                ),
+            );
+            fs::write(&out, &bytes).unwrap_or_else(|e| {
+                eprintln!("error writing `{out}`: {e}");
+                process::exit(1);
+            });
+            println!(
+                "Wrote sample ABI v1 plugin ({} bytes) to {out}",
+                bytes.len()
+            );
+        }
+        "inspect" => {
+            let Some(wasm_path) = args.get(1) else {
+                eprintln!("error: `plugin inspect` requires `<file.wasm>`");
+                process::exit(2);
+            };
+            let plugin = WasmPlugin::from_file(Path::new(wasm_path)).unwrap_or_else(|e| {
+                eprintln!("plugin error: {e}");
+                process::exit(1);
+            });
+            let m = plugin.manifest();
+            println!(
+                "WASM Plugin `{wasm_path}`\n  abi_version: {}\n  sha256:      {}\n  hooks:       {}\n  memory:      {} page(s)",
+                m.abi_version,
+                m.sha256,
+                if m.hooks.is_empty() {
+                    "(none)".to_string()
+                } else {
+                    m.hooks.join(", ")
+                },
+                m.initial_memory_pages
+            );
+        }
+        "eval-macro" => {
+            let Some(wasm_path) = args.get(1) else {
+                eprintln!("error: `plugin eval-macro` requires `<file.wasm>`");
+                process::exit(2);
+            };
+            let mut macro_name: Option<String> = None;
+            let mut macro_args = Vec::new();
+            let mut env_name = "dev".to_string();
+            let mut fuel = DEFAULT_FUEL;
+            let mut i = 2usize;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--macro" => {
+                        macro_name = args.get(i + 1).cloned();
+                        i += 2;
+                    }
+                    "--arg" => {
+                        if let Some(v) = args.get(i + 1) {
+                            macro_args.push(v.clone());
+                        }
+                        i += 2;
+                    }
+                    "--env" => {
+                        if let Some(v) = args.get(i + 1) {
+                            env_name = v.clone();
+                        }
+                        i += 2;
+                    }
+                    "--fuel" => {
+                        if let Some(v) = args.get(i + 1).and_then(|s| s.parse().ok()) {
+                            fuel = v;
+                        }
+                        i += 2;
+                    }
+                    other => {
+                        eprintln!("error: unknown flag `{other}`");
+                        process::exit(2);
+                    }
+                }
+            }
+            let Some(name) = macro_name else {
+                eprintln!("error: `plugin eval-macro` requires `--macro <name>`");
+                process::exit(2);
+            };
+            let plugin = WasmPlugin::from_file(Path::new(wasm_path)).unwrap_or_else(|e| {
+                eprintln!("plugin error: {e}");
+                process::exit(1);
+            });
+            let resp = plugin
+                .eval_macro(
+                    &MacroRequest {
+                        macro_name: name,
+                        args: macro_args,
+                        env: env_name,
+                    },
+                    fuel,
+                )
+                .unwrap_or_else(|e| {
+                    eprintln!("eval-macro error: {e}");
+                    process::exit(1);
+                });
+            println!("{}", resp.sql_fragment);
+        }
+        "lint" => {
+            let Some(proj_dir) = args.get(1) else {
+                eprintln!("error: `plugin lint` requires `<project_dir>`");
+                process::exit(2);
+            };
+            let mut wasm_path: Option<String> = None;
+            let mut env_name: Option<String> = None;
+            let mut fuel = DEFAULT_FUEL;
+            let mut i = 2usize;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--wasm" => {
+                        wasm_path = args.get(i + 1).cloned();
+                        i += 2;
+                    }
+                    "--env" => {
+                        env_name = args.get(i + 1).cloned();
+                        i += 2;
+                    }
+                    "--fuel" => {
+                        if let Some(v) = args.get(i + 1).and_then(|s| s.parse().ok()) {
+                            fuel = v;
+                        }
+                        i += 2;
+                    }
+                    other => {
+                        eprintln!("error: unknown flag `{other}`");
+                        process::exit(2);
+                    }
+                }
+            }
+            let Some(wasm) = wasm_path else {
+                eprintln!("error: `plugin lint` requires `--wasm <file.wasm>`");
+                process::exit(2);
+            };
+            let project = load_project(Path::new(proj_dir)).unwrap_or_else(|errs| {
+                for e in errs {
+                    eprintln!("{e}");
+                }
+                process::exit(1);
+            });
+            let env = env_name.unwrap_or_else(|| project.config.default_env.clone());
+            let ctx = MacroContext::default_for_env(&env, "");
+            let plan = build_dry_run_plan(&project, &env, &ctx).unwrap_or_else(|errs| {
+                for e in errs {
+                    eprintln!("plan error: {e}");
+                }
+                process::exit(1);
+            });
+            let plugin = WasmPlugin::from_file(Path::new(&wasm)).unwrap_or_else(|e| {
+                eprintln!("plugin error: {e}");
+                process::exit(1);
+            });
+            let resp = plugin.lint_plan(&plan, fuel).unwrap_or_else(|e| {
+                eprintln!("lint error: {e}");
+                process::exit(1);
+            });
+            let mut has_error = false;
+            if resp.diagnostics.is_empty() {
+                println!("WASM lint `{wasm}`: 0 diagnostic(s)");
+            } else {
+                for d in &resp.diagnostics {
+                    if d.severity.eq_ignore_ascii_case("error") {
+                        has_error = true;
+                    }
+                    println!(
+                        "[{}] {}: {}",
+                        d.severity.to_uppercase(),
+                        d.model.as_deref().unwrap_or("<plan>"),
+                        d.message
+                    );
+                }
+            }
+            if has_error {
+                process::exit(1);
+            }
+        }
+        other => {
+            eprintln!("error: unknown `plugin` action `{other}`");
+            process::exit(2);
+        }
+    }
 }
 
 fn cmd_transpile(_path: &str, source: &str, flags: &[String]) {
