@@ -66,3 +66,10 @@ cargo run -q -p karst-cli -- exec-step --payload step.json --dry-run
 cargo run -q -p karst-cli -- cancel-step --connection-id 42 --dry-run
 cargo run -q -p karst-cli -- lsp
 ```
+
+### Local Backing Services (`docker-compose.yml`)
+
+```sh
+docker compose up -d
+karst apply examples/lakehouse --state postgres://karst:karst@127.0.0.1:5432/karst --dry-run
+```

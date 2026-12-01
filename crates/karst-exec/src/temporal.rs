@@ -254,6 +254,35 @@ pub fn extract_temporal_step_requests(
                     snapshot_id: pm.map(|p| p.fingerprints.snapshot_id.clone()),
                 });
             }
+            PlanStep::AlterPhysicalTable {
+                model,
+                physical_table,
+                ..
+            } => {
+                let pm = planned_by_name.get(model.as_str()).copied();
+                let cg = pm.and_then(|p| p.compute_group.clone());
+                out.push(TemporalStepRequest {
+                    plan_id: plan.plan_id.clone(),
+                    workflow_id: workflow_id.to_string(),
+                    env_name: plan.env.clone(),
+                    expected_env_epoch,
+                    step_id,
+                    step_kind: "AlterPhysicalTable".to_string(),
+                    model: model.clone(),
+                    doris_profile: doris_profile.map(str::to_string),
+                    compute_group: cg.clone(),
+                    task_queue: task_queue_for_step(base_task_queue, cg.as_deref()),
+                    write_semantics: "ddl".to_string(),
+                    retry_safe: true,
+                    sql,
+                    physical_table: Some(physical_table.clone()),
+                    audit_expr: None,
+                    tier: Some("primary".to_string()),
+                    start_ts: None,
+                    end_ts: None,
+                    snapshot_id: pm.map(|p| p.fingerprints.snapshot_id.clone()),
+                });
+            }
             PlanStep::RunFullRefresh(s) => {
                 let pm = planned_by_name.get(s.model.as_str()).copied();
                 let cg = s

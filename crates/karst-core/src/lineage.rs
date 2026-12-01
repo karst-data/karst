@@ -3,14 +3,15 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use karst_semantics::{
-    bind_query, validate_type_for_storage, BindContext, BoundColumn, CanonicalTableRef,
-    CatalogProvider, ColumnMeta, DataType, InMemoryCatalog, StorageKind, StorageTarget, TableMeta,
-    TransformKind,
+    bind_query, parse_data_type, validate_type_for_storage, BindContext, BoundColumn,
+    CanonicalTableRef, CatalogProvider, ColumnMeta, DataType, InMemoryCatalog, StorageKind,
+    StorageTarget, TableMeta, TransformKind,
 };
-use karst_syntax::ast::{Query, StorageSpec};
+use karst_syntax::ast::{ModelKind, Query, StorageSpec};
 
 use crate::dag::ProjectDag;
 use crate::loader::LoadedProject;
+use crate::seed::{parse_csv_seed, resolve_seed_path};
 
 #[derive(Debug, Clone)]
 pub struct ModelLineage {
@@ -66,6 +67,24 @@ pub fn build_project_lineage(
             Some(q) => {
                 let bound = bind_query(q, &catalog, &bind_ctx);
                 (bound.columns, Some(bound.expanded_query), bound.warnings)
+            }
+            None if matches!(model.def.header.kind, ModelKind::Seed) => {
+                let seed_cols = resolve_seed_path(&project.root, model)
+                    .and_then(|p| parse_csv_seed(&p).ok())
+                    .map(|seed| {
+                        seed.columns
+                            .into_iter()
+                            .map(|c| BoundColumn {
+                                name: c.name,
+                                data_type: c.data_type.as_deref().and_then(parse_data_type),
+                                nullable: c.nullable,
+                                origins: Vec::new(),
+                                transform: TransformKind::Direct,
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                (seed_cols, None, Vec::new())
             }
             None => (Vec::new(), None, Vec::new()),
         };

@@ -103,6 +103,13 @@ pub enum PlanStep {
         physical_table: String,
         depends_on: Vec<String>,
     },
+    AlterPhysicalTable {
+        step_id: String,
+        model: String,
+        physical_table: String,
+        alter_sql: String,
+        depends_on: Vec<String>,
+    },
     RunFullRefresh(Box<FullRefreshStep>),
     RunIntervalBatch(Box<IntervalBatchStep>),
     OffloadHotToCold {
@@ -154,6 +161,7 @@ pub enum PlanStep {
 pub struct PlanOptions {
     pub view_cutoffs: BTreeMap<String, String>,
     pub evict_hot_before: Option<String>,
+    pub online_alters: BTreeMap<String, Vec<String>>,
 }
 
 impl PlanStep {
@@ -161,6 +169,7 @@ impl PlanStep {
     pub fn step_id(&self) -> &str {
         match self {
             Self::CreatePhysicalTable { step_id, .. }
+            | Self::AlterPhysicalTable { step_id, .. }
             | Self::OffloadHotToCold { step_id, .. }
             | Self::RefreshMaterializedView { step_id, .. }
             | Self::RunAudit { step_id, .. }
@@ -457,6 +466,23 @@ pub fn build_dry_run_plan_with_options(
             }
         } else {
             model_exec_deps.extend(upstream_deps);
+        }
+        if let Some(alters) = options.online_alters.get(&model_fqn) {
+            let primary_tbl = physical_targets
+                .first()
+                .map(|p| p.table_fqn.clone())
+                .unwrap_or_else(|| model_fqn.clone());
+            for alter_sql in alters {
+                let alter_id = next_step_id("alter");
+                steps.push(PlanStep::AlterPhysicalTable {
+                    step_id: alter_id.clone(),
+                    model: model_fqn.clone(),
+                    physical_table: primary_tbl.clone(),
+                    alter_sql: alter_sql.clone(),
+                    depends_on: std::mem::take(&mut model_exec_deps),
+                });
+                model_exec_deps.push(alter_id);
+            }
         }
 
         let sql_text = expanded_sql.clone().unwrap_or_default();
@@ -938,6 +964,13 @@ fn describe_step(step: &PlanStep) -> String {
             physical_table,
             ..
         } => format!("{step_id}: CREATE {storage_kind} [{tier}] {physical_table} (for {model})"),
+        PlanStep::AlterPhysicalTable {
+            step_id,
+            model,
+            physical_table,
+            alter_sql,
+            ..
+        } => format!("{step_id}: ALTER {model} ({physical_table}) :: {alter_sql}"),
         PlanStep::RunFullRefresh(s) => {
             format!(
                 "{}: FULL_REFRESH {} -> {} ({})",
@@ -1099,6 +1132,23 @@ fn write_step_json(step: &PlanStep, out: &mut String) {
                 json_escape(tier),
                 json_escape(storage_kind),
                 json_escape(physical_table),
+                json_str_array(depends_on)
+            );
+        }
+        PlanStep::AlterPhysicalTable {
+            step_id,
+            model,
+            physical_table,
+            alter_sql,
+            depends_on,
+        } => {
+            let _ = write!(
+                out,
+                "\"step_id\": \"{}\", \"type\": \"AlterPhysicalTable\", \"model\": \"{}\", \"physical_table\": \"{}\", \"alter_sql\": \"{}\", \"depends_on\": {}",
+                json_escape(step_id),
+                json_escape(model),
+                json_escape(physical_table),
+                json_escape(alter_sql),
                 json_str_array(depends_on)
             );
         }

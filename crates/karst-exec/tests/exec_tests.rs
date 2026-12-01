@@ -310,8 +310,8 @@ fn evict_hot_partitions_enforces_watermark_invariant_in_local_and_temporal() {
     ctx.end_ts = "2026-10-31 00:00:00".to_string();
 
     let mut opts = karst_core::PlanOptions {
-        view_cutoffs: Default::default(),
         evict_hot_before: Some("2026-10-31 00:00:00".to_string()),
+        ..karst_core::PlanOptions::default()
     };
     opts.view_cutoffs.insert(
         "prod_ml.lakehouse.analytics.events".to_string(),

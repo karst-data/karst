@@ -58,6 +58,24 @@ pub fn render_plan_sql(
                     sql,
                 });
             }
+            PlanStep::AlterPhysicalTable {
+                step_id,
+                model,
+                alter_sql,
+                ..
+            } => {
+                let trimmed = alter_sql.trim();
+                let sql = if trimmed.ends_with(';') {
+                    trimmed.to_string()
+                } else {
+                    format!("{trimmed};")
+                };
+                out.push(RenderedStepSql {
+                    step_id: step_id.clone(),
+                    model: model.clone(),
+                    sql,
+                });
+            }
             PlanStep::RunFullRefresh(s) => {
                 let loaded = model_def_by_fqn.get(&s.model).copied();
                 let planned = planned_by_name.get(s.model.as_str()).copied();

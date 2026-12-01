@@ -800,3 +800,139 @@ fn project_dag_renders_graphviz_dot_and_json() {
     assert!(json.contains("\"upstream_models\":"));
     assert!(json.contains("\"external_sources\":"));
 }
+
+#[test]
+fn seed_schema_propagates_types_and_lineage_to_downstream_models() {
+    let tmp = std::env::temp_dir().join(format!("karst_seed_lin_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(tmp.join("seeds")).unwrap();
+    std::fs::write(
+        tmp.join("seeds/tiers.csv"),
+        "tier_id,multiplier\ngold,1.5\n",
+    )
+    .unwrap();
+
+    let mut seed_model = make_loaded_model(
+        r#"
+MODEL (
+  name lakehouse.raw.tiers,
+  kind SEED,
+  path 'seeds/tiers.csv',
+  storage DORIS (key DUPLICATE (tier_id), distributed_by HASH(tier_id) BUCKETS 4)
+);
+"#,
+        Some("lakehouse"),
+    );
+    seed_model.path = tmp.join("models/tiers.sql");
+
+    let downstream = make_loaded_model(
+        r#"
+MODEL (
+  name lakehouse.gold.tier_weights,
+  kind FULL,
+  storage DORIS (key DUPLICATE (tier_id), distributed_by HASH(tier_id) BUCKETS 4)
+);
+SELECT * FROM lakehouse.raw.tiers;
+"#,
+        Some("lakehouse"),
+    );
+
+    let config = ProjectConfig {
+        default_metalake: Some("ml".to_string()),
+        default_catalog: Some("lakehouse".to_string()),
+        ..ProjectConfig::default()
+    };
+    let project = LoadedProject {
+        root: tmp.clone(),
+        config,
+        catalog: CatalogSnapshot::default(),
+        macros: MacroRegistry::default(),
+        models: vec![seed_model, downstream],
+        audits: Vec::new(),
+    };
+
+    let ctx = MacroContext::default_for_env("prod", "");
+    let plan = build_dry_run_plan(&project, "prod", &ctx).expect("downstream seed plan succeeds");
+    let gold = plan
+        .models
+        .iter()
+        .find(|m| m.name == "ml.lakehouse.gold.tier_weights")
+        .unwrap();
+    assert!(gold.expanded_sql.as_deref().unwrap().contains("tier_id"));
+    assert!(gold.expanded_sql.as_deref().unwrap().contains("multiplier"));
+    assert_eq!(gold.output_columns.len(), 2);
+    assert_eq!(gold.output_columns[0].data_type.as_deref(), Some("STRING"));
+    assert_eq!(gold.output_columns[1].data_type.as_deref(), Some("DOUBLE"));
+
+    let dag = build_dag(&project).unwrap();
+    let lineage = build_project_lineage(&project, &dag, &BTreeMap::new());
+    let gold_ref = CanonicalTableRef {
+        metalake: Some("ml".to_string()),
+        catalog: Some("lakehouse".to_string()),
+        schema: Some("gold".to_string()),
+        table: "tier_weights".to_string(),
+    };
+    let hops = trace_column_lineage(&lineage, &gold_ref, "multiplier");
+    assert_eq!(hops.len(), 1);
+    assert_eq!(hops[0].from_table.display_fqn(), "ml.lakehouse.raw.tiers");
+    assert_eq!(hops[0].from_column, "multiplier");
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn online_alters_emit_alter_physical_table_step_before_refresh() {
+    let model = make_loaded_model(
+        r#"
+MODEL (
+  name lakehouse.gold.summary,
+  kind FULL,
+  storage DORIS (key DUPLICATE (id), distributed_by HASH(id) BUCKETS 4)
+);
+SELECT CAST(1 AS BIGINT) AS id;
+"#,
+        Some("lakehouse"),
+    );
+    let fqn = model.canonical_name.display_fqn();
+    let project = LoadedProject {
+        root: PathBuf::from("."),
+        config: ProjectConfig::default(),
+        catalog: CatalogSnapshot::default(),
+        macros: MacroRegistry::default(),
+        models: vec![model],
+        audits: Vec::new(),
+    };
+
+    let mut opts = PlanOptions::default();
+    opts.online_alters.insert(
+        fqn.clone(),
+        vec!["ALTER TABLE ml.lakehouse.gold.summary ADD COLUMN extra STRING".to_string()],
+    );
+
+    let plan = build_dry_run_plan_with_options(
+        &project,
+        "dev",
+        &MacroContext::default_for_env("dev", ""),
+        None,
+        &opts,
+    )
+    .expect("plan with online alter builds");
+    let alter_pos = plan
+        .steps
+        .iter()
+        .position(|s| matches!(s, PlanStep::AlterPhysicalTable { .. }))
+        .expect("AlterPhysicalTable step emitted");
+    let refresh_pos = plan
+        .steps
+        .iter()
+        .position(|s| matches!(s, PlanStep::RunFullRefresh(_)))
+        .expect("RunFullRefresh step emitted");
+    assert!(alter_pos < refresh_pos);
+    assert!(plan.to_json().contains("\"type\": \"AlterPhysicalTable\""));
+
+    let rendered = render_plan_sql(&project, &plan, "");
+    assert!(rendered.iter().any(|r| {
+        r.step_id.starts_with("alter_")
+            && r.sql == "ALTER TABLE ml.lakehouse.gold.summary ADD COLUMN extra STRING;"
+    }));
+}

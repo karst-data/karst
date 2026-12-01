@@ -181,6 +181,7 @@ pub fn execute_plan_locally(
 
         match step {
             PlanStep::CreatePhysicalTable { model, .. }
+            | PlanStep::AlterPhysicalTable { model, .. }
             | PlanStep::RefreshMaterializedView { model, .. }
             | PlanStep::LoadSeed { model, .. } => {
                 let stmts = sql_by_step.get(&step_id).cloned().unwrap_or_default();
@@ -502,6 +503,7 @@ fn derive_virtual_view_name(env: &str, loaded: Option<&LoadedModel>, fallback: &
 const fn step_kind_name(step: &PlanStep) -> &'static str {
     match step {
         PlanStep::CreatePhysicalTable { .. } => "CreatePhysicalTable",
+        PlanStep::AlterPhysicalTable { .. } => "AlterPhysicalTable",
         PlanStep::RunFullRefresh(_) => "RunFullRefresh",
         PlanStep::RunIntervalBatch(_) => "RunIntervalBatch",
         PlanStep::OffloadHotToCold { .. } => "OffloadHotToCold",
@@ -516,6 +518,7 @@ const fn step_kind_name(step: &PlanStep) -> &'static str {
 fn step_model_name(step: &PlanStep) -> &str {
     match step {
         PlanStep::CreatePhysicalTable { model, .. }
+        | PlanStep::AlterPhysicalTable { model, .. }
         | PlanStep::OffloadHotToCold { model, .. }
         | PlanStep::RefreshMaterializedView { model, .. }
         | PlanStep::RunAudit { model, .. }
