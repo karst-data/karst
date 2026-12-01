@@ -1,0 +1,521 @@
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use karst_catalog_gravitino::{parse_json, JsonValue};
+use karst_lsp::protocol::read_lsp_message;
+
+static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(prefix: &str) -> Self {
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("{prefix}_{}_{}", std::process::id(), id));
+        fs::create_dir_all(&path).expect("create temp dir");
+        Self { path }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn karst_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_karst")
+}
+
+fn run_karst(args: &[&str]) -> Output {
+    Command::new(karst_bin())
+        .args(args)
+        .output()
+        .expect("spawn karst binary")
+}
+
+fn lakehouse_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/lakehouse")
+}
+
+fn stdout_str(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+fn stderr_str(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+fn frame_lsp(msg: &str) -> String {
+    format!("Content-Length: {}\r\n\r\n{}", msg.len(), msg)
+}
+
+#[test]
+fn cli_init_dag_plan_render_apply_status_gc_round_trip() {
+    let tmp = TempDir::new("karst_cli_e2e_init");
+    let proj_dir = tmp.path().join("demo_proj");
+    let state_db = tmp.path().join("state.db");
+
+    let proj = proj_dir.to_str().unwrap();
+    let db = state_db.to_str().unwrap();
+
+    // 1. init succeeds first time, refuses overwrite second time
+    let out = run_karst(&["init", proj]);
+    assert!(out.status.success(), "init stderr: {}", stderr_str(&out));
+    assert!(stdout_str(&out).contains("Initialized karst project"));
+
+    let out_again = run_karst(&["init", proj]);
+    assert!(
+        !out_again.status.success(),
+        "second init should refuse overwrite"
+    );
+
+    // 2. dag --dot and dag --json
+    let out = run_karst(&["dag", proj, "--dot"]);
+    assert!(
+        out.status.success(),
+        "dag --dot stderr: {}",
+        stderr_str(&out)
+    );
+    let dot = stdout_str(&out);
+    assert!(dot.contains("digraph"));
+    assert!(dot.contains("country_codes"));
+
+    let out = run_karst(&["dag", proj, "--json"]);
+    assert!(
+        out.status.success(),
+        "dag --json stderr: {}",
+        stderr_str(&out)
+    );
+    let dag_json = parse_json(&stdout_str(&out)).expect("valid dag JSON");
+    assert!(dag_json.get("topo_order").is_some());
+    assert!(dag_json.get("nodes").is_some());
+
+    // 3. plan (human summary) and plan --json
+    let out = run_karst(&["plan", proj]);
+    assert!(out.status.success(), "plan stderr: {}", stderr_str(&out));
+    let plan_txt = stdout_str(&out);
+    assert!(
+        plan_txt.contains("country_name"),
+        "expected seed column in plan summary:\n{plan_txt}"
+    );
+    assert!(
+        plan_txt.contains("LOAD_SEED"),
+        "expected LOAD_SEED step in plan summary:\n{plan_txt}"
+    );
+
+    let out = run_karst(&["plan", proj, "--json"]);
+    assert!(
+        out.status.success(),
+        "plan --json stderr: {}",
+        stderr_str(&out)
+    );
+    let plan_json = parse_json(&stdout_str(&out)).expect("valid plan JSON");
+    assert_eq!(
+        plan_json.get("env").and_then(JsonValue::as_str),
+        Some("dev")
+    );
+
+    // 4. render
+    let out = run_karst(&["render", proj]);
+    assert!(out.status.success(), "render stderr: {}", stderr_str(&out));
+    let rendered = stdout_str(&out);
+    assert!(rendered.contains("INSERT OVERWRITE"));
+    assert!(rendered.contains("United States"));
+
+    // 5. apply --dry-run populates SQLite state store
+    let out = run_karst(&["apply", proj, "--state", db, "--dry-run"]);
+    assert!(out.status.success(), "apply stderr: {}", stderr_str(&out));
+
+    // 6. status reflects epoch 1 and both models
+    let out = run_karst(&["status", "--state", db, "--env", "dev"]);
+    assert!(out.status.success(), "status stderr: {}", stderr_str(&out));
+    let status_txt = stdout_str(&out);
+    assert!(
+        status_txt.contains("Environment `dev` (epoch=1"),
+        "unexpected status output:\n{status_txt}"
+    );
+    assert!(status_txt.contains("country_codes"));
+    assert!(status_txt.contains("orders"));
+
+    // 7. plan against state shows no_change
+    let out = run_karst(&["plan", proj, "--state", db]);
+    assert!(
+        out.status.success(),
+        "plan --state stderr: {}",
+        stderr_str(&out)
+    );
+    let diff_txt = stdout_str(&out);
+    assert!(diff_txt.contains("State Diff vs `dev`"));
+    assert!(diff_txt.contains("no_change"));
+
+    // 8. gc --dry-run returns valid JSON with status=ok
+    let out = run_karst(&["gc", "--state", db, "--keep-recent", "1", "--dry-run"]);
+    assert!(out.status.success(), "gc stderr: {}", stderr_str(&out));
+    let gc_json = parse_json(&stdout_str(&out)).expect("valid gc JSON");
+    assert_eq!(
+        gc_json.get("status").and_then(JsonValue::as_str),
+        Some("ok")
+    );
+}
+
+#[test]
+fn cli_lakehouse_parse_fmt_deps_check_lineage_test_and_drift() {
+    let lh = lakehouse_dir();
+    let lh_str = lh.to_str().unwrap();
+    let silver_path = lh.join("models/silver_orders.sql");
+    let silver = silver_path.to_str().unwrap();
+
+    // 1. parse / fmt / deps / check on silver_orders.sql
+    let out = run_karst(&["parse", silver]);
+    assert!(out.status.success(), "parse stderr: {}", stderr_str(&out));
+    assert!(stdout_str(&out).contains("Parsed 1 item(s)"));
+
+    let out = run_karst(&["fmt", silver]);
+    assert!(out.status.success(), "fmt stderr: {}", stderr_str(&out));
+    let formatted = stdout_str(&out);
+    assert!(formatted.contains("MODEL ("));
+    assert!(formatted.contains("SELECT"));
+
+    let out = run_karst(&["deps", silver]);
+    assert!(out.status.success(), "deps stderr: {}", stderr_str(&out));
+    assert!(stdout_str(&out).contains("orders_raw"));
+
+    let out = run_karst(&["check", silver]);
+    assert!(out.status.success(), "check stderr: {}", stderr_str(&out));
+    let check_txt = stdout_str(&out);
+    assert!(check_txt.contains("ok:"));
+    assert!(check_txt.contains("normalized_hash_preview"));
+
+    // 2. lineage across lakehouse project
+    let out = run_karst(&["lineage", lh_str, "orders_daily_mv.total_avg_price"]);
+    assert!(out.status.success(), "lineage stderr: {}", stderr_str(&out));
+    let lin_txt = stdout_str(&out);
+    assert!(lin_txt.contains("Lineage for"));
+    assert!(lin_txt.contains("total_avg_price"));
+    assert!(lin_txt.contains("net_revenue"));
+
+    // 3. test --render-only
+    let out = run_karst(&["test", lh_str, "--render-only"]);
+    assert!(out.status.success(), "test stderr: {}", stderr_str(&out));
+    assert!(stdout_str(&out).contains("-- TEST:"));
+
+    // 4. drift detection (NO_DRIFT, ONLINE_ALTER, IMMUTABLE_REBUILD)
+    let tmp = TempDir::new("karst_cli_e2e_drift");
+    let proj_dir = tmp.path().join("drift_proj");
+    let proj = proj_dir.to_str().unwrap();
+    let out = run_karst(&["init", proj]);
+    assert!(out.status.success(), "init stderr: {}", stderr_str(&out));
+
+    // Add a standalone indexed model so missing index exercises ONLINE_ALTER cleanly.
+    fs::write(
+        proj_dir.join("models/indexed_events.sql"),
+        r#"MODEL (
+  name lakehouse.raw.indexed_events,
+  kind FULL,
+  storage DORIS (
+    key DUPLICATE (event_id),
+    distributed_by HASH(event_id) BUCKETS 4,
+    indexes (INDEX idx_kind (event_kind) USING INVERTED)
+  )
+);
+
+SELECT order_id AS event_id, country_code AS event_kind
+FROM lakehouse.bronze.orders_raw;
+"#,
+    )
+    .expect("write indexed_events model");
+
+    let ddl_match = tmp.path().join("ddl_match.sql");
+    fs::write(
+        &ddl_match,
+        "CREATE TABLE prod_ml.lakehouse.raw.country_codes (\n\
+           code STRING,\n\
+           country_name STRING\n\
+         )\n\
+         DUPLICATE KEY(code)\n\
+         DISTRIBUTED BY HASH(code) BUCKETS 4;\n",
+    )
+    .unwrap();
+    let out = run_karst(&[
+        "drift",
+        proj,
+        "--model",
+        "country_codes",
+        "--live-ddl",
+        ddl_match.to_str().unwrap(),
+    ]);
+    assert!(
+        out.status.success(),
+        "drift NO_DRIFT stderr: {}",
+        stderr_str(&out)
+    );
+    assert!(stdout_str(&out).contains("NO_DRIFT"));
+
+    let ddl_missing_idx = tmp.path().join("ddl_missing_idx.sql");
+    fs::write(
+        &ddl_missing_idx,
+        "CREATE TABLE prod_ml.lakehouse.raw.indexed_events (\n\
+           event_id BIGINT,\n\
+           event_kind STRING\n\
+         )\n\
+         DUPLICATE KEY(event_id)\n\
+         DISTRIBUTED BY HASH(event_id) BUCKETS 4;\n",
+    )
+    .unwrap();
+    let out = run_karst(&[
+        "drift",
+        proj,
+        "--model",
+        "indexed_events",
+        "--live-ddl",
+        ddl_missing_idx.to_str().unwrap(),
+    ]);
+    assert!(
+        out.status.success(),
+        "drift ONLINE_ALTER stderr: {}",
+        stderr_str(&out)
+    );
+    let alter_out = stdout_str(&out);
+    assert!(alter_out.contains("ONLINE_ALTER"));
+    assert!(alter_out.contains("ADD INDEX idx_kind"));
+
+    let ddl_buckets = tmp.path().join("ddl_buckets.sql");
+    fs::write(
+        &ddl_buckets,
+        "CREATE TABLE prod_ml.lakehouse.raw.country_codes (\n\
+           code STRING,\n\
+           country_name STRING\n\
+         )\n\
+         DUPLICATE KEY(code)\n\
+         DISTRIBUTED BY HASH(code) BUCKETS 16;\n",
+    )
+    .unwrap();
+    let out = run_karst(&[
+        "drift",
+        proj,
+        "--model",
+        "country_codes",
+        "--live-ddl",
+        ddl_buckets.to_str().unwrap(),
+    ]);
+    assert!(
+        !out.status.success(),
+        "drift IMMUTABLE_REBUILD should exit non-zero"
+    );
+    assert!(stdout_str(&out).contains("IMMUTABLE_REBUILD"));
+}
+
+#[test]
+fn cli_export_steps_exec_step_and_cancel_step() {
+    let lh = lakehouse_dir();
+    let lh_str = lh.to_str().unwrap();
+
+    let out = run_karst(&[
+        "export-steps",
+        lh_str,
+        "--workflow-id",
+        "wf-e2e",
+        "--task-queue",
+        "q-e2e",
+    ]);
+    assert!(
+        out.status.success(),
+        "export-steps stderr: {}",
+        stderr_str(&out)
+    );
+    let raw_steps = stdout_str(&out);
+    let parsed = parse_json(&raw_steps).expect("export-steps stdout must be valid JSON");
+    let JsonValue::Array(items) = parsed else {
+        panic!("expected JSON array from export-steps, got: {raw_steps}");
+    };
+    assert!(!items.is_empty(), "expected non-empty step array");
+
+    let first_obj_line = raw_steps
+        .lines()
+        .map(str::trim)
+        .find(|l| l.starts_with('{'))
+        .expect("at least one JSON object line")
+        .trim_end_matches(',');
+    assert!(first_obj_line.contains("\"wf-e2e\""));
+    assert!(first_obj_line.contains("\"q-e2e\""));
+
+    let tmp = TempDir::new("karst_cli_e2e_steps");
+    let payload_path = tmp.path().join("step.json");
+    fs::write(&payload_path, first_obj_line).unwrap();
+
+    let out = run_karst(&[
+        "exec-step",
+        "--payload",
+        payload_path.to_str().unwrap(),
+        "--dry-run",
+    ]);
+    assert!(
+        out.status.success(),
+        "exec-step stderr: {}",
+        stderr_str(&out)
+    );
+    let exec_json = parse_json(&stdout_str(&out)).expect("exec-step output must be valid JSON");
+    assert_eq!(
+        exec_json.get("status").and_then(JsonValue::as_str),
+        Some("ok")
+    );
+
+    let out = run_karst(&["cancel-step", "--connection-id", "42", "--dry-run"]);
+    assert!(
+        out.status.success(),
+        "cancel-step stderr: {}",
+        stderr_str(&out)
+    );
+    assert!(stdout_str(&out).contains("Cancelled query connection 42 (dry-run)"));
+}
+
+#[test]
+fn cli_transpile_and_wasm_plugin_pipeline() {
+    let tmp = TempDir::new("karst_cli_e2e_transpile_wasm");
+    let pg_sql = tmp.path().join("pg_query.sql");
+    fs::write(
+        &pg_sql,
+        "SELECT user_id::BIGINT, name FROM users WHERE name ILIKE '%abc%' AND DATE_TRUNC('day', created_at) >= '2026-01-01';\n",
+    )
+    .unwrap();
+
+    let out = run_karst(&[
+        "transpile",
+        pg_sql.to_str().unwrap(),
+        "--from",
+        "postgres",
+        "--explain",
+    ]);
+    assert!(
+        out.status.success(),
+        "transpile stderr: {}",
+        stderr_str(&out)
+    );
+    let transpiled = stdout_str(&out);
+    assert!(
+        transpiled.contains("CAST(") && transpiled.contains("AS BIGINT"),
+        "expected CAST rewrite in transpiled SQL:\n{transpiled}"
+    );
+    assert!(stderr_str(&out).contains("-- Rewrite notes"));
+
+    let wasm_path = tmp.path().join("sample.wasm");
+    let wasm = wasm_path.to_str().unwrap();
+
+    let out = run_karst(&["plugin", "init-sample", "--out", wasm]);
+    assert!(
+        out.status.success(),
+        "plugin init-sample stderr: {}",
+        stderr_str(&out)
+    );
+    assert!(fs::metadata(&wasm_path).unwrap().len() > 0);
+
+    let out = run_karst(&["plugin", "inspect", wasm]);
+    assert!(
+        out.status.success(),
+        "plugin inspect stderr: {}",
+        stderr_str(&out)
+    );
+    let inspect_txt = stdout_str(&out);
+    assert!(inspect_txt.contains("abi_version: 1"));
+    assert!(inspect_txt.contains("sha256:"));
+
+    let out = run_karst(&["plugin", "eval-macro", wasm, "--macro", "my_macro"]);
+    assert!(
+        out.status.success(),
+        "plugin eval-macro stderr: {}",
+        stderr_str(&out)
+    );
+    assert!(stdout_str(&out).contains("COALESCE(amount, 0)"));
+
+    let lh = lakehouse_dir();
+    let out = run_karst(&["plan", lh.to_str().unwrap(), "--plugin", wasm]);
+    assert!(
+        out.status.success(),
+        "plan --plugin stderr: {}",
+        stderr_str(&out)
+    );
+    assert!(stdout_str(&out).contains("[WARNING] orders_daily_mv: sample WASM lint advisory"));
+}
+
+#[test]
+fn cli_lsp_stdio_initialize_diagnostics_and_shutdown() {
+    let mut child = Command::new(karst_bin())
+        .arg("lsp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn karst lsp");
+
+    {
+        let mut stdin = child.stdin.take().expect("piped stdin");
+        let stream = [
+            frame_lsp(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{}}}"#),
+            frame_lsp(r#"{"jsonrpc":"2.0","method":"initialized","params":{}}"#),
+            frame_lsp(r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///tmp/e2e_lsp.sql","languageId":"sql","version":1,"text":"SELECT FROM;"}}}"#),
+            frame_lsp(r#"{"jsonrpc":"2.0","id":2,"method":"shutdown","params":null}"#),
+            frame_lsp(r#"{"jsonrpc":"2.0","method":"exit","params":null}"#),
+        ]
+        .concat();
+        stdin.write_all(stream.as_bytes()).expect("write lsp stdin");
+        stdin.flush().expect("flush lsp stdin");
+    }
+
+    let output = child.wait_with_output().expect("wait karst lsp");
+    assert!(
+        output.status.success(),
+        "karst lsp stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let mut reader = std::io::BufReader::new(std::io::Cursor::new(output.stdout));
+    let mut msgs = Vec::new();
+    while let Some(raw) = read_lsp_message(&mut reader).expect("read framed lsp response") {
+        msgs.push(parse_json(&raw).expect("parse lsp response json"));
+    }
+
+    let init_resp = msgs
+        .iter()
+        .find(|m| m.get("id").and_then(JsonValue::as_i64) == Some(1))
+        .expect("initialize response");
+    assert_eq!(
+        init_resp
+            .get("result")
+            .and_then(|r| r.get("capabilities"))
+            .and_then(|c| c.get("hoverProvider"))
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+
+    let diag_notif = msgs
+        .iter()
+        .find(|m| {
+            m.get("method").and_then(JsonValue::as_str) == Some("textDocument/publishDiagnostics")
+        })
+        .expect("publishDiagnostics notification");
+    let diags = diag_notif
+        .get("params")
+        .and_then(|p| p.get("diagnostics"))
+        .and_then(JsonValue::as_array)
+        .expect("diagnostics array");
+    assert!(
+        !diags.is_empty(),
+        "expected parse diagnostics for broken SQL"
+    );
+
+    assert!(
+        msgs.iter()
+            .any(|m| m.get("id").and_then(JsonValue::as_i64) == Some(2)),
+        "expected shutdown response with id=2"
+    );
+}
