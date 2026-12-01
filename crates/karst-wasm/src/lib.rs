@@ -7,7 +7,7 @@ pub mod vm;
 
 pub use abi::{
     GenerateRequest, GenerateResponse, GeneratedModel, LintDiagnostic, LintResponse, MacroRequest,
-    MacroResponse, PluginManifest, WasmPlugin, ABI_VERSION, DEFAULT_FUEL,
+    MacroResponse, PluginManifest, WasmPlugin, WasmPluginSet, ABI_VERSION, DEFAULT_FUEL,
 };
 pub use builder::{
     build_infinite_loop_plugin, build_static_abi_v1_plugin, build_substr_lint_plugin,

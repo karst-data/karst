@@ -3,12 +3,26 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use karst_syntax::ast::{
-    BinaryOperator, Cte, Expr, Join, JoinConstraint, LateralView, MacroDef, OrderByExpr, Query,
-    Select, SelectItem, SetExpr, TableFactor, TableWithJoins, TimeTravel, UnaryOperator,
-    WindowSpec,
+    BinaryOperator, Cte, Expr, FileItem, Join, JoinConstraint, LateralView, MacroDef, OrderByExpr,
+    Query, Select, SelectItem, SetExpr, Statement, TableFactor, TableWithJoins, TimeTravel,
+    UnaryOperator, WindowSpec,
 };
+use karst_syntax::token::TriviaStore;
+use karst_syntax::{format_file, parse_query, Severity, Span};
 
 const MAX_MACRO_DEPTH: usize = 16;
+
+/// Host hook allowing Tier-2 plugins (e.g. `karst-wasm`) to evaluate `@macro(...)` calls.
+pub trait ExternalMacroEvaluator {
+    /// Evaluate an external/plugin `@macro(...)`.
+    /// Returns `Ok(Some((sql_fragment, plugin_sha256)))` if handled, `Ok(None)` if unknown.
+    fn eval_macro(
+        &self,
+        macro_name: &str,
+        args: &[String],
+        env: &str,
+    ) -> Result<Option<(String, String)>, String>;
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MacroContext {
@@ -74,16 +88,36 @@ pub fn expand_query(
     registry: &MacroRegistry,
     ctx: &MacroContext,
 ) -> Result<(Query, Vec<String>), Vec<String>> {
+    let (q, used, _) = expand_query_with_plugins(query, registry, ctx, None)?;
+    Ok((q, used))
+}
+
+/// Result tuple of `expand_query_with_plugins`: expanded AST, invoked user macro names, and plugin hashes.
+pub type PluginMacroExpansion = (Query, Vec<String>, BTreeMap<String, String>);
+
+/// Expand all `@var`, Tier-1 `@macro(...)`, and Tier-2 plugin `@macro(...)` nodes inside `query`.
+pub fn expand_query_with_plugins(
+    query: &Query,
+    registry: &MacroRegistry,
+    ctx: &MacroContext,
+    plugin_eval: Option<&dyn ExternalMacroEvaluator>,
+) -> Result<PluginMacroExpansion, Vec<String>> {
     let mut expander = Expander {
         registry,
         ctx,
+        plugin_eval,
         used_macros: BTreeSet::new(),
+        used_plugin_hashes: BTreeMap::new(),
         errors: Vec::new(),
     };
     let bindings = BTreeMap::new();
     let expanded = expander.expand_query_inner(query, &bindings, 0);
     if expander.errors.is_empty() {
-        Ok((expanded, expander.used_macros.into_iter().collect()))
+        Ok((
+            expanded,
+            expander.used_macros.into_iter().collect(),
+            expander.used_plugin_hashes,
+        ))
     } else {
         Err(expander.errors)
     }
@@ -92,7 +126,9 @@ pub fn expand_query(
 struct Expander<'a> {
     registry: &'a MacroRegistry,
     ctx: &'a MacroContext,
+    plugin_eval: Option<&'a dyn ExternalMacroEvaluator>,
     used_macros: BTreeSet<String>,
+    used_plugin_hashes: BTreeMap<String, String>,
     errors: Vec<String>,
 }
 
@@ -339,6 +375,47 @@ impl Expander<'_> {
                 }
 
                 let Some(def) = self.registry.get(&macro_key) else {
+                    if let Some(eval) = self.plugin_eval {
+                        let expanded_args: Vec<String> = args
+                            .iter()
+                            .map(|a| format_expr_str(&self.expand_expr(a, bindings, depth + 1)))
+                            .collect();
+                        match eval.eval_macro(&name.value, &expanded_args, &self.ctx.env) {
+                            Ok(Some((sql_fragment, plugin_sha))) => {
+                                let parsed = parse_query(&format!("SELECT {sql_fragment}"));
+                                let has_err = parsed
+                                    .diagnostics
+                                    .iter()
+                                    .any(|d| d.severity == Severity::Error);
+                                if !has_err {
+                                    if let Some(q) = parsed.value {
+                                        if let SetExpr::Select(sel) = q.body {
+                                            if let Some(SelectItem::Expr {
+                                                expr: parsed_expr,
+                                                ..
+                                            }) = sel.projection.into_iter().next()
+                                            {
+                                                self.used_plugin_hashes
+                                                    .insert(macro_key, plugin_sha);
+                                                return parsed_expr;
+                                            }
+                                        }
+                                    }
+                                }
+                                self.errors.push(format!(
+                                    "plugin macro `@{}` produced invalid SQL fragment `{sql_fragment}`",
+                                    name.value
+                                ));
+                                return expr.clone();
+                            }
+                            Ok(None) => {}
+                            Err(err) => {
+                                self.errors
+                                    .push(format!("plugin macro `@{}` failed: {err}", name.value));
+                                return expr.clone();
+                            }
+                        }
+                    }
                     self.errors
                         .push(format!("undefined macro `@{}(...)`", name.value));
                     return expr.clone();
@@ -583,4 +660,38 @@ fn eval_const_eq(left: &Expr, right: &Expr) -> Option<bool> {
         (Expr::Null, Expr::Null) => Some(true),
         _ => None,
     }
+}
+
+fn format_expr_str(expr: &Expr) -> String {
+    let dummy_select = Select {
+        hints: Vec::new(),
+        distinct: false,
+        projection: vec![SelectItem::Expr {
+            expr: expr.clone(),
+            alias: None,
+        }],
+        from: Vec::new(),
+        where_clause: None,
+        group_by: Vec::new(),
+        having: None,
+        qualify: None,
+    };
+    let dummy_q = Query {
+        with: Vec::new(),
+        body: SetExpr::Select(Box::new(dummy_select)),
+        order_by: Vec::new(),
+        limit: None,
+        offset: None,
+        span: Span::default(),
+    };
+    let rendered = format_file(
+        &[FileItem::Statement(Statement::Query(Box::new(dummy_q)))],
+        &TriviaStore::default(),
+    );
+    rendered
+        .strip_prefix("SELECT\n  ")
+        .unwrap_or(&rendered)
+        .trim()
+        .trim_end_matches(';')
+        .to_string()
 }

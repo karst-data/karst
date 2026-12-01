@@ -11,10 +11,10 @@ use karst_syntax::format_file;
 use karst_syntax::token::TriviaStore;
 
 use crate::dag::{build_dag, validate_project};
-use crate::fingerprint::{compute_fingerprints, sha256_hex, ModelFingerprints};
+use crate::fingerprint::{compute_fingerprints_with_plugins, sha256_hex, ModelFingerprints};
 use crate::lineage::{build_project_lineage, validate_bound_output_types};
 use crate::loader::{LoadedModel, LoadedProject};
-use crate::macros::{expand_query, MacroContext};
+use crate::macros::{expand_query_with_plugins, ExternalMacroEvaluator, MacroContext};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WriteSemantics {
@@ -239,6 +239,16 @@ pub fn build_dry_run_plan(
     env: &str,
     base_ctx: &MacroContext,
 ) -> Result<ExecutionPlan, Vec<String>> {
+    build_dry_run_plan_with_plugins(project, env, base_ctx, None)
+}
+
+/// Build a dry-run `ExecutionPlan` with optional Tier-2 WASM plugin macro evaluation.
+pub fn build_dry_run_plan_with_plugins(
+    project: &LoadedProject,
+    env: &str,
+    base_ctx: &MacroContext,
+    plugin_eval: Option<&dyn ExternalMacroEvaluator>,
+) -> Result<ExecutionPlan, Vec<String>> {
     let dag = build_dag(project)?;
     let val_errors = validate_project(project);
     if !val_errors.is_empty() {
@@ -253,6 +263,8 @@ pub fn build_dry_run_plan(
 
     let mut macro_expanded_queries = BTreeMap::new();
     let mut used_macros_by_model: BTreeMap<CanonicalTableRef, Vec<String>> = BTreeMap::new();
+    let mut plugin_hashes_by_model: BTreeMap<CanonicalTableRef, BTreeMap<String, String>> =
+        BTreeMap::new();
     for name in &dag.topo_order {
         let model = model_by_name[name];
         let mut model_ctx = base_ctx.clone();
@@ -260,9 +272,11 @@ pub fn build_dry_run_plan(
         model_ctx.this_model = name.display_fqn();
 
         if let Some(q) = &model.def.query {
-            let (eq, used) = expand_query(q, &project.macros, &model_ctx)?;
+            let (eq, used, plugin_hashes) =
+                expand_query_with_plugins(q, &project.macros, &model_ctx, plugin_eval)?;
             macro_expanded_queries.insert(name.clone(), eq);
             used_macros_by_model.insert(name.clone(), used);
+            plugin_hashes_by_model.insert(name.clone(), plugin_hashes);
         }
     }
 
@@ -319,12 +333,15 @@ pub fn build_dry_run_plan(
             }
         }
 
-        let fingerprints = compute_fingerprints(
+        let empty_plugins = BTreeMap::new();
+        let plugin_hashes = plugin_hashes_by_model.get(name).unwrap_or(&empty_plugins);
+        let fingerprints = compute_fingerprints_with_plugins(
             model,
             expanded_query,
             used_macros,
             &project.macros,
             &upstream_hashes,
+            plugin_hashes,
         );
         data_hashes.insert(name.clone(), fingerprints.data_hash.clone());
 

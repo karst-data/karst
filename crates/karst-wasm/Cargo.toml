@@ -8,3 +8,6 @@ license.workspace = true
 karst-syntax = { path = "../karst-syntax" }
 karst-core = { path = "../karst-core" }
 karst-catalog-gravitino = { path = "../karst-catalog-gravitino" }
+
+[dev-dependencies]
+karst-semantics = { path = "../karst-semantics" }

@@ -1,9 +1,15 @@
 use std::path::PathBuf;
 
-use karst_core::{build_dry_run_plan, load_project, sha256_hex, MacroContext};
+use karst_core::{
+    build_dry_run_plan, build_dry_run_plan_with_plugins, load_project, sha256_hex, LoadedModel,
+    LoadedProject, MacroContext, MacroRegistry, ProjectConfig,
+};
+use karst_semantics::{CanonicalTableRef, CatalogSnapshot};
+use karst_syntax::ast::FileItem;
+use karst_syntax::parse_file;
 use karst_wasm::{
     build_infinite_loop_plugin, build_static_abi_v1_plugin, build_substr_lint_plugin,
-    GenerateRequest, MacroRequest, WasmError, WasmPlugin, ABI_VERSION, DEFAULT_FUEL,
+    GenerateRequest, MacroRequest, WasmError, WasmPlugin, WasmPluginSet, ABI_VERSION, DEFAULT_FUEL,
 };
 
 #[test]
@@ -136,5 +142,82 @@ fn rejects_wrong_abi_version_and_invalid_wasm_magic() {
             expected: 1,
             found: 2
         }
+    );
+}
+
+#[test]
+fn wasm_plugin_expands_macro_in_plan_and_invalidates_snapshot_hash() {
+    let model_sql = r#"
+MODEL (
+  name lakehouse.gold.metrics,
+  kind FULL
+);
+SELECT @custom_wasm_metric(10) AS metric_val;
+"#;
+    let parsed = parse_file(model_sql);
+    assert!(parsed.diagnostics.is_empty());
+    let FileItem::Model(def) = parsed.value.into_iter().next().unwrap() else {
+        panic!("expected Model");
+    };
+    let project = LoadedProject {
+        root: PathBuf::from("."),
+        config: ProjectConfig::default(),
+        catalog: CatalogSnapshot::default(),
+        macros: MacroRegistry::default(),
+        models: vec![LoadedModel {
+            path: PathBuf::from("models/metrics.sql"),
+            canonical_name: CanonicalTableRef {
+                metalake: None,
+                catalog: Some("lakehouse".to_string()),
+                schema: Some("gold".to_string()),
+                table: "metrics".to_string(),
+            },
+            def: *def,
+            source: model_sql.to_string(),
+        }],
+        audits: Vec::new(),
+    };
+
+    let p1 = WasmPlugin::from_bytes(build_static_abi_v1_plugin(
+        ABI_VERSION,
+        Some(r#"{"sql_fragment": "10 + 1"}"#),
+        None,
+        None,
+    ))
+    .unwrap();
+    let p2 = WasmPlugin::from_bytes(build_static_abi_v1_plugin(
+        ABI_VERSION,
+        Some(r#"{"sql_fragment": "10 + 2"}"#),
+        None,
+        None,
+    ))
+    .unwrap();
+
+    let ctx = MacroContext::default_for_env("dev", "");
+    let set1 = WasmPluginSet::new(vec![p1]);
+    let set2 = WasmPluginSet::new(vec![p2]);
+
+    let plan1 = build_dry_run_plan_with_plugins(&project, "dev", &ctx, Some(&set1))
+        .expect("plan1 with WASM macro succeeds");
+    let plan2 = build_dry_run_plan_with_plugins(&project, "dev", &ctx, Some(&set2))
+        .expect("plan2 with updated WASM macro succeeds");
+
+    assert!(plan1.models[0]
+        .expanded_sql
+        .as_deref()
+        .unwrap()
+        .contains("10 + 1"));
+    assert!(plan2.models[0]
+        .expanded_sql
+        .as_deref()
+        .unwrap()
+        .contains("10 + 2"));
+    assert_ne!(
+        plan1.models[0].fingerprints.data_hash,
+        plan2.models[0].fingerprints.data_hash
+    );
+    assert_ne!(
+        plan1.models[0].fingerprints.snapshot_id,
+        plan2.models[0].fingerprints.snapshot_id
     );
 }

@@ -86,5 +86,6 @@ version = "0.1.0"
 dependencies = [
  "karst-catalog-gravitino",
  "karst-core",
+ "karst-semantics",
  "karst-syntax",
 ]

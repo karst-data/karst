@@ -11,9 +11,9 @@ use karst_adapter_doris::{
 };
 use karst_catalog_gravitino::{GravitinoClient, HttpAuth};
 use karst_core::{
-    build_dag, build_dry_run_plan, build_project_lineage, expand_query, load_project,
-    render_catalog_toml, render_plan_sql, trace_column_lineage, validate_project, MacroContext,
-    PlannedModel,
+    build_dag, build_dry_run_plan, build_dry_run_plan_with_plugins, build_project_lineage,
+    expand_query, load_project, render_catalog_toml, render_plan_sql, trace_column_lineage,
+    validate_project, ExternalMacroEvaluator, MacroContext, PlannedModel,
 };
 use karst_dialects::{transpile_sql, SourceDialect};
 use karst_exec::{
@@ -31,7 +31,9 @@ use karst_syntax::ast::{
     Expr, FileItem, Hint, ModelDef, Query, SetExpr, Statement, StorageSpec, TableWithJoins,
 };
 use karst_syntax::{format_sql, normalize_file, parse_file, Diagnostic, Severity};
-use karst_wasm::{build_static_abi_v1_plugin, MacroRequest, WasmPlugin, ABI_VERSION, DEFAULT_FUEL};
+use karst_wasm::{
+    build_static_abi_v1_plugin, MacroRequest, WasmPlugin, WasmPluginSet, ABI_VERSION, DEFAULT_FUEL,
+};
 
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -136,7 +138,7 @@ fn print_usage() {
            karst deps    <file>\n  \
            karst check   <file>\n  \
            karst dag     <project_dir>\n  \
-           karst plan    <project_dir> [--env <env>] [--state <db>] [--start <ts>] [--end <ts>] [--json]\n  \
+           karst plan    <project_dir> [--env <env>] [--state <db>] [--start <ts>] [--end <ts>] [--plugin <file.wasm>] [--json]\n  \
            karst apply   <project_dir> [--env <env>] --state <db> [--start <ts>] [--end <ts>] --dry-run\n  \
            karst status  --state <db> [--env <env>]\n  \
            karst lineage      <project_dir> <model>.<column>\n  \
@@ -905,6 +907,7 @@ fn cmd_plan(root: &Path, flags: &[String]) {
     let mut env_name = project.config.default_env.clone();
     let mut state_path: Option<String> = None;
     let mut json_output = false;
+    let mut plugin_paths: Vec<String> = Vec::new();
     let mut ctx = MacroContext::default_for_env(&env_name, "");
 
     let mut i = 0;
@@ -949,6 +952,15 @@ fn cmd_plan(root: &Path, flags: &[String]) {
                     process::exit(2);
                 }
             }
+            "--plugin" => {
+                if let Some(v) = flags.get(i + 1) {
+                    plugin_paths.push(v.clone());
+                    i += 2;
+                } else {
+                    eprintln!("error: `--plugin` requires a file path");
+                    process::exit(2);
+                }
+            }
             "--json" => {
                 json_output = true;
                 i += 1;
@@ -960,7 +972,24 @@ fn cmd_plan(root: &Path, flags: &[String]) {
         }
     }
 
-    match build_dry_run_plan(&project, &env_name, &ctx) {
+    let plugin_set = if plugin_paths.is_empty() {
+        None
+    } else {
+        let mut plugins = Vec::with_capacity(plugin_paths.len());
+        for path in &plugin_paths {
+            let plugin = WasmPlugin::from_file(Path::new(path)).unwrap_or_else(|e| {
+                eprintln!("plugin error ({path}): {e}");
+                process::exit(1);
+            });
+            plugins.push(plugin);
+        }
+        Some(WasmPluginSet::new(plugins))
+    };
+    let plugin_eval: Option<&dyn ExternalMacroEvaluator> = plugin_set
+        .as_ref()
+        .map(|s| s as &dyn ExternalMacroEvaluator);
+
+    match build_dry_run_plan_with_plugins(&project, &env_name, &ctx, plugin_eval) {
         Ok(plan) => {
             if json_output {
                 println!("{}", plan.to_json());
@@ -1032,6 +1061,32 @@ fn cmd_plan(root: &Path, flags: &[String]) {
                         };
                         println!("  - {} => {status}", m.name);
                     }
+                }
+            }
+            if let Some(set) = plugin_set {
+                let diagnostics = set.lint_all(&plan).unwrap_or_else(|e| {
+                    eprintln!("plugin lint error: {e}");
+                    process::exit(1);
+                });
+                let mut has_error = false;
+                for d in &diagnostics {
+                    let sev = d.severity.to_ascii_uppercase();
+                    if sev == "ERROR" {
+                        has_error = true;
+                    }
+                    let model = d
+                        .model
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("<plan>");
+                    if json_output {
+                        eprintln!("[{sev}] {model}: {}", d.message);
+                    } else {
+                        println!("[{sev}] {model}: {}", d.message);
+                    }
+                }
+                if has_error {
+                    process::exit(1);
                 }
             }
         }

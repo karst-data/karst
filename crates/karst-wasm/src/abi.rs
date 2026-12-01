@@ -5,7 +5,7 @@ use std::fs;
 use std::path::Path;
 
 use karst_catalog_gravitino::{parse_json, JsonValue};
-use karst_core::{sha256_hex, ExecutionPlan};
+use karst_core::{sha256_hex, ExecutionPlan, ExternalMacroEvaluator};
 use karst_syntax::{parse_file, parse_query, Severity};
 
 use crate::error::WasmError;
@@ -300,5 +300,101 @@ impl WasmPlugin {
         std::str::from_utf8(out_bytes)
             .map(str::to_string)
             .map_err(|_| WasmError::InvalidOutput("hook output is not valid UTF-8".into()))
+    }
+}
+
+impl ExternalMacroEvaluator for WasmPlugin {
+    fn eval_macro(
+        &self,
+        macro_name: &str,
+        args: &[String],
+        env: &str,
+    ) -> Result<Option<(String, String)>, String> {
+        if !matches!(
+            self.module.exports.get("eval_macro"),
+            Some((ExportKind::Func, _))
+        ) {
+            return Ok(None);
+        }
+        let resp = Self::eval_macro(
+            self,
+            &MacroRequest {
+                macro_name: macro_name.to_string(),
+                args: args.to_vec(),
+                env: env.to_string(),
+            },
+            DEFAULT_FUEL,
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(Some((resp.sql_fragment, self.sha256.clone())))
+    }
+}
+
+/// Collection of loaded Tier-2 WASM plugins acting as a single `ExternalMacroEvaluator` and plan linter.
+#[derive(Debug, Clone)]
+pub struct WasmPluginSet {
+    pub plugins: Vec<WasmPlugin>,
+    pub fuel: u64,
+}
+
+impl Default for WasmPluginSet {
+    fn default() -> Self {
+        Self {
+            plugins: Vec::new(),
+            fuel: DEFAULT_FUEL,
+        }
+    }
+}
+
+impl WasmPluginSet {
+    #[must_use]
+    pub fn new(plugins: Vec<WasmPlugin>) -> Self {
+        Self {
+            plugins,
+            fuel: DEFAULT_FUEL,
+        }
+    }
+
+    pub fn lint_all(&self, plan: &ExecutionPlan) -> Result<Vec<LintDiagnostic>, WasmError> {
+        let mut out = Vec::new();
+        for p in &self.plugins {
+            if matches!(
+                p.module.exports.get("lint_plan"),
+                Some((ExportKind::Func, _))
+            ) {
+                let mut res = p.lint_plan(plan, self.fuel)?;
+                out.append(&mut res.diagnostics);
+            }
+        }
+        Ok(out)
+    }
+}
+
+impl ExternalMacroEvaluator for WasmPluginSet {
+    fn eval_macro(
+        &self,
+        macro_name: &str,
+        args: &[String],
+        env: &str,
+    ) -> Result<Option<(String, String)>, String> {
+        for p in &self.plugins {
+            if matches!(
+                p.module.exports.get("eval_macro"),
+                Some((ExportKind::Func, _))
+            ) {
+                let resp = p
+                    .eval_macro(
+                        &MacroRequest {
+                            macro_name: macro_name.to_string(),
+                            args: args.to_vec(),
+                            env: env.to_string(),
+                        },
+                        self.fuel,
+                    )
+                    .map_err(|e| e.to_string())?;
+                return Ok(Some((resp.sql_fragment, p.sha256().to_string())));
+            }
+        }
+        Ok(None)
     }
 }

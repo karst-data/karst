@@ -348,6 +348,26 @@ pub fn compute_fingerprints(
     macros: &MacroRegistry,
     upstream_data_hashes: &BTreeMap<CanonicalTableRef, String>,
 ) -> ModelFingerprints {
+    compute_fingerprints_with_plugins(
+        model,
+        expanded_query,
+        used_macros,
+        macros,
+        upstream_data_hashes,
+        &BTreeMap::new(),
+    )
+}
+
+/// Compute content-addressed 3-way fingerprints including Tier-2 WASM plugin SHA-256 digests.
+#[must_use]
+pub fn compute_fingerprints_with_plugins(
+    model: &LoadedModel,
+    expanded_query: Option<&Query>,
+    used_macros: &[String],
+    macros: &MacroRegistry,
+    upstream_data_hashes: &BTreeMap<CanonicalTableRef, String>,
+    plugin_hashes: &BTreeMap<String, String>,
+) -> ModelFingerprints {
     // 1. data_hash: canonical name + normalized query (semantic hints only) + upstream data_hashes + used macros
     let mut data_buf = String::new();
     let _ = writeln!(data_buf, "model:{}", model.canonical_name.display_fqn());
@@ -364,6 +384,9 @@ pub fn compute_fingerprints(
             let norm = normalize_file(&[FileItem::Macro(Box::new(def.clone()))]);
             let _ = writeln!(data_buf, "macro:{norm}");
         }
+    }
+    for (macro_name, plugin_sha) in plugin_hashes {
+        let _ = writeln!(data_buf, "wasm_macro:{macro_name}={plugin_sha}");
     }
     let data_hash = sha256_hex(data_buf.as_bytes());
 

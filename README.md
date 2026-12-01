@@ -1,39 +1,63 @@
-# karst
+# Karst
 
-A Rust SQL compiler frontend and state-aware virtual-environment transformation engine built for **Apache Doris 4.x**, **Apache Gravitino**, and **Apache Iceberg**, orchestrated by **Temporal**.
+A pure-Rust (`edition = "2021"`, zero external crates.io dependencies) SQL compiler, dialect transpiler, and state-aware virtual-environment transformation engine for Apache Doris 4.x, Apache Gravitino, and Apache Iceberg, orchestrated with Temporal.
 
-## Workspace Layout
+## Workspace Architecture
 
-```text
-crates/
-├── karst-syntax      # Lexer (spans, trivia, /*+ ... */ hints), Doris 4.x + Iceberg + @macro parser, formatter
-├── karst-semantics   # 4-part catalog refs, canonical DataType & drift guards, hint classification, CTE-aware deps, binder, diff
-├── karst-core        # Project loader, Tier-1 @macro expander, topological DAG & safety guards, 3-way hashing, ExecutionPlan, lineage, renderer
-├── karst-state       # 5-table SQLite StateStore, coalesced UTC interval algebra, env_epoch fencing, watermark & GC guards
-└── karst-cli         # CLI: parse, fmt, deps, check, dag, plan, apply, status, lineage, render
-docs/
-└── ARCHITECTURE.md   # Full Architecture RFC (compiler, macros/WASM, hybrid lifecycle, StateStore, Temporal)
-examples/
-└── lakehouse/        # Sample Doris internal, Gravitino Iceberg, HYBRID_TIERED, and MTMV models + catalog.toml
-```
+### Rust Crates (`crates/`)
+
+| Crate | Purpose |
+| --- | --- |
+| `karst-syntax` | Pure-Rust SQL lexer, parser, AST, and formatter supporting `.ksql` annotations, multi-dialect syntax, and postfix `::TYPE` casts |
+| `karst-semantics` | Logical type system, schema binding, column-level lineage tracing, and semantic validation |
+| `karst-dialects` | Multi-dialect transpiler (`spark`, `hive`, `postgres`, `trino` -> Apache Doris 4.x) |
+| `karst-core` | Project loader, macro expansion (`expand_query_with_plugins`), SHA-256 content-addressed fingerprinting, DAG construction, and topological execution planning |
+| `karst-state` | `StateStore` trait with `SqliteStateStore` and pure-Rust PostgreSQL Wire Protocol v3.0 `PostgresStateStore` (`BEGIN`/`FOR UPDATE` concurrency control, watermarks, epoch fencing) |
+| `karst-catalog-gravitino` | Apache Gravitino & Iceberg REST catalog client and `catalog-sync` metadata synchronization |
+| `karst-adapter-doris` | Apache Doris 4.x DDL/DML SQL rendering, `drift` detection against live DDL, and execution helpers |
+| `karst-exec` | `LocalExecutor` step runner, data quality audit execution, and CTE unit test runner |
+| `karst-wasm` | Pure-Rust WASM 1.0 interpreter, ABI v1 host bindings (`WasmPlugin`, `WasmPluginSet`), Tier-1 plan linting (`lint_plan`), and Tier-2 macro evaluation (`eval_macro`) |
+| `karst-cli` | `karst` CLI binary exposing compilation, planning, execution, transpilation, and plugin subcommands |
+
+### Temporal Orchestrator (`temporal/go/`)
+
+Reference Go SDK worker package wrapping Karst's `export-steps` / `exec-step` contract:
+
+- `EnvApplyWorkflow`: Executes plan steps sequentially in topological order, enforces `MaximumAttempts = 1` when `!RetrySafe`, and halts before promotion on failure. Callers should launch with workflow ID `env-apply-<env>` for single-writer serialization per environment.
+- `EnvGcWorkflow`: Runs scheduled garbage collection sweeps via `karst exec-step`.
+- `ExecStepActivity`: Serializes step payloads to JSON, emits heartbeats every 15s, and invokes `karst exec-step`.
+
+See [temporal/go/README.md](temporal/go/README.md) for usage details.
 
 ## Quickstart
 
-Inside the Nix dev shell (`nix develop`):
+Run builds, checks, and tests inside the Nix development shell:
 
 ```sh
-cargo test --workspace
-cargo run -p karst-cli -- parse examples/lakehouse/models/silver_orders.sql
-cargo run -p karst-cli -- fmt examples/lakehouse/models/gold_orders_mv.sql
-cargo run -p karst-cli -- deps examples/lakehouse/models/gold_events_hybrid.sql
-cargo run -p karst-cli -- check examples/lakehouse/models/silver_orders.sql
-cargo run -p karst-cli -- dag examples/lakehouse
-cargo run -p karst-cli -- plan examples/lakehouse --json
-cargo run -p karst-cli -- lineage examples/lakehouse orders_daily_mv.total_avg_price
-cargo run -p karst-cli -- render examples/lakehouse --env prod
-cargo run -p karst-cli -- apply examples/lakehouse --env dev --state /tmp/karst.db --dry-run
-cargo run -p karst-cli -- plan examples/lakehouse --env dev --state /tmp/karst.db
-cargo run -p karst-cli -- status --state /tmp/karst.db --env dev
+nix develop -c cargo test --workspace
+nix develop -c cargo clippy --workspace --all-targets -- -D warnings
 ```
 
-See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full system specification.
+### Common CLI Commands
+
+```sh
+# Inspect model DAG, plan, and column lineage
+cargo run -q -p karst-cli -- dag examples/lakehouse
+cargo run -q -p karst-cli -- plan examples/lakehouse
+cargo run -q -p karst-cli -- plan examples/lakehouse --plugin /path/to/plugin.wasm
+cargo run -q -p karst-cli -- lineage examples/lakehouse <model>.<column>
+cargo run -q -p karst-cli -- render examples/lakehouse
+
+# Execute, apply, and inspect state
+cargo run -q -p karst-cli -- apply examples/lakehouse --state karst.db --dry-run
+cargo run -q -p karst-cli -- status --state karst.db
+cargo run -q -p karst-cli -- test examples/lakehouse --render-only
+
+# Catalog sync, drift, dialects, Temporal steps, and WASM plugins
+cargo run -q -p karst-cli -- catalog-sync --gravitino <url> --metalake <ml> --catalog <cat> --schema <sch>
+cargo run -q -p karst-cli -- drift examples/lakehouse --model <name> --live-ddl <sql_file>
+cargo run -q -p karst-cli -- transpile query.sql --from postgres --explain
+cargo run -q -p karst-cli -- plugin inspect /path/to/plugin.wasm
+cargo run -q -p karst-cli -- export-steps examples/lakehouse --env prod --workflow-id env-apply-prod
+cargo run -q -p karst-cli -- exec-step --payload step.json --dry-run
+```
