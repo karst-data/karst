@@ -5,22 +5,27 @@ use std::path::Path;
 use std::process;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use karst_adapter_doris::{detect_doris_drift_from_ddl, DriftStatus};
+use karst_adapter_doris::{
+    detect_doris_drift_from_ddl, DorisMysqlConfig, DorisMysqlExecutor, DriftStatus,
+    MockSqlExecutor, SqlExecutor,
+};
 use karst_catalog_gravitino::{GravitinoClient, HttpAuth};
 use karst_core::{
     build_dag, build_dry_run_plan, build_project_lineage, expand_query, load_project,
     render_catalog_toml, render_plan_sql, trace_column_lineage, validate_project, MacroContext,
     PlannedModel,
 };
+use karst_exec::{
+    execute_plan_locally, execute_temporal_step, extract_temporal_step_requests,
+    load_project_tests, render_model_test_sql, run_model_test, EnvStrategyKind, ExecutionConfig,
+    StepStatus, TemporalStepRequest,
+};
 use karst_semantics::{
     classify_hint, classify_model_diff, extract_file_dependencies, parse_data_type,
     validate_type_for_storage, ColumnMeta, DataType, HintClass, ModelSnapshotSummary,
     StorageTarget,
 };
-use karst_state::{
-    parse_utc_timestamp, EnvBindingRecord, PlanRecord, SnapshotRecord, SqliteStateStore,
-    StateStore, TimeInterval,
-};
+use karst_state::{EnvBindingRecord, SqliteStateStore, StateStore};
 use karst_syntax::ast::{
     Expr, FileItem, Hint, ModelDef, Query, SetExpr, Statement, StorageSpec, TableWithJoins,
 };
@@ -40,6 +45,10 @@ fn main() {
     }
     if subcmd == "catalog-sync" {
         cmd_catalog_sync(&args[1..]);
+        return;
+    }
+    if subcmd == "exec-step" {
+        cmd_exec_step(&args[1..]);
         return;
     }
 
@@ -64,6 +73,14 @@ fn main() {
         }
         "drift" => {
             cmd_drift(Path::new(path), &args[2..]);
+            return;
+        }
+        "test" => {
+            cmd_test(Path::new(path), &args[2..]);
+            return;
+        }
+        "export-steps" => {
+            cmd_export_steps(Path::new(path), &args[2..]);
             return;
         }
         "lineage" => {
@@ -118,7 +135,10 @@ fn print_usage() {
            karst lineage      <project_dir> <model>.<column>\n  \
            karst render       <project_dir> [--env <env>] [--cutoff <ts>]\n  \
            karst catalog-sync --gravitino <url> --metalake <ml> --catalog <cat> --schema <sch> [--iceberg <url>] [--iceberg-prefix <pfx>] [--user <u>] [--token <t>] [--out <catalog.toml>]\n  \
-           karst drift        <project_dir> --model <name> --live-ddl <sql_file>"
+           karst drift        <project_dir> --model <name> --live-ddl <sql_file>\n  \
+           karst test         <project_dir> [--test <name>] [--render-only | --doris-host <h> ...]\n  \
+           karst export-steps <project_dir> [--env <env>] [--workflow-id <id>] [--cutoff <ts>] [--task-queue <q>]\n  \
+           karst exec-step    --payload <json_file> [--state <db>] [--dry-run | --doris-host <h> ...]"
     );
 }
 
@@ -739,49 +759,68 @@ fn cmd_apply(root: &Path, flags: &[String]) {
     let mut env_name = project.config.default_env.clone();
     let mut state_path: Option<String> = None;
     let mut dry_run = false;
+    let mut cutoff_override: Option<String> = None;
+    let mut strategy = EnvStrategyKind::DorisView;
+    let mut workflow_id: Option<String> = None;
+    let mut doris = DorisCliOpts::default();
     let mut ctx = MacroContext::default_for_env(&env_name, "");
 
     let mut i = 0;
     while i < flags.len() {
-        match flags[i].as_str() {
+        let flag = flags[i].as_str();
+        let next_val = || {
+            flags.get(i + 1).cloned().unwrap_or_else(|| {
+                eprintln!("error: `{flag}` requires a value");
+                process::exit(2);
+            })
+        };
+        if let Some(consumed) = doris.try_consume(flag, &flags[i..]) {
+            i += consumed;
+            continue;
+        }
+        match flag {
             "--env" => {
-                if let Some(v) = flags.get(i + 1) {
-                    env_name = v.clone();
-                    ctx.env = env_name.clone();
-                    i += 2;
-                } else {
-                    eprintln!("error: `--env` requires a value");
-                    process::exit(2);
-                }
+                env_name = next_val();
+                ctx.env = env_name.clone();
+                i += 2;
             }
             "--state" => {
-                if let Some(v) = flags.get(i + 1) {
-                    state_path = Some(v.clone());
-                    i += 2;
-                } else {
-                    eprintln!("error: `--state` requires a value");
-                    process::exit(2);
-                }
+                state_path = Some(next_val());
+                i += 2;
             }
             "--start" => {
-                if let Some(v) = flags.get(i + 1) {
-                    ctx.start_ts = v.clone();
-                    ctx.start_ds = v.chars().take(10).collect();
-                    i += 2;
-                } else {
-                    eprintln!("error: `--start` requires a value");
-                    process::exit(2);
-                }
+                let v = next_val();
+                ctx.start_ts = v.clone();
+                ctx.start_ds = v.chars().take(10).collect();
+                i += 2;
             }
             "--end" => {
-                if let Some(v) = flags.get(i + 1) {
-                    ctx.end_ts = v.clone();
-                    ctx.end_ds = v.chars().take(10).collect();
-                    i += 2;
-                } else {
-                    eprintln!("error: `--end` requires a value");
-                    process::exit(2);
-                }
+                let v = next_val();
+                ctx.end_ts = v.clone();
+                ctx.end_ds = v.chars().take(10).collect();
+                i += 2;
+            }
+            "--cutoff" => {
+                cutoff_override = Some(next_val());
+                i += 2;
+            }
+            "--strategy" => {
+                let v = next_val();
+                strategy = match v.to_ascii_lowercase().as_str() {
+                    "doris_view" => EnvStrategyKind::DorisView,
+                    "iceberg_wap" | "iceberg_branch_wap" => EnvStrategyKind::IcebergBranchWap {
+                        branch_prefix: "wap".to_string(),
+                    },
+                    other => {
+                        eprintln!("error: unknown strategy `{other}` (expected doris_view or iceberg_wap)");
+                        process::exit(2);
+                    }
+                };
+                i += 2;
+            }
+            "--workflow-id" => {
+                workflow_id = Some(next_val());
+                i += 2;
             }
             "--dry-run" => {
                 dry_run = true;
@@ -794,8 +833,8 @@ fn cmd_apply(root: &Path, flags: &[String]) {
         }
     }
 
-    if !dry_run {
-        eprintln!("error: live Doris execution is Phase 2B; pass `--dry-run` to persist plan/intervals/bindings to SQLite StateStore");
+    if !dry_run && doris.host.is_none() {
+        eprintln!("error: `apply` requires either `--dry-run` or `--doris-host <host>`");
         process::exit(2);
     }
 
@@ -814,19 +853,6 @@ fn cmd_apply(root: &Path, flags: &[String]) {
         }
     };
 
-    let start_epoch = parse_utc_timestamp(&ctx.start_ts).unwrap_or_else(|e| {
-        eprintln!("timestamp error: {e}");
-        process::exit(1);
-    });
-    let end_epoch = parse_utc_timestamp(&ctx.end_ts).unwrap_or_else(|e| {
-        eprintln!("timestamp error: {e}");
-        process::exit(1);
-    });
-    let batch_iv = TimeInterval::new(start_epoch, end_epoch).unwrap_or_else(|| {
-        eprintln!("error: `--start` must be strictly before `--end`");
-        process::exit(2);
-    });
-
     let store = SqliteStateStore::open(Path::new(&db_path)).unwrap_or_else(|e| {
         eprintln!("state error: {e}");
         process::exit(1);
@@ -835,131 +861,413 @@ fn cmd_apply(root: &Path, flags: &[String]) {
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() as i64);
 
-    let expected_epoch = store
-        .get_environment(&env_name)
-        .unwrap_or_else(|e| {
-            eprintln!("state error: {e}");
-            process::exit(1);
-        })
-        .map_or(0, |e| e.env_epoch);
+    let cfg = ExecutionConfig {
+        env_name: env_name.clone(),
+        view_cutoff_ts: cutoff_override.unwrap_or_else(|| ctx.end_ts.clone()),
+        strategy,
+        fail_fast_on_audit: true,
+        now_ts,
+        expires_at: None,
+        temporal_workflow_id: workflow_id,
+    };
 
-    let mut bindings = Vec::with_capacity(plan.models.len());
-    for m in &plan.models {
-        let storage_kind = m
-            .physical_targets
-            .first()
-            .map_or("view", |p| p.storage_kind.as_str())
-            .to_string();
-        let targets_str = m
-            .physical_targets
-            .iter()
-            .map(|p| format!("{}:{}:{}", p.tier, p.storage_kind, p.table_fqn))
-            .collect::<Vec<_>>()
-            .join(",");
-
-        let snap = SnapshotRecord {
-            snapshot_id: m.fingerprints.snapshot_id.clone(),
-            model_name: m.name.clone(),
-            data_hash: m.fingerprints.data_hash.clone(),
-            physical_hash: m.fingerprints.physical_hash.clone(),
-            meta_hash: m.fingerprints.meta_hash.clone(),
-            storage_kind,
-            physical_targets_json: targets_str,
-            schema_json: serialize_schema_tsv(m),
-            upstream_ids_json: m.upstream_models.join(","),
-            created_at: now_ts,
-        };
-        store.put_snapshot(&snap).unwrap_or_else(|e| {
-            eprintln!("state error: {e}");
+    let mut exec = open_executor(dry_run, &doris);
+    let report =
+        execute_plan_locally(&project, &plan, exec.as_mut(), &store, &cfg).unwrap_or_else(|e| {
+            eprintln!("apply error: {e}");
             process::exit(1);
         });
 
-        let has_cold = m.physical_targets.iter().any(|p| p.tier == "cold");
-        if has_cold {
-            store
-                .record_intervals(
-                    &m.fingerprints.snapshot_id,
-                    "hot",
-                    &[batch_iv],
-                    &plan.plan_id,
-                    now_ts,
-                )
-                .unwrap_or_else(|e| {
-                    eprintln!("state error: {e}");
-                    process::exit(1);
-                });
-            store
-                .record_intervals(
-                    &m.fingerprints.snapshot_id,
-                    "cold",
-                    &[batch_iv],
-                    &plan.plan_id,
-                    now_ts,
-                )
-                .unwrap_or_else(|e| {
-                    eprintln!("state error: {e}");
-                    process::exit(1);
-                });
-        } else {
-            store
-                .record_intervals(
-                    &m.fingerprints.snapshot_id,
-                    "primary",
-                    &[batch_iv],
-                    &plan.plan_id,
-                    now_ts,
-                )
-                .unwrap_or_else(|e| {
-                    eprintln!("state error: {e}");
-                    process::exit(1);
-                });
+    let ok_count = report
+        .steps
+        .iter()
+        .filter(|s| s.status == StepStatus::Succeeded)
+        .count();
+    let fail_count = report
+        .steps
+        .iter()
+        .filter(|s| s.status == StepStatus::Failed)
+        .count();
+    println!(
+        "Applied plan {} to `{}` ({}): env_epoch={}, steps={}/{} succeeded ({} failed)",
+        report.plan_id,
+        report.env_name,
+        if dry_run { "dry-run" } else { "live" },
+        report
+            .new_env_epoch
+            .map_or_else(|| "unchanged".to_string(), |e| e.to_string()),
+        ok_count,
+        report.steps.len(),
+        fail_count
+    );
+
+    if !report.succeeded {
+        for s in &report.steps {
+            if s.status == StepStatus::Failed {
+                eprintln!(
+                    "  failed step `{}` ({}): {}",
+                    s.step_id,
+                    s.model,
+                    s.message.as_deref().unwrap_or("unknown error")
+                );
+            }
         }
+        process::exit(1);
+    }
+}
 
-        bindings.push(EnvBindingRecord {
-            env_name: env_name.clone(),
-            model_name: m.name.clone(),
-            snapshot_id: m.fingerprints.snapshot_id.clone(),
-            virtual_ref: format!("{env_name}.{}", m.name),
-            view_cutoff_ts: if has_cold { Some(end_epoch) } else { None },
-        });
+fn cmd_test(root: &Path, flags: &[String]) {
+    let project = match load_project(root) {
+        Ok(p) => p,
+        Err(errs) => {
+            for e in errs {
+                eprintln!("{e}");
+            }
+            process::exit(1);
+        }
+    };
+    let specs = match load_project_tests(root) {
+        Ok(s) => s,
+        Err(errs) => {
+            for e in errs {
+                eprintln!("test parse error: {e}");
+            }
+            process::exit(1);
+        }
+    };
+
+    let mut filter: Option<String> = None;
+    let mut render_only = false;
+    let mut doris = DorisCliOpts::default();
+
+    let mut i = 0;
+    while i < flags.len() {
+        let flag = flags[i].as_str();
+        if let Some(consumed) = doris.try_consume(flag, &flags[i..]) {
+            i += consumed;
+            continue;
+        }
+        match flag {
+            "--test" => {
+                if let Some(v) = flags.get(i + 1) {
+                    filter = Some(v.clone());
+                    i += 2;
+                } else {
+                    eprintln!("error: `--test` requires a value");
+                    process::exit(2);
+                }
+            }
+            "--render-only" => {
+                render_only = true;
+                i += 1;
+            }
+            other => {
+                eprintln!("error: unknown flag `{other}`");
+                process::exit(2);
+            }
+        }
     }
 
-    store
-        .record_plan(&PlanRecord {
-            plan_id: plan.plan_id.clone(),
-            env_name: env_name.clone(),
-            base_env_epoch: expected_epoch,
-            status: "planned".to_string(),
-            plan_json: plan.to_json(),
-            catalog_snapshot_json: "{}".to_string(),
-            temporal_workflow_id: None,
-            created_at: now_ts,
-            completed_at: None,
-        })
-        .unwrap_or_else(|e| {
+    if !render_only && doris.host.is_none() {
+        eprintln!("error: `test` requires `--render-only` or `--doris-host <host>`");
+        process::exit(2);
+    }
+
+    let selected: Vec<_> = specs
+        .iter()
+        .filter(|s| filter.as_deref().is_none_or(|f| s.name == f))
+        .collect();
+    if selected.is_empty() {
+        println!(
+            "No matching tests found under `{}`.",
+            root.join("tests").display()
+        );
+        return;
+    }
+
+    if render_only {
+        for spec in selected {
+            let sql = render_model_test_sql(&project, spec).unwrap_or_else(|e| {
+                eprintln!("test render error (`{}`): {e}", spec.name);
+                process::exit(1);
+            });
+            println!("-- TEST: {} ({})\n{sql}\n", spec.name, spec.model);
+        }
+        return;
+    }
+
+    let mut exec = open_executor(false, &doris);
+    let mut failures = 0usize;
+    for spec in &selected {
+        let outcome = run_model_test(exec.as_mut(), &project, spec).unwrap_or_else(|e| {
+            eprintln!("test exec error (`{}`): {e}", spec.name);
+            process::exit(1);
+        });
+        if outcome.passed {
+            println!("PASS {} ({})", outcome.name, outcome.model);
+        } else {
+            failures += 1;
+            eprintln!(
+                "FAIL {} ({}): {}",
+                outcome.name,
+                outcome.model,
+                outcome.diff_message.as_deref().unwrap_or("mismatch")
+            );
+        }
+    }
+    println!(
+        "{} test(s) run: {} passed, {} failed",
+        selected.len(),
+        selected.len() - failures,
+        failures
+    );
+    if failures > 0 {
+        process::exit(1);
+    }
+}
+
+fn cmd_export_steps(root: &Path, flags: &[String]) {
+    let project = match load_project(root) {
+        Ok(p) => p,
+        Err(errs) => {
+            for e in errs {
+                eprintln!("{e}");
+            }
+            process::exit(1);
+        }
+    };
+
+    let mut env_name = project.config.default_env.clone();
+    let mut workflow_id = format!("env-apply-{env_name}");
+    let mut cutoff = "2026-10-31 00:00:00".to_string();
+    let mut task_queue = "karst-exec".to_string();
+    let mut doris_profile: Option<String> = None;
+
+    let mut i = 0;
+    while i < flags.len() {
+        let flag = flags[i].as_str();
+        let next_val = || {
+            flags.get(i + 1).cloned().unwrap_or_else(|| {
+                eprintln!("error: `{flag}` requires a value");
+                process::exit(2);
+            })
+        };
+        match flag {
+            "--env" => {
+                env_name = next_val();
+                workflow_id = format!("env-apply-{env_name}");
+                i += 2;
+            }
+            "--workflow-id" => {
+                workflow_id = next_val();
+                i += 2;
+            }
+            "--cutoff" => {
+                cutoff = next_val();
+                i += 2;
+            }
+            "--task-queue" => {
+                task_queue = next_val();
+                i += 2;
+            }
+            "--profile" => {
+                doris_profile = Some(next_val());
+                i += 2;
+            }
+            other => {
+                eprintln!("error: unknown flag `{other}`");
+                process::exit(2);
+            }
+        }
+    }
+
+    if doris_profile.is_none() {
+        doris_profile = project
+            .config
+            .environments
+            .get(&env_name)
+            .and_then(|e| e.doris_profile.clone());
+    }
+
+    let ctx = MacroContext::default_for_env(&env_name, "");
+    let plan = build_dry_run_plan(&project, &env_name, &ctx).unwrap_or_else(|errs| {
+        for e in errs {
+            eprintln!("plan error: {e}");
+        }
+        process::exit(1);
+    });
+
+    let steps = extract_temporal_step_requests(
+        &project,
+        &plan,
+        &workflow_id,
+        0,
+        &cutoff,
+        &task_queue,
+        doris_profile.as_deref(),
+    );
+
+    println!("[");
+    for (idx, req) in steps.iter().enumerate() {
+        let comma = if idx + 1 < steps.len() { "," } else { "" };
+        println!("  {}{comma}", req.to_json());
+    }
+    println!("]");
+}
+
+fn cmd_exec_step(flags: &[String]) {
+    let mut payload_path: Option<String> = None;
+    let mut state_path: Option<String> = None;
+    let mut dry_run = false;
+    let mut doris = DorisCliOpts::default();
+
+    let mut i = 0;
+    while i < flags.len() {
+        let flag = flags[i].as_str();
+        if let Some(consumed) = doris.try_consume(flag, &flags[i..]) {
+            i += consumed;
+            continue;
+        }
+        match flag {
+            "--payload" => {
+                if let Some(v) = flags.get(i + 1) {
+                    payload_path = Some(v.clone());
+                    i += 2;
+                } else {
+                    eprintln!("error: `--payload` requires a value");
+                    process::exit(2);
+                }
+            }
+            "--state" => {
+                if let Some(v) = flags.get(i + 1) {
+                    state_path = Some(v.clone());
+                    i += 2;
+                } else {
+                    eprintln!("error: `--state` requires a value");
+                    process::exit(2);
+                }
+            }
+            "--dry-run" => {
+                dry_run = true;
+                i += 1;
+            }
+            other => {
+                eprintln!("error: unknown flag `{other}`");
+                process::exit(2);
+            }
+        }
+    }
+
+    let Some(path) = payload_path else {
+        eprintln!("error: `exec-step` requires `--payload <json_file>`");
+        process::exit(2);
+    };
+    if !dry_run && doris.host.is_none() {
+        eprintln!("error: `exec-step` requires `--dry-run` or `--doris-host <host>`");
+        process::exit(2);
+    }
+
+    let raw = fs::read_to_string(&path).unwrap_or_else(|e| {
+        eprintln!("error reading `{path}`: {e}");
+        process::exit(1);
+    });
+    let req = TemporalStepRequest::from_json(&raw).unwrap_or_else(|e| {
+        eprintln!("invalid step payload: {e}");
+        process::exit(1);
+    });
+
+    let store = state_path.map(|p| {
+        SqliteStateStore::open(Path::new(&p)).unwrap_or_else(|e| {
             eprintln!("state error: {e}");
             process::exit(1);
-        });
+        })
+    });
+    let now_ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64);
 
-    let new_epoch = store
-        .promote_environment(
-            &env_name,
-            expected_epoch,
-            &plan.plan_id,
-            &bindings,
-            None,
-            now_ts,
-        )
-        .unwrap_or_else(|e| {
-            eprintln!("promote error: {e}");
-            process::exit(1);
-        });
-
-    println!(
-        "Applied plan {} to `{env_name}` (dry-run): env_epoch={new_epoch}, models={}, interval={batch_iv}",
-        plan.plan_id,
-        bindings.len()
+    let mut exec = open_executor(dry_run, &doris);
+    let resp = execute_temporal_step(
+        &req,
+        exec.as_mut(),
+        store.as_ref().map(|s| s as &dyn StateStore),
+        &[],
+        now_ts,
     );
+    println!("{}", resp.to_json());
+    if resp.status != "ok" {
+        process::exit(1);
+    }
+}
+
+#[derive(Default)]
+struct DorisCliOpts {
+    host: Option<String>,
+    port: Option<u16>,
+    user: Option<String>,
+    password: Option<String>,
+    database: Option<String>,
+}
+
+impl DorisCliOpts {
+    fn try_consume(&mut self, flag: &str, slice: &[String]) -> Option<usize> {
+        let val = || {
+            slice.get(1).cloned().unwrap_or_else(|| {
+                eprintln!("error: `{flag}` requires a value");
+                process::exit(2);
+            })
+        };
+        match flag {
+            "--doris-host" => {
+                self.host = Some(val());
+                Some(2)
+            }
+            "--doris-port" => {
+                let p = val().parse::<u16>().unwrap_or_else(|_| {
+                    eprintln!("error: invalid `--doris-port`");
+                    process::exit(2);
+                });
+                self.port = Some(p);
+                Some(2)
+            }
+            "--doris-user" => {
+                self.user = Some(val());
+                Some(2)
+            }
+            "--doris-password" => {
+                self.password = Some(val());
+                Some(2)
+            }
+            "--doris-db" => {
+                self.database = Some(val());
+                Some(2)
+            }
+            _ => None,
+        }
+    }
+}
+
+fn open_executor(dry_run: bool, doris: &DorisCliOpts) -> Box<dyn SqlExecutor> {
+    if dry_run {
+        return Box::new(MockSqlExecutor::new());
+    }
+    let host = doris
+        .host
+        .clone()
+        .unwrap_or_else(|| "127.0.0.1".to_string());
+    let cfg = DorisMysqlConfig {
+        host,
+        port: doris.port.unwrap_or(9030),
+        user: doris.user.clone().unwrap_or_else(|| "root".to_string()),
+        password: doris.password.clone().unwrap_or_default(),
+        database: doris.database.clone(),
+        timeout_secs: 60,
+    };
+    let conn = DorisMysqlExecutor::connect(cfg).unwrap_or_else(|e| {
+        eprintln!("doris connection error: {e}");
+        process::exit(1);
+    });
+    Box::new(conn)
 }
 
 fn cmd_status(flags: &[String]) {
@@ -1039,21 +1347,6 @@ fn cmd_status(flags: &[String]) {
             }
         }
     }
-}
-
-fn serialize_schema_tsv(m: &PlannedModel) -> String {
-    m.output_columns
-        .iter()
-        .map(|c| {
-            format!(
-                "{}|{}|{}",
-                c.name,
-                c.data_type.as_deref().unwrap_or("STRING"),
-                c.nullable
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
 }
 
 fn deserialize_schema_tsv(raw: &str) -> Vec<ColumnMeta> {

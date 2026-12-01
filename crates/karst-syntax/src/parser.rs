@@ -2073,6 +2073,14 @@ impl Parser {
     }
 
     fn parse_table_ref(&mut self) -> Result<TableRef, ()> {
+        if let TokenKind::MacroIdent(name) = self.peek_kind().clone() {
+            let span = self.current_span();
+            self.advance();
+            return Ok(TableRef {
+                parts: vec![Ident::new(format!("@{name}"), false, span)],
+                span,
+            });
+        }
         let first = self.parse_attr_ident()?;
         let start = first.span;
         let mut parts = vec![first];

@@ -1,0 +1,21 @@
+//! `karst-exec`: Local DAG execution engine, Temporal activity `exec-step` runner,
+//! SQL audit compiler/runner, and CTE-injected model unit tests.
+
+pub mod audit;
+pub mod cte_test;
+pub mod local;
+pub mod temporal;
+
+pub use audit::{compile_audit_sql, run_audit, AuditOutcome};
+pub use cte_test::{
+    load_project_tests, parse_test_toml, render_model_test_sql, rewrite_query_with_mock_ctes,
+    run_model_test, ExpectedOutput, MockInputColumn, MockInputTable, ModelTestSpec, TestOutcome,
+};
+pub use local::{
+    execute_plan_locally, query_attribution_comment, EnvStrategyKind, ExecutionConfig,
+    ExecutionReport, StepExecutionLog, StepStatus,
+};
+pub use temporal::{
+    cancel_temporal_step, execute_temporal_step, extract_temporal_step_requests, is_retry_safe,
+    task_queue_for_step, TemporalStepRequest, TemporalStepResponse,
+};

@@ -1,0 +1,560 @@
+//! Temporal activity step contract (`karst exec-step`), zero-secret payload serialization,
+//! compute-group task queue routing, retry-safety classification, and `KILL QUERY` cancellation.
+
+use std::collections::BTreeMap;
+
+use karst_adapter_doris::SqlExecutor;
+use karst_catalog_gravitino::{parse_json, JsonValue};
+use karst_core::{
+    render_plan_sql, ExecutionPlan, LoadedProject, PlanStep, PlannedModel, WriteSemantics,
+};
+use karst_state::{parse_utc_timestamp, StateStore, TimeInterval};
+use karst_syntax::ast::AuditDef;
+
+use crate::audit::run_audit;
+use crate::local::query_attribution_comment;
+
+#[must_use]
+pub fn task_queue_for_step(base_queue: &str, compute_group: Option<&str>) -> String {
+    match compute_group {
+        Some(cg) if !cg.trim().is_empty() => format!("{base_queue}-{}", cg.trim()),
+        _ => base_queue.to_string(),
+    }
+}
+
+#[must_use]
+pub const fn is_retry_safe(write_semantics: WriteSemantics) -> bool {
+    !matches!(write_semantics, WriteSemantics::AppendMerge)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TemporalStepRequest {
+    pub plan_id: String,
+    pub workflow_id: String,
+    pub env_name: String,
+    pub expected_env_epoch: i64,
+    pub step_id: String,
+    pub step_kind: String,
+    pub model: String,
+    pub doris_profile: Option<String>,
+    pub compute_group: Option<String>,
+    pub task_queue: String,
+    pub write_semantics: String,
+    pub retry_safe: bool,
+    pub sql: String,
+    pub physical_table: Option<String>,
+    pub audit_expr: Option<String>,
+    pub tier: Option<String>,
+    pub start_ts: Option<String>,
+    pub end_ts: Option<String>,
+    pub snapshot_id: Option<String>,
+}
+
+impl TemporalStepRequest {
+    #[must_use]
+    pub fn to_json(&self) -> String {
+        let mut map = BTreeMap::new();
+        map.insert(
+            "plan_id".to_string(),
+            JsonValue::String(self.plan_id.clone()),
+        );
+        map.insert(
+            "workflow_id".to_string(),
+            JsonValue::String(self.workflow_id.clone()),
+        );
+        map.insert(
+            "env_name".to_string(),
+            JsonValue::String(self.env_name.clone()),
+        );
+        map.insert(
+            "expected_env_epoch".to_string(),
+            JsonValue::Int(self.expected_env_epoch),
+        );
+        map.insert(
+            "step_id".to_string(),
+            JsonValue::String(self.step_id.clone()),
+        );
+        map.insert(
+            "step_kind".to_string(),
+            JsonValue::String(self.step_kind.clone()),
+        );
+        map.insert("model".to_string(), JsonValue::String(self.model.clone()));
+        map.insert(
+            "doris_profile".to_string(),
+            opt_str_json(&self.doris_profile),
+        );
+        map.insert(
+            "compute_group".to_string(),
+            opt_str_json(&self.compute_group),
+        );
+        map.insert(
+            "task_queue".to_string(),
+            JsonValue::String(self.task_queue.clone()),
+        );
+        map.insert(
+            "write_semantics".to_string(),
+            JsonValue::String(self.write_semantics.clone()),
+        );
+        map.insert("retry_safe".to_string(), JsonValue::Bool(self.retry_safe));
+        map.insert("sql".to_string(), JsonValue::String(self.sql.clone()));
+        map.insert(
+            "physical_table".to_string(),
+            opt_str_json(&self.physical_table),
+        );
+        map.insert("audit_expr".to_string(), opt_str_json(&self.audit_expr));
+        map.insert("tier".to_string(), opt_str_json(&self.tier));
+        map.insert("start_ts".to_string(), opt_str_json(&self.start_ts));
+        map.insert("end_ts".to_string(), opt_str_json(&self.end_ts));
+        map.insert("snapshot_id".to_string(), opt_str_json(&self.snapshot_id));
+        JsonValue::Object(map).to_json_string()
+    }
+
+    pub fn from_json(raw: &str) -> Result<Self, String> {
+        let json = parse_json(raw)?;
+        let req_str = |k: &str| {
+            json.get(k)
+                .and_then(JsonValue::as_str)
+                .map(str::to_string)
+                .ok_or_else(|| format!("TemporalStepRequest missing string field `{k}`"))
+        };
+        let opt_str = |k: &str| json.get(k).and_then(JsonValue::as_str).map(str::to_string);
+
+        Ok(Self {
+            plan_id: req_str("plan_id")?,
+            workflow_id: req_str("workflow_id")?,
+            env_name: req_str("env_name")?,
+            expected_env_epoch: json
+                .get("expected_env_epoch")
+                .and_then(JsonValue::as_i64)
+                .unwrap_or(0),
+            step_id: req_str("step_id")?,
+            step_kind: req_str("step_kind")?,
+            model: req_str("model")?,
+            doris_profile: opt_str("doris_profile"),
+            compute_group: opt_str("compute_group"),
+            task_queue: req_str("task_queue")?,
+            write_semantics: req_str("write_semantics")?,
+            retry_safe: json
+                .get("retry_safe")
+                .and_then(JsonValue::as_bool)
+                .unwrap_or(true),
+            sql: req_str("sql")?,
+            physical_table: opt_str("physical_table"),
+            audit_expr: opt_str("audit_expr"),
+            tier: opt_str("tier"),
+            start_ts: opt_str("start_ts"),
+            end_ts: opt_str("end_ts"),
+            snapshot_id: opt_str("snapshot_id"),
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TemporalStepResponse {
+    pub step_id: String,
+    pub status: String,
+    pub rows_affected: u64,
+    pub connection_id: Option<u32>,
+    pub task_queue: String,
+    pub audit_passed: Option<bool>,
+    pub error: Option<String>,
+}
+
+impl TemporalStepResponse {
+    #[must_use]
+    pub fn to_json(&self) -> String {
+        let mut map = BTreeMap::new();
+        map.insert(
+            "step_id".to_string(),
+            JsonValue::String(self.step_id.clone()),
+        );
+        map.insert("status".to_string(), JsonValue::String(self.status.clone()));
+        map.insert(
+            "rows_affected".to_string(),
+            JsonValue::Int(i64::try_from(self.rows_affected).unwrap_or(i64::MAX)),
+        );
+        map.insert(
+            "connection_id".to_string(),
+            match self.connection_id {
+                Some(id) => JsonValue::Int(i64::from(id)),
+                None => JsonValue::Null,
+            },
+        );
+        map.insert(
+            "task_queue".to_string(),
+            JsonValue::String(self.task_queue.clone()),
+        );
+        map.insert(
+            "audit_passed".to_string(),
+            match self.audit_passed {
+                Some(b) => JsonValue::Bool(b),
+                None => JsonValue::Null,
+            },
+        );
+        map.insert("error".to_string(), opt_str_json(&self.error));
+        JsonValue::Object(map).to_json_string()
+    }
+}
+
+/// Convert `plan` into zero-secret, self-contained `TemporalStepRequest` payloads.
+#[must_use]
+pub fn extract_temporal_step_requests(
+    project: &LoadedProject,
+    plan: &ExecutionPlan,
+    workflow_id: &str,
+    expected_env_epoch: i64,
+    view_cutoff_ts: &str,
+    base_task_queue: &str,
+    doris_profile: Option<&str>,
+) -> Vec<TemporalStepRequest> {
+    let rendered = render_plan_sql(project, plan, view_cutoff_ts);
+    let mut sql_by_step: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for r in rendered {
+        sql_by_step.entry(r.step_id).or_default().push(r.sql);
+    }
+    let planned_by_name: BTreeMap<&str, &PlannedModel> =
+        plan.models.iter().map(|m| (m.name.as_str(), m)).collect();
+
+    let mut out = Vec::with_capacity(plan.steps.len());
+    for step in &plan.steps {
+        let step_id = step.step_id().to_string();
+        let sql = sql_by_step
+            .get(&step_id)
+            .map(|v| v.join("\n"))
+            .unwrap_or_default();
+
+        match step {
+            PlanStep::CreatePhysicalTable {
+                model,
+                tier,
+                physical_table,
+                ..
+            } => {
+                let pm = planned_by_name.get(model.as_str()).copied();
+                let cg = pm.and_then(|p| p.compute_group.clone());
+                out.push(TemporalStepRequest {
+                    plan_id: plan.plan_id.clone(),
+                    workflow_id: workflow_id.to_string(),
+                    env_name: plan.env.clone(),
+                    expected_env_epoch,
+                    step_id,
+                    step_kind: "CreatePhysicalTable".to_string(),
+                    model: model.clone(),
+                    doris_profile: doris_profile.map(str::to_string),
+                    compute_group: cg.clone(),
+                    task_queue: task_queue_for_step(base_task_queue, cg.as_deref()),
+                    write_semantics: "ddl".to_string(),
+                    retry_safe: true,
+                    sql,
+                    physical_table: Some(physical_table.clone()),
+                    audit_expr: None,
+                    tier: Some(tier.clone()),
+                    start_ts: None,
+                    end_ts: None,
+                    snapshot_id: pm.map(|p| p.fingerprints.snapshot_id.clone()),
+                });
+            }
+            PlanStep::RunFullRefresh(s) => {
+                let pm = planned_by_name.get(s.model.as_str()).copied();
+                let cg = s
+                    .compute_group
+                    .clone()
+                    .or_else(|| pm.and_then(|p| p.compute_group.clone()));
+                out.push(TemporalStepRequest {
+                    plan_id: plan.plan_id.clone(),
+                    workflow_id: workflow_id.to_string(),
+                    env_name: plan.env.clone(),
+                    expected_env_epoch,
+                    step_id,
+                    step_kind: "RunFullRefresh".to_string(),
+                    model: s.model.clone(),
+                    doris_profile: doris_profile.map(str::to_string),
+                    compute_group: cg.clone(),
+                    task_queue: task_queue_for_step(base_task_queue, cg.as_deref()),
+                    write_semantics: s.write_semantics.as_str().to_string(),
+                    retry_safe: is_retry_safe(s.write_semantics),
+                    sql,
+                    physical_table: Some(s.physical_table.clone()),
+                    audit_expr: None,
+                    tier: Some("primary".to_string()),
+                    start_ts: None,
+                    end_ts: None,
+                    snapshot_id: pm.map(|p| p.fingerprints.snapshot_id.clone()),
+                });
+            }
+            PlanStep::RunIntervalBatch(s) => {
+                let pm = planned_by_name.get(s.model.as_str()).copied();
+                let cg = s
+                    .compute_group
+                    .clone()
+                    .or_else(|| pm.and_then(|p| p.compute_group.clone()));
+                out.push(TemporalStepRequest {
+                    plan_id: plan.plan_id.clone(),
+                    workflow_id: workflow_id.to_string(),
+                    env_name: plan.env.clone(),
+                    expected_env_epoch,
+                    step_id,
+                    step_kind: "RunIntervalBatch".to_string(),
+                    model: s.model.clone(),
+                    doris_profile: doris_profile.map(str::to_string),
+                    compute_group: cg.clone(),
+                    task_queue: task_queue_for_step(base_task_queue, cg.as_deref()),
+                    write_semantics: s.write_semantics.as_str().to_string(),
+                    retry_safe: is_retry_safe(s.write_semantics),
+                    sql,
+                    physical_table: Some(s.physical_table.clone()),
+                    audit_expr: None,
+                    tier: Some(s.tier.clone()),
+                    start_ts: Some(s.start_ts.clone()),
+                    end_ts: Some(s.end_ts.clone()),
+                    snapshot_id: pm.map(|p| p.fingerprints.snapshot_id.clone()),
+                });
+            }
+            PlanStep::OffloadHotToCold {
+                model, cold_table, ..
+            } => {
+                let pm = planned_by_name.get(model.as_str()).copied();
+                let cg = pm.and_then(|p| p.compute_group.clone());
+                out.push(TemporalStepRequest {
+                    plan_id: plan.plan_id.clone(),
+                    workflow_id: workflow_id.to_string(),
+                    env_name: plan.env.clone(),
+                    expected_env_epoch,
+                    step_id,
+                    step_kind: "OffloadHotToCold".to_string(),
+                    model: model.clone(),
+                    doris_profile: doris_profile.map(str::to_string),
+                    compute_group: cg.clone(),
+                    task_queue: task_queue_for_step(base_task_queue, cg.as_deref()),
+                    write_semantics: "overwrite_partition".to_string(),
+                    retry_safe: true,
+                    sql,
+                    physical_table: Some(cold_table.clone()),
+                    audit_expr: None,
+                    tier: Some("cold".to_string()),
+                    start_ts: None,
+                    end_ts: None,
+                    snapshot_id: pm.map(|p| p.fingerprints.snapshot_id.clone()),
+                });
+            }
+            PlanStep::RefreshMaterializedView {
+                model, mv_table, ..
+            } => {
+                let pm = planned_by_name.get(model.as_str()).copied();
+                let cg = pm.and_then(|p| p.compute_group.clone());
+                out.push(TemporalStepRequest {
+                    plan_id: plan.plan_id.clone(),
+                    workflow_id: workflow_id.to_string(),
+                    env_name: plan.env.clone(),
+                    expected_env_epoch,
+                    step_id,
+                    step_kind: "RefreshMaterializedView".to_string(),
+                    model: model.clone(),
+                    doris_profile: doris_profile.map(str::to_string),
+                    compute_group: cg.clone(),
+                    task_queue: task_queue_for_step(base_task_queue, cg.as_deref()),
+                    write_semantics: "refresh_mtmv".to_string(),
+                    retry_safe: true,
+                    sql,
+                    physical_table: Some(mv_table.clone()),
+                    audit_expr: None,
+                    tier: Some("primary".to_string()),
+                    start_ts: None,
+                    end_ts: None,
+                    snapshot_id: pm.map(|p| p.fingerprints.snapshot_id.clone()),
+                });
+            }
+            PlanStep::RunAudit {
+                model, audit_expr, ..
+            } => {
+                let pm = planned_by_name.get(model.as_str()).copied();
+                let cg = pm.and_then(|p| p.compute_group.clone());
+                let candidate_tbl = pm
+                    .and_then(|p| p.physical_targets.first())
+                    .map_or_else(|| model.clone(), |pt| pt.table_fqn.clone());
+                out.push(TemporalStepRequest {
+                    plan_id: plan.plan_id.clone(),
+                    workflow_id: workflow_id.to_string(),
+                    env_name: plan.env.clone(),
+                    expected_env_epoch,
+                    step_id,
+                    step_kind: "RunAudit".to_string(),
+                    model: model.clone(),
+                    doris_profile: doris_profile.map(str::to_string),
+                    compute_group: cg.clone(),
+                    task_queue: task_queue_for_step(base_task_queue, cg.as_deref()),
+                    write_semantics: "view_only".to_string(),
+                    retry_safe: true,
+                    sql,
+                    physical_table: Some(candidate_tbl),
+                    audit_expr: Some(audit_expr.clone()),
+                    tier: None,
+                    start_ts: None,
+                    end_ts: None,
+                    snapshot_id: pm.map(|p| p.fingerprints.snapshot_id.clone()),
+                });
+            }
+            PlanStep::PromoteEnvironment { env, .. } => {
+                out.push(TemporalStepRequest {
+                    plan_id: plan.plan_id.clone(),
+                    workflow_id: workflow_id.to_string(),
+                    env_name: plan.env.clone(),
+                    expected_env_epoch,
+                    step_id,
+                    step_kind: "PromoteEnvironment".to_string(),
+                    model: env.clone(),
+                    doris_profile: doris_profile.map(str::to_string),
+                    compute_group: None,
+                    task_queue: base_task_queue.to_string(),
+                    write_semantics: "view_only".to_string(),
+                    retry_safe: true,
+                    sql,
+                    physical_table: None,
+                    audit_expr: None,
+                    tier: None,
+                    start_ts: None,
+                    end_ts: None,
+                    snapshot_id: None,
+                });
+            }
+        }
+    }
+    out
+}
+
+/// Execute a single Temporal activity step payload (`karst exec-step`).
+pub fn execute_temporal_step(
+    req: &TemporalStepRequest,
+    sql_exec: &mut dyn SqlExecutor,
+    state: Option<&dyn StateStore>,
+    custom_audits: &[AuditDef],
+    now_ts: i64,
+) -> TemporalStepResponse {
+    let comment = query_attribution_comment(
+        &req.plan_id,
+        &req.model,
+        &req.step_id,
+        Some(&req.workflow_id),
+    );
+    let conn_id = sql_exec.connection_id();
+
+    if req.step_kind == "RunAudit" {
+        let Some(audit_expr) = req.audit_expr.as_deref() else {
+            return TemporalStepResponse {
+                step_id: req.step_id.clone(),
+                status: "non_retryable".to_string(),
+                rows_affected: 0,
+                connection_id: conn_id,
+                task_queue: req.task_queue.clone(),
+                audit_passed: Some(false),
+                error: Some("RunAudit step missing `audit_expr`".to_string()),
+            };
+        };
+        let target_tbl = req.physical_table.as_deref().unwrap_or(req.model.as_str());
+        return match run_audit(sql_exec, target_tbl, audit_expr, custom_audits, &comment) {
+            Ok(outcome) if outcome.passed => TemporalStepResponse {
+                step_id: req.step_id.clone(),
+                status: "ok".to_string(),
+                rows_affected: 0,
+                connection_id: conn_id,
+                task_queue: req.task_queue.clone(),
+                audit_passed: Some(true),
+                error: None,
+            },
+            Ok(outcome) => TemporalStepResponse {
+                step_id: req.step_id.clone(),
+                status: "non_retryable".to_string(),
+                rows_affected: outcome.failing_rows as u64,
+                connection_id: conn_id,
+                task_queue: req.task_queue.clone(),
+                audit_passed: Some(false),
+                error: Some(format!(
+                    "audit `{audit_expr}` failed with {} violating row(s)",
+                    outcome.failing_rows
+                )),
+            },
+            Err(e) => TemporalStepResponse {
+                step_id: req.step_id.clone(),
+                status: "failed".to_string(),
+                rows_affected: 0,
+                connection_id: conn_id,
+                task_queue: req.task_queue.clone(),
+                audit_passed: Some(false),
+                error: Some(e),
+            },
+        };
+    }
+
+    let attributed_sql = format!("{comment}\n{}", req.sql);
+    match sql_exec.execute(&attributed_sql) {
+        Ok(res) => {
+            if let (Some(st), Some(snap_id), Some(tier), Some(s_ts), Some(e_ts)) = (
+                state,
+                req.snapshot_id.as_deref(),
+                req.tier.as_deref(),
+                req.start_ts.as_deref(),
+                req.end_ts.as_deref(),
+            ) {
+                if !s_ts.is_empty() && !e_ts.is_empty() {
+                    if let (Ok(s_ep), Ok(e_ep)) =
+                        (parse_utc_timestamp(s_ts), parse_utc_timestamp(e_ts))
+                    {
+                        if let Some(iv) = TimeInterval::new(s_ep, e_ep) {
+                            if let Err(err) =
+                                st.record_intervals(snap_id, tier, &[iv], &req.plan_id, now_ts)
+                            {
+                                return TemporalStepResponse {
+                                    step_id: req.step_id.clone(),
+                                    status: "failed".to_string(),
+                                    rows_affected: res.affected_rows,
+                                    connection_id: res.connection_id.or(conn_id),
+                                    task_queue: req.task_queue.clone(),
+                                    audit_passed: None,
+                                    error: Some(err.to_string()),
+                                };
+                            }
+                        }
+                    }
+                }
+            }
+
+            TemporalStepResponse {
+                step_id: req.step_id.clone(),
+                status: "ok".to_string(),
+                rows_affected: res.affected_rows,
+                connection_id: res.connection_id.or(conn_id),
+                task_queue: req.task_queue.clone(),
+                audit_passed: None,
+                error: None,
+            }
+        }
+        Err(e) => TemporalStepResponse {
+            step_id: req.step_id.clone(),
+            status: if req.retry_safe {
+                "failed".to_string()
+            } else {
+                "non_retryable".to_string()
+            },
+            rows_affected: 0,
+            connection_id: conn_id,
+            task_queue: req.task_queue.clone(),
+            audit_passed: None,
+            error: Some(e),
+        },
+    }
+}
+
+/// Cancel a running Doris query upon Temporal activity cancellation.
+pub fn cancel_temporal_step(
+    sql_exec: &mut dyn SqlExecutor,
+    connection_id: u32,
+) -> Result<(), String> {
+    sql_exec.kill_query(connection_id)
+}
+
+fn opt_str_json(v: &Option<String>) -> JsonValue {
+    match v {
+        Some(s) => JsonValue::String(s.clone()),
+        None => JsonValue::Null,
+    }
+}

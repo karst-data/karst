@@ -1,0 +1,21 @@
+[[test]]
+name = "silver_orders_basic"
+model = "lakehouse.silver.orders"
+env = "dev"
+start_ts = "2026-10-01 00:00:00"
+end_ts = "2026-10-02 00:00:00"
+
+[test.inputs."lakehouse.bronze.orders_raw"]
+columns = "order_id:BIGINT, customer_id:BIGINT, order_ts:DATETIME(6), net_revenue:DECIMAL(18,2), item_count:INT"
+rows = [
+  "1, 10, '2026-10-01 12:00:00', 100.00, 4",
+  "2, 20, '2026-10-01 13:00:00', 50.00, 0"
+]
+
+[test.expected]
+columns = "order_id, customer_id, order_ts, avg_item_price"
+ordered = true
+rows = [
+  "1, 10, '2026-10-01 12:00:00', 25.00",
+  "2, 20, '2026-10-01 13:00:00', NULL"
+]
