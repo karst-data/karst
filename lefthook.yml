@@ -1,0 +1,17 @@
+# Lefthook configuration for karst
+
+pre-commit:
+  parallel: true
+  commands:
+    rustfmt:
+      glob: "*.rs"
+      run: cargo fmt --all -- --check
+    clippy:
+      glob: "*.rs"
+      run: cargo clippy --workspace --all-targets -- -D warnings
+
+pre-push:
+  commands:
+    cargo-test:
+      glob: "{*.rs,Cargo.toml,Cargo.lock}"
+      run: cargo test --workspace

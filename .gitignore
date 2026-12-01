@@ -1,0 +1,6 @@
+/target
+.direnv/
+.karst-cache/
+*.db
+*.sqlite*
+.DS_Store

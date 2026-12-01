@@ -1,0 +1,339 @@
+use karst_syntax::ast::{
+    BinaryOperator, DorisBuckets, DorisDistribution, DorisKeyType, Expr, FileItem, Hint,
+    HotTierSpec, HybridWriteMode, ModelKind, SetExpr, Statement, StorageSpec, TableFactor,
+    TimeTravel,
+};
+use karst_syntax::{format_sql, normalize_sql, parse_file, parse_query};
+
+#[test]
+fn parses_and_preserves_doris_hints() {
+    let sql = r#"
+SELECT /*+ SET_VAR(parallel_pipeline_task_num = 8, query_timeout = 300), BROADCAST, LEADING(a, b) */
+  a.id,
+  b.total
+FROM orders a
+INNER JOIN /*+ BROADCAST */ customers b ON a.customer_id = b.id;
+"#;
+
+    let res = parse_query(sql);
+    assert!(
+        res.diagnostics.is_empty(),
+        "unexpected diagnostics: {:?}",
+        res.diagnostics
+    );
+    let q = res.value.expect("expected query");
+    let SetExpr::Select(sel) = &q.body else {
+        panic!("expected SELECT");
+    };
+    assert_eq!(sel.hints.len(), 3);
+    assert!(matches!(&sel.hints[0], Hint::SetVar(kvs) if kvs.len() == 2));
+    assert_eq!(sel.hints[1], Hint::Broadcast);
+    assert!(matches!(&sel.hints[2], Hint::Leading(ids) if ids.len() == 2));
+    assert_eq!(sel.from[0].joins[0].hints, vec![Hint::Broadcast]);
+
+    let formatted = format_sql(sql);
+    assert!(formatted.diagnostics.is_empty());
+    assert!(formatted.value.contains("/*+ SET_VAR("));
+    assert!(formatted.value.contains("BROADCAST"));
+    assert!(formatted.value.contains("LEADING(a, b)"));
+}
+
+#[test]
+fn trivia_preserved_by_format_and_stripped_by_normalize() {
+    let sql_a = r#"
+-- Lead comment for silver orders
+SELECT /* inline */ order_id, Net_Amount
+FROM lakehouse.bronze.orders
+WHERE status = 'paid';
+"#;
+    let sql_b = r#"
+SELECT   ORDER_ID , net_amount
+FROM LAKEHOUSE.BRONZE.ORDERS
+WHERE STATUS='paid' ;
+"#;
+
+    let fmt_a = format_sql(sql_a);
+    assert!(fmt_a.diagnostics.is_empty());
+    assert!(fmt_a.value.contains("-- Lead comment for silver orders"));
+
+    let norm_a = normalize_sql(sql_a);
+    let norm_b = normalize_sql(sql_b);
+    assert!(norm_a.diagnostics.is_empty());
+    assert!(norm_b.diagnostics.is_empty());
+    assert_eq!(norm_a.value, norm_b.value);
+}
+
+#[test]
+fn parses_all_four_model_storage_variants() {
+    let sql = r#"
+MODEL (
+  name internal.gold.customer_ltv,
+  kind INCREMENTAL_BY_UNIQUE_KEY (unique_key (customer_id)),
+  storage DORIS (
+    key UNIQUE (customer_id),
+    distributed_by HASH(customer_id) BUCKETS AUTO,
+    properties ('enable_unique_key_merge_on_write' = 'true')
+  )
+);
+SELECT customer_id, SUM(amount) AS ltv FROM lakehouse.silver.orders GROUP BY customer_id;
+
+MODEL (
+  name lakehouse.silver.orders,
+  kind INCREMENTAL_BY_TIME_RANGE (time_column order_ts, batch_size 1 DAY, lookback 2),
+  storage ICEBERG (
+    partition_by (days(order_ts), bucket(16, customer_id)),
+    properties ('write-format' = 'parquet', 'format-version' = '2')
+  ),
+  grain (order_id),
+  audits (not_null(order_id))
+);
+SELECT order_id, customer_id, order_ts FROM lakehouse.bronze.orders_raw WHERE order_ts >= @start_ts AND order_ts < @end_ts;
+
+MODEL (
+  name analytics.events,
+  kind INCREMENTAL_BY_TIME_RANGE (time_column event_ts, batch_size 1 HOUR),
+  storage HYBRID_TIERED (
+    watermark_column event_ts,
+    write_mode HOT_FIRST,
+    offload_after 1 DAY,
+    retain_hot 30 DAYS,
+    hot EXTERNAL (table = internal.raw.events_stream),
+    cold ICEBERG (
+      catalog lakehouse,
+      partition_by (days(event_ts)),
+      properties ('format-version' = '2')
+    )
+  )
+);
+SELECT event_ts, user_id FROM lakehouse.bronze.events;
+
+MODEL (
+  name internal.gold.orders_daily_mv,
+  kind MATERIALIZED_VIEW (refresh MANUAL, partition_by (order_date)),
+  storage DORIS (
+    distributed_by HASH(customer_id) BUCKETS 16,
+    indexes (INDEX idx_status (status) USING INVERTED)
+  )
+);
+SELECT DATE_TRUNC(order_ts, 'day') AS order_date, customer_id, status FROM lakehouse.silver.orders;
+"#;
+
+    let parsed = parse_file(sql);
+    assert!(
+        parsed.diagnostics.is_empty(),
+        "unexpected diagnostics: {:?}",
+        parsed.diagnostics
+    );
+    assert_eq!(parsed.value.len(), 4);
+
+    // 1. Doris MoW
+    let FileItem::Model(m1) = &parsed.value[0] else {
+        panic!("expected Model");
+    };
+    assert!(matches!(
+        m1.header.kind,
+        ModelKind::IncrementalByUniqueKey { .. }
+    ));
+    let Some(StorageSpec::Doris(d1)) = &m1.header.storage else {
+        panic!("expected Doris storage");
+    };
+    assert_eq!(
+        d1.key_model.as_ref().map(|k| &k.key_type),
+        Some(&DorisKeyType::Unique)
+    );
+    let Some(DorisDistribution::Hash { columns, buckets }) = &d1.distributed_by else {
+        panic!("expected HASH distribution");
+    };
+    assert_eq!(columns.len(), 1);
+    assert_eq!(columns[0].value, "customer_id");
+    assert_eq!(*buckets, DorisBuckets::Auto);
+
+    // 2. Gravitino Iceberg
+    let FileItem::Model(m2) = &parsed.value[1] else {
+        panic!("expected Model");
+    };
+    assert!(matches!(
+        m2.header.kind,
+        ModelKind::IncrementalByTimeRange {
+            lookback: Some(2),
+            ..
+        }
+    ));
+    assert!(matches!(m2.header.storage, Some(StorageSpec::Iceberg(_))));
+
+    // 3. Hybrid tiered with hot EXTERNAL
+    let FileItem::Model(m3) = &parsed.value[2] else {
+        panic!("expected Model");
+    };
+    let Some(StorageSpec::HybridTiered(hyb)) = &m3.header.storage else {
+        panic!("expected HybridTiered");
+    };
+    assert_eq!(hyb.write_mode, HybridWriteMode::HotFirst);
+    assert_eq!(hyb.offload_after.as_deref(), Some("1 DAY"));
+    assert_eq!(hyb.retain_hot.as_deref(), Some("30 DAYS"));
+    assert!(matches!(hyb.hot, HotTierSpec::External { .. }));
+
+    // 4. Materialized view
+    let FileItem::Model(m4) = &parsed.value[3] else {
+        panic!("expected Model");
+    };
+    assert!(matches!(m4.header.kind, ModelKind::MaterializedView { .. }));
+}
+
+#[test]
+fn parses_macro_def_and_macro_calls() {
+    let sql = r#"
+MACRO safe_div(num, den) AS
+  CASE WHEN @den = 0 OR @den IS NULL THEN NULL ELSE @num / @den END;
+
+SELECT @safe_div(revenue, qty) AS unit_price
+FROM orders
+WHERE dt >= @start_ds AND dt < @end_ds;
+"#;
+    let parsed = parse_file(sql);
+    assert!(
+        parsed.diagnostics.is_empty(),
+        "unexpected diagnostics: {:?}",
+        parsed.diagnostics
+    );
+    assert_eq!(parsed.value.len(), 2);
+    assert!(matches!(parsed.value[0], FileItem::Macro(_)));
+    let FileItem::Statement(Statement::Query(q)) = &parsed.value[1] else {
+        panic!("expected query");
+    };
+    let SetExpr::Select(s) = &q.body else {
+        panic!("expected select");
+    };
+    assert!(matches!(
+        &s.projection[0],
+        karst_syntax::ast::SelectItem::Expr {
+            expr: Expr::MacroCall { .. },
+            ..
+        }
+    ));
+}
+
+#[test]
+fn parses_doris_4x_expressions_and_iceberg_time_travel() {
+    let sql = r#"
+WITH ranked AS (
+  SELECT
+    user_id,
+    payload['device']['os'] AS os,
+    array_map(x -> x * 2, scores) AS doubled,
+    ROW_NUMBER() OVER (PARTITION BY user_id ORDER BY ts DESC) AS rn
+  FROM lakehouse.bronze.events@branch_dev FOR VERSION AS OF 987654
+  LATERAL VIEW EXPLODE(tags) t AS tag
+  WHERE body MATCH_PHRASE 'payment failed'
+    AND parent_id <=> NULL
+)
+SELECT user_id, os, doubled
+FROM ranked
+WHERE rn = 1
+UNION ALL
+SELECT user_id, 'unknown' AS os, [] AS doubled
+FROM archive_events;
+"#;
+    let parsed = parse_file(sql);
+    assert!(
+        parsed.diagnostics.is_empty(),
+        "unexpected diagnostics: {:?}",
+        parsed.diagnostics
+    );
+    let FileItem::Statement(Statement::Query(q)) = &parsed.value[0] else {
+        panic!("expected query");
+    };
+    assert_eq!(q.with.len(), 1);
+    let SetExpr::Select(cte_sel) = &q.with[0].query.body else {
+        panic!("expected CTE select");
+    };
+    let TableFactor::Table {
+        branch,
+        time_travel,
+        ..
+    } = &cte_sel.from[0].relation
+    else {
+        panic!("expected table factor");
+    };
+    assert_eq!(
+        branch.as_ref().map(|b| b.value.as_str()),
+        Some("branch_dev")
+    );
+    assert!(matches!(
+        time_travel.as_deref(),
+        Some(TimeTravel::Version(_))
+    ));
+    assert_eq!(cte_sel.from[0].lateral_views.len(), 1);
+    assert!(matches!(
+        &cte_sel.where_clause,
+        Some(Expr::BinaryOp {
+            op: BinaryOperator::And,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn parses_doris_and_iceberg_create_table_ddl() {
+    let sql = r#"
+CREATE TABLE IF NOT EXISTS internal.gold.events (
+  event_ts DATETIME(6) NOT NULL,
+  user_id BIGINT NOT NULL,
+  msg VARCHAR(512) NULL COMMENT 'message',
+  INDEX idx_msg (msg) USING INVERTED PROPERTIES ('parser' = 'unicode')
+)
+DUPLICATE KEY (event_ts, user_id)
+PARTITION BY RANGE(event_ts) ()
+DISTRIBUTED BY HASH(user_id) BUCKETS AUTO
+PROPERTIES ('replication_num' = '3');
+
+CREATE TABLE lakehouse.silver.orders (
+  order_id BIGINT NOT NULL,
+  order_ts DATETIME(6) NOT NULL
+)
+PARTITION BY (days(order_ts), bucket(16, order_id))
+PROPERTIES ('format-version' = '2');
+"#;
+
+    let parsed = parse_file(sql);
+    assert!(
+        parsed.diagnostics.is_empty(),
+        "unexpected diagnostics: {:?}",
+        parsed.diagnostics
+    );
+    assert_eq!(parsed.value.len(), 2);
+
+    let FileItem::Statement(Statement::CreateTable(doris_ct)) = &parsed.value[0] else {
+        panic!("expected CREATE TABLE");
+    };
+    assert!(doris_ct.if_not_exists);
+    assert_eq!(doris_ct.columns.len(), 3);
+    let Some(StorageSpec::Doris(d)) = &doris_ct.storage else {
+        panic!("expected Doris storage");
+    };
+    assert_eq!(d.indexes.len(), 1);
+    assert_eq!(d.indexes[0].using.as_deref(), Some("INVERTED"));
+
+    let FileItem::Statement(Statement::CreateTable(ice_ct)) = &parsed.value[1] else {
+        panic!("expected CREATE TABLE");
+    };
+    assert!(matches!(ice_ct.storage, Some(StorageSpec::Iceberg(_))));
+}
+
+#[test]
+fn error_recovery_emits_diagnostic_and_continues() {
+    let sql = r#"
+SELECT FROM broken;
+SELECT 1 AS ok;
+"#;
+    let parsed = parse_file(sql);
+    assert!(!parsed.diagnostics.is_empty());
+    let rendered = parsed.diagnostics[0].render("broken.sql", sql);
+    assert!(rendered.contains("broken.sql:2:"));
+    assert_eq!(parsed.value.len(), 2);
+    assert!(matches!(parsed.value[0], FileItem::Error(_)));
+    assert!(matches!(
+        parsed.value[1],
+        FileItem::Statement(Statement::Query(_))
+    ));
+}
