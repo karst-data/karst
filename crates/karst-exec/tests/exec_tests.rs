@@ -34,6 +34,7 @@ fn local_executor_runs_lakehouse_plan_and_promotes_state() {
         now_ts: 1_793_404_800,
         expires_at: None,
         temporal_workflow_id: None,
+        preserve_unselected_bindings: false,
     };
 
     let report = execute_plan_locally(&project, &plan, &mut mock_sql, &state, &cfg)
@@ -99,6 +100,7 @@ fn audit_failure_halts_before_promotion_leaving_env_untouched() {
         now_ts: 1_793_404_800,
         expires_at: None,
         temporal_workflow_id: Some("env-apply-prod".to_string()),
+        preserve_unselected_bindings: false,
     };
 
     let report = execute_plan_locally(&project, &plan, &mut ordered_exec, &state, &cfg).unwrap();
@@ -330,6 +332,7 @@ fn evict_hot_partitions_enforces_watermark_invariant_in_local_and_temporal() {
         now_ts: 1_793_404_800,
         expires_at: None,
         temporal_workflow_id: None,
+        preserve_unselected_bindings: false,
     };
 
     let report = execute_plan_locally(&project, &plan, &mut mock_sql, &state, &cfg)
@@ -417,6 +420,7 @@ fn rollback_environment_swaps_views_and_advances_epoch_to_previous_plan() {
             now_ts: 1_793_404_800,
             expires_at: None,
             temporal_workflow_id: None,
+            preserve_unselected_bindings: false,
         },
     )
     .expect("v1 apply succeeds");
@@ -453,6 +457,7 @@ fn rollback_environment_swaps_views_and_advances_epoch_to_previous_plan() {
             now_ts: 1_793_404_900,
             expires_at: None,
             temporal_workflow_id: None,
+            preserve_unselected_bindings: false,
         },
     )
     .expect("v2 apply succeeds");
@@ -537,6 +542,7 @@ fn state_aware_incremental_planning_skips_filled_intervals_and_applies_lookback(
             now_ts: 1_793_404_800,
             expires_at: None,
             temporal_workflow_id: None,
+            preserve_unselected_bindings: false,
         },
     )
     .expect("plan1 execution succeeds");
@@ -609,4 +615,148 @@ fn state_aware_incremental_planning_skips_filled_intervals_and_applies_lookback(
     )
     .expect("restate plan builds");
     assert_eq!(count_batches(&plan_restate, events_fqn), 48);
+}
+
+#[test]
+fn partial_apply_with_preserve_unselected_bindings_keeps_other_env_models_intact() {
+    let project = load_project(&lakehouse_root()).expect("lakehouse project loads");
+    let ctx = MacroContext::default_for_env("dev", "");
+    let state = SqliteStateStore::open_in_memory().expect("in-memory sqlite");
+
+    // 1. Full apply -> epoch 1 with all 3 models
+    let full_plan = build_dry_run_plan(&project, "dev", &ctx).expect("full plan builds");
+    let mut mock_sql = MockSqlExecutor::new();
+    let r1 = execute_plan_locally(
+        &project,
+        &full_plan,
+        &mut mock_sql,
+        &state,
+        &ExecutionConfig {
+            env_name: "dev".to_string(),
+            view_cutoff_ts: "2026-10-31 00:00:00".to_string(),
+            strategy: EnvStrategyKind::DorisView,
+            fail_fast_on_audit: true,
+            now_ts: 1_793_404_800,
+            expires_at: None,
+            temporal_workflow_id: None,
+            preserve_unselected_bindings: false,
+        },
+    )
+    .expect("full apply succeeds");
+    assert_eq!(r1.new_env_epoch, Some(1));
+    assert_eq!(state.get_environment_bindings("dev").unwrap().len(), 3);
+
+    // 2. Partial `--select orders_daily_mv` apply with preserve_unselected_bindings=true -> epoch 2 keeps all 3 bindings
+    let sel_opts = karst_core::PlanOptions {
+        model_selectors: vec!["orders_daily_mv".to_string()],
+        ..karst_core::PlanOptions::default()
+    };
+    let partial_plan =
+        karst_core::build_dry_run_plan_with_options(&project, "dev", &ctx, None, &sel_opts)
+            .expect("partial plan builds");
+    assert_eq!(partial_plan.models.len(), 1);
+
+    let r2 = execute_plan_locally(
+        &project,
+        &partial_plan,
+        &mut mock_sql,
+        &state,
+        &ExecutionConfig {
+            env_name: "dev".to_string(),
+            view_cutoff_ts: "2026-10-31 00:00:00".to_string(),
+            strategy: EnvStrategyKind::DorisView,
+            fail_fast_on_audit: true,
+            now_ts: 1_793_404_900,
+            expires_at: None,
+            temporal_workflow_id: None,
+            preserve_unselected_bindings: true,
+        },
+    )
+    .expect("partial apply succeeds");
+    assert_eq!(r2.new_env_epoch, Some(2));
+    let bindings = state.get_environment_bindings("dev").unwrap();
+    assert_eq!(bindings.len(), 3);
+    assert!(bindings
+        .iter()
+        .any(|b| b.model_name == "prod_ml.lakehouse.analytics.events"));
+}
+
+#[test]
+fn temporal_promote_environment_enforces_expected_env_epoch_fencing() {
+    let project = load_project(&lakehouse_root()).expect("lakehouse project loads");
+    let ctx = MacroContext::default_for_env("prod", "");
+    let plan = build_dry_run_plan(&project, "prod", &ctx).expect("plan builds");
+    let state = SqliteStateStore::open_in_memory().expect("in-memory sqlite");
+
+    let mut init_sql = MockSqlExecutor::new();
+    let report = execute_plan_locally(
+        &project,
+        &plan,
+        &mut init_sql,
+        &state,
+        &ExecutionConfig {
+            env_name: "prod".to_string(),
+            view_cutoff_ts: "2026-10-31 00:00:00".to_string(),
+            strategy: EnvStrategyKind::DorisView,
+            fail_fast_on_audit: true,
+            now_ts: 1_793_404_800,
+            expires_at: None,
+            temporal_workflow_id: None,
+            preserve_unselected_bindings: false,
+        },
+    )
+    .expect("initial apply succeeds");
+    assert_eq!(report.new_env_epoch, Some(1));
+
+    let stale_reqs = extract_temporal_step_requests(
+        &project,
+        &plan,
+        "wf-stale-promote",
+        0,
+        "2026-10-31 00:00:00",
+        "karst-env-apply",
+        None,
+    );
+    let stale_promote = stale_reqs
+        .iter()
+        .find(|r| r.step_kind == "PromoteEnvironment")
+        .expect("PromoteEnvironment request");
+    let mut blocked_sql = MockSqlExecutor::new();
+    let resp_stale = execute_temporal_step(
+        stale_promote,
+        &mut blocked_sql,
+        Some(&state),
+        &[],
+        1_793_404_900,
+    );
+    assert_eq!(resp_stale.status, "non_retryable");
+    assert!(resp_stale
+        .error
+        .as_deref()
+        .unwrap_or("")
+        .contains("epoch mismatch"));
+    assert!(blocked_sql.executed_sql().is_empty());
+
+    let fresh_reqs = extract_temporal_step_requests(
+        &project,
+        &plan,
+        "wf-fresh-promote",
+        1,
+        "2026-10-31 00:00:00",
+        "karst-env-apply",
+        None,
+    );
+    let fresh_promote = fresh_reqs
+        .iter()
+        .find(|r| r.step_kind == "PromoteEnvironment")
+        .expect("PromoteEnvironment request");
+    let mut ok_sql = MockSqlExecutor::new();
+    let resp_ok =
+        execute_temporal_step(fresh_promote, &mut ok_sql, Some(&state), &[], 1_793_404_900);
+    assert_eq!(
+        resp_ok.status, "ok",
+        "unexpected error: {:?}",
+        resp_ok.error
+    );
+    assert!(!ok_sql.executed_sql().is_empty());
 }

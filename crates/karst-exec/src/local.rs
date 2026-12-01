@@ -35,6 +35,9 @@ pub struct ExecutionConfig {
     pub now_ts: i64,
     pub expires_at: Option<i64>,
     pub temporal_workflow_id: Option<String>,
+    /// When true (used for `--select` subgraph runs), keep existing `environment_bindings`
+    /// entries for models not included in this partial `ExecutionPlan`.
+    pub preserve_unselected_bindings: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -411,6 +414,17 @@ pub fn execute_plan_locally(
                         virtual_ref: virtual_view_fqn,
                         view_cutoff_ts: if has_cold { cutoff_epoch } else { None },
                     });
+                }
+
+                if cfg.preserve_unselected_bindings {
+                    let prev_bindings = state
+                        .get_environment_bindings(&cfg.env_name)
+                        .map_err(|e| e.to_string())?;
+                    for b in prev_bindings {
+                        if !planned_by_name.contains_key(b.model_name.as_str()) {
+                            state_bindings.push(b);
+                        }
+                    }
                 }
 
                 let executed = match &cfg.strategy {

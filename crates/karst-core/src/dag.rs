@@ -1,6 +1,6 @@
 //! Topological DAG builder and compile-time safety guards.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use karst_semantics::{extract_query_dependencies, CanonicalTableRef};
 use karst_syntax::ast::{
@@ -138,6 +138,136 @@ impl ProjectDag {
         }
         out.push_str("\n  ]\n}");
         out
+    }
+
+    /// Resolve dbt/SQLMesh-style subgraph selectors (`model`, `+model`, `model+`, `+model+`, comma-separated).
+    pub fn select_models(
+        &self,
+        selectors: &[String],
+    ) -> Result<BTreeSet<CanonicalTableRef>, Vec<String>> {
+        let tokens: Vec<&str> = selectors
+            .iter()
+            .flat_map(|s| s.split(','))
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .collect();
+        if tokens.is_empty() {
+            return Ok(self.topo_order.iter().cloned().collect());
+        }
+
+        let mut downstream: BTreeMap<CanonicalTableRef, Vec<CanonicalTableRef>> = BTreeMap::new();
+        for (name, node) in &self.nodes {
+            for up in &node.upstream_models {
+                downstream.entry(up.clone()).or_default().push(name.clone());
+            }
+        }
+
+        let mut selected = BTreeSet::new();
+        let mut errors = Vec::new();
+
+        for tok in tokens {
+            let include_upstream = tok.starts_with('+');
+            let after_prefix = tok.strip_prefix('+').unwrap_or(tok);
+            let include_downstream = after_prefix.ends_with('+');
+            let raw_name = after_prefix
+                .strip_suffix('+')
+                .unwrap_or(after_prefix)
+                .trim();
+            if raw_name.is_empty() {
+                errors.push(format!("invalid empty model selector `{tok}`"));
+                continue;
+            }
+            let needle = raw_name.to_ascii_lowercase();
+            let matches: Vec<&CanonicalTableRef> = self
+                .topo_order
+                .iter()
+                .filter(|m| {
+                    let fqn = m.display_fqn();
+                    fqn == needle || fqn.ends_with(&format!(".{needle}"))
+                })
+                .collect();
+
+            let seed = match matches.as_slice() {
+                [single] => (*single).clone(),
+                [] => {
+                    errors.push(format!("selector `{tok}` matched no models"));
+                    continue;
+                }
+                many => {
+                    let names: Vec<String> = many.iter().map(|m| m.display_fqn()).collect();
+                    errors.push(format!(
+                        "selector `{tok}` is ambiguous: {}",
+                        names.join(", ")
+                    ));
+                    continue;
+                }
+            };
+
+            selected.insert(seed.clone());
+
+            if include_upstream {
+                let mut queue = VecDeque::from([seed.clone()]);
+                while let Some(cur) = queue.pop_front() {
+                    if let Some(node) = self.nodes.get(&cur) {
+                        for up in &node.upstream_models {
+                            if selected.insert(up.clone()) {
+                                queue.push_back(up.clone());
+                            }
+                        }
+                    }
+                }
+            }
+
+            if include_downstream {
+                let mut queue = VecDeque::from([seed]);
+                while let Some(cur) = queue.pop_front() {
+                    if let Some(children) = downstream.get(&cur) {
+                        for child in children {
+                            if selected.insert(child.clone()) {
+                                queue.push_back(child.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if errors.is_empty() {
+            Ok(selected)
+        } else {
+            Err(errors)
+        }
+    }
+
+    /// Return a subgraph preserving topological order over only the models in `selected`.
+    #[must_use]
+    pub fn filter_subset(&self, selected: &BTreeSet<CanonicalTableRef>) -> Self {
+        let topo_order = self
+            .topo_order
+            .iter()
+            .filter(|m| selected.contains(*m))
+            .cloned()
+            .collect();
+        let mut nodes = BTreeMap::new();
+        for (name, node) in &self.nodes {
+            if !selected.contains(name) {
+                continue;
+            }
+            nodes.insert(
+                name.clone(),
+                ModelNode {
+                    name: node.name.clone(),
+                    upstream_models: node
+                        .upstream_models
+                        .iter()
+                        .filter(|u| selected.contains(*u))
+                        .cloned()
+                        .collect(),
+                    external_sources: node.external_sources.clone(),
+                },
+            );
+        }
+        Self { topo_order, nodes }
     }
 }
 

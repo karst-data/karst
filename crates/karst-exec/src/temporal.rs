@@ -526,6 +526,39 @@ pub fn execute_temporal_step(
     );
     let conn_id = sql_exec.connection_id();
 
+    if req.step_kind == "PromoteEnvironment" {
+        if let Some(st) = state {
+            let actual_epoch = match st.get_environment(&req.env_name) {
+                Ok(env) => env.map_or(0, |e| e.env_epoch),
+                Err(e) => {
+                    return TemporalStepResponse {
+                        step_id: req.step_id.clone(),
+                        status: "failed".to_string(),
+                        rows_affected: 0,
+                        connection_id: conn_id,
+                        task_queue: req.task_queue.clone(),
+                        audit_passed: None,
+                        error: Some(e.to_string()),
+                    };
+                }
+            };
+            if actual_epoch != req.expected_env_epoch {
+                return TemporalStepResponse {
+                    step_id: req.step_id.clone(),
+                    status: "non_retryable".to_string(),
+                    rows_affected: 0,
+                    connection_id: conn_id,
+                    task_queue: req.task_queue.clone(),
+                    audit_passed: None,
+                    error: Some(format!(
+                        "environment `{}` epoch mismatch: expected {}, found {}",
+                        req.env_name, req.expected_env_epoch, actual_epoch
+                    )),
+                };
+            }
+        }
+    }
+
     if req.step_kind == "EvictHotPartitions" {
         if let (Some(st), Some(before_ts)) = (state, req.end_ts.as_deref()) {
             let before_epoch = match parse_utc_timestamp(before_ts) {

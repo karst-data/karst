@@ -179,20 +179,20 @@ fn print_usage() {
            karst deps    <file>\n  \
            karst check   <file>\n  \
            karst init    <project_dir>\n  \
-           karst dag     <project_dir> [--dot | --json]\n  \
-           karst plan    <project_dir> [--env <env>] [--state <db|postgres://...>] [--start <ts>] [--end <ts>] [--cutoff <ts>] [--evict-hot-before <ts>] [--restate] [--plugin <file.wasm>] [--json]\n  \
-           karst apply   <project_dir> [--env <env>] --state <db|postgres://...> [--start <ts>] [--end <ts>] [--cutoff <ts>] [--evict-hot-before <ts>] [--restate] [--ttl <secs>] [--gravitino <url>] --dry-run\n  \
+           karst dag     <project_dir> [--select <sel>] [--dot | --json]\n  \
+           karst plan    <project_dir> [--env <env>] [--state <db|postgres://...>] [--select <sel>] [--start <ts>] [--end <ts>] [--cutoff <ts>] [--evict-hot-before <ts>] [--restate] [--plugin <file.wasm>] [--json]\n  \
+           karst apply   <project_dir> [--env <env>] --state <db|postgres://...> [--select <sel>] [--start <ts>] [--end <ts>] [--cutoff <ts>] [--evict-hot-before <ts>] [--restate] [--ttl <secs>] [--gravitino <url>] --dry-run\n  \
            karst status  --state <db|postgres://...> [--env <env>]\n  \
            karst envs    --state <db|postgres://...>\n  \
            karst history --state <db|postgres://...> [--env <env>] [--limit <n>]\n  \
            karst rollback --state <db|postgres://...> [--env <env>] [--to-plan <id>] [--strategy <doris_view|iceberg_wap>] [--dry-run | --doris-host <h> ...]\n  \
            karst expire-env --state <db|postgres://...> --env <env> [--ttl <secs>]\n  \
            karst lineage      <project_dir> <model>.<column>\n  \
-           karst render       <project_dir> [--env <env>] [--cutoff <ts>]\n  \
+           karst render       <project_dir> [--env <env>] [--state <db|postgres://...>] [--select <sel>] [--start <ts>] [--end <ts>] [--cutoff <ts>] [--restate]\n  \
            karst catalog-sync <--gravitino <url> --metalake <ml> --catalog <cat> --schema <sch> | --doris-host <h> --schema <sch>> [--out <catalog.toml>]\n  \
            karst drift        <project_dir> --model <name> <--live-ddl <sql_file> | --doris-host <h> ...>\n  \
            karst test         <project_dir> [--test <name>] [--render-only | --doris-host <h> ...]\n  \
-           karst export-steps <project_dir> [--env <env>] [--workflow-id <id>] [--cutoff <ts>] [--task-queue <q>]\n  \
+           karst export-steps <project_dir> [--env <env>] [--state <db|postgres://...>] [--select <sel>] [--start <ts>] [--end <ts>] [--restate] [--evict-hot-before <ts>] [--plugin <file.wasm>] [--workflow-id <id>] [--cutoff <ts>] [--task-queue <q>]\n  \
            karst exec-step    --payload <json_file> [--state <db|postgres://...>] [--dry-run | --doris-host <h> ...]\n  \
            karst gc           --state <db|postgres://...> [--keep-recent <n>] [--dry-run | --doris-host <h> ...]\n  \
            karst cancel-step  --connection-id <id> [--dry-run | --doris-host <h> ...]\n  \
@@ -776,27 +776,54 @@ fn cmd_render(root: &Path, flags: &[String]) {
     };
 
     let mut env_name = project.config.default_env.clone();
-    let mut cutoff = "2026-10-31 00:00:00".to_string();
+    let mut state_path: Option<String> = None;
+    let mut cutoff_override: Option<String> = None;
+    let mut restate = false;
+    let mut model_selectors: Vec<String> = Vec::new();
+    let mut ctx = MacroContext::default_for_env(&env_name, "");
+
     let mut i = 0;
     while i < flags.len() {
-        match flags[i].as_str() {
+        let flag = flags[i].as_str();
+        let next_val = || {
+            flags.get(i + 1).cloned().unwrap_or_else(|| {
+                eprintln!("error: `{flag}` requires a value");
+                process::exit(2);
+            })
+        };
+        match flag {
             "--env" => {
-                if let Some(v) = flags.get(i + 1) {
-                    env_name = v.clone();
-                    i += 2;
-                } else {
-                    eprintln!("error: `--env` requires a value");
-                    process::exit(2);
-                }
+                env_name = next_val();
+                ctx.env = env_name.clone();
+                i += 2;
+            }
+            "--state" => {
+                state_path = Some(next_val());
+                i += 2;
+            }
+            "--start" => {
+                let v = next_val();
+                ctx.start_ts = v.clone();
+                ctx.start_ds = v.chars().take(10).collect();
+                i += 2;
+            }
+            "--end" => {
+                let v = next_val();
+                ctx.end_ts = v.clone();
+                ctx.end_ds = v.chars().take(10).collect();
+                i += 2;
             }
             "--cutoff" => {
-                if let Some(v) = flags.get(i + 1) {
-                    cutoff = v.clone();
-                    i += 2;
-                } else {
-                    eprintln!("error: `--cutoff` requires a value");
-                    process::exit(2);
-                }
+                cutoff_override = Some(next_val());
+                i += 2;
+            }
+            "--select" => {
+                model_selectors.push(next_val());
+                i += 2;
+            }
+            "--restate" => {
+                restate = true;
+                i += 1;
             }
             other => {
                 eprintln!("error: unknown flag `{other}`");
@@ -805,8 +832,38 @@ fn cmd_render(root: &Path, flags: &[String]) {
         }
     }
 
-    let ctx = MacroContext::default_for_env(&env_name, "");
-    let plan = match build_dry_run_plan(&project, &env_name, &ctx) {
+    let mut plan_opts = PlanOptions {
+        model_selectors,
+        ..PlanOptions::default()
+    };
+    if let Some(ref spec) = state_path {
+        let store = open_state_store(spec).unwrap_or_else(|e| {
+            eprintln!("state error: {e}");
+            process::exit(1);
+        });
+        if let Err(e) = populate_state_plan_options(
+            &project,
+            &env_name,
+            &ctx,
+            None,
+            store.as_ref(),
+            restate,
+            &mut plan_opts,
+        ) {
+            eprintln!("plan state error: {e}");
+            process::exit(1);
+        }
+    }
+    let cutoff = cutoff_override.unwrap_or_else(|| {
+        plan_opts
+            .view_cutoffs
+            .values()
+            .next()
+            .cloned()
+            .unwrap_or_else(|| "2026-10-31 00:00:00".to_string())
+    });
+
+    let plan = match build_dry_run_plan_with_options(&project, &env_name, &ctx, None, &plan_opts) {
         Ok(p) => p,
         Err(errs) => {
             for e in errs {
@@ -1030,10 +1087,27 @@ JOIN lakehouse.raw.country_codes AS c
 fn cmd_dag(root: &Path, flags: &[String]) {
     let mut dot_output = false;
     let mut json_output = false;
-    for flag in flags {
-        match flag.as_str() {
-            "--dot" => dot_output = true,
-            "--json" => json_output = true,
+    let mut selectors: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < flags.len() {
+        match flags[i].as_str() {
+            "--dot" => {
+                dot_output = true;
+                i += 1;
+            }
+            "--json" => {
+                json_output = true;
+                i += 1;
+            }
+            "--select" => {
+                if let Some(v) = flags.get(i + 1) {
+                    selectors.push(v.clone());
+                    i += 2;
+                } else {
+                    eprintln!("error: `--select` requires a selector value");
+                    process::exit(2);
+                }
+            }
             other => {
                 eprintln!("error: unknown flag `{other}`");
                 process::exit(2);
@@ -1051,7 +1125,7 @@ fn cmd_dag(root: &Path, flags: &[String]) {
         }
     };
 
-    let dag = match build_dag(&project) {
+    let mut dag = match build_dag(&project) {
         Ok(d) => d,
         Err(errs) => {
             for e in errs {
@@ -1060,6 +1134,20 @@ fn cmd_dag(root: &Path, flags: &[String]) {
             process::exit(1);
         }
     };
+
+    if !selectors.is_empty() {
+        match dag.select_models(&selectors) {
+            Ok(selected) => {
+                dag = dag.filter_subset(&selected);
+            }
+            Err(errs) => {
+                for e in errs {
+                    eprintln!("select error: {e}");
+                }
+                process::exit(1);
+            }
+        }
+    }
 
     let val_errors = validate_project(&project);
     for e in &val_errors {
@@ -1112,6 +1200,7 @@ fn cmd_plan(root: &Path, flags: &[String]) {
     let mut cutoff_override: Option<String> = None;
     let mut evict_hot_before: Option<String> = None;
     let mut restate = false;
+    let mut model_selectors: Vec<String> = Vec::new();
     let mut ctx = MacroContext::default_for_env(&env_name, "");
 
     let mut i = 0;
@@ -1191,6 +1280,15 @@ fn cmd_plan(root: &Path, flags: &[String]) {
                 restate = true;
                 i += 1;
             }
+            "--select" => {
+                if let Some(v) = flags.get(i + 1) {
+                    model_selectors.push(v.clone());
+                    i += 2;
+                } else {
+                    eprintln!("error: `--select` requires a selector value");
+                    process::exit(2);
+                }
+            }
             other => {
                 eprintln!("error: unknown flag `{other}`");
                 process::exit(2);
@@ -1198,35 +1296,7 @@ fn cmd_plan(root: &Path, flags: &[String]) {
         }
     }
 
-    let plugin_set = if plugin_paths.is_empty() {
-        None
-    } else {
-        let mut plugins = Vec::with_capacity(plugin_paths.len());
-        for path in &plugin_paths {
-            let plugin = WasmPlugin::from_file(Path::new(path)).unwrap_or_else(|e| {
-                eprintln!("plugin error ({path}): {e}");
-                process::exit(1);
-            });
-            plugins.push(plugin);
-        }
-        Some(WasmPluginSet::new(plugins))
-    };
-    if let Some(ref set) = plugin_set {
-        let generated = set
-            .generate_all(&project.config.project_name, &env_name, "{}")
-            .unwrap_or_else(|e| {
-                eprintln!("plugin generate_models error: {e}");
-                process::exit(1);
-            });
-        for gm in generated {
-            if let Err(errs) = inject_virtual_model(&mut project, &gm.virtual_path, &gm.sql) {
-                for err in errs {
-                    eprintln!("generated model error: {err}");
-                }
-                process::exit(1);
-            }
-        }
-    }
+    let plugin_set = load_plugin_set(&plugin_paths, &mut project, &env_name);
 
     let opened_store = state_path.as_deref().map(|spec| {
         open_state_store(spec).unwrap_or_else(|e| {
@@ -1240,6 +1310,7 @@ fn cmd_plan(root: &Path, flags: &[String]) {
 
     let mut plan_opts = PlanOptions {
         evict_hot_before,
+        model_selectors,
         ..PlanOptions::default()
     };
     if let Some(ref store) = opened_store {
@@ -1389,6 +1460,7 @@ fn cmd_apply(root: &Path, flags: &[String]) {
     let mut gravitino_token: Option<String> = None;
     let mut ttl_secs: Option<i64> = None;
     let mut restate = false;
+    let mut model_selectors: Vec<String> = Vec::new();
     let mut doris = DorisCliOpts::default();
     let mut ctx = MacroContext::default_for_env(&env_name, "");
 
@@ -1473,6 +1545,10 @@ fn cmd_apply(root: &Path, flags: &[String]) {
                 restate = true;
                 i += 1;
             }
+            "--select" => {
+                model_selectors.push(next_val());
+                i += 2;
+            }
             "--ttl" => {
                 let raw = next_val();
                 let secs = raw
@@ -1509,8 +1585,10 @@ fn cmd_apply(root: &Path, flags: &[String]) {
         eprintln!("state error: {e}");
         process::exit(1);
     });
+    let preserve_unselected = !model_selectors.is_empty();
     let mut plan_opts = PlanOptions {
         evict_hot_before,
+        model_selectors,
         ..PlanOptions::default()
     };
     if let Err(e) = populate_state_plan_options(
@@ -1550,6 +1628,7 @@ fn cmd_apply(root: &Path, flags: &[String]) {
         now_ts,
         expires_at: ttl_secs.map(|s| now_ts + s),
         temporal_workflow_id: workflow_id,
+        preserve_unselected_bindings: preserve_unselected,
     };
 
     let mut exec = open_executor(dry_run, &doris);
@@ -1747,8 +1826,42 @@ fn cmd_test(root: &Path, flags: &[String]) {
     }
 }
 
+fn load_plugin_set(
+    plugin_paths: &[String],
+    project: &mut karst_core::LoadedProject,
+    env_name: &str,
+) -> Option<WasmPluginSet> {
+    if plugin_paths.is_empty() {
+        return None;
+    }
+    let mut plugins = Vec::with_capacity(plugin_paths.len());
+    for path in plugin_paths {
+        let plugin = WasmPlugin::from_file(Path::new(path)).unwrap_or_else(|e| {
+            eprintln!("plugin error ({path}): {e}");
+            process::exit(1);
+        });
+        plugins.push(plugin);
+    }
+    let set = WasmPluginSet::new(plugins);
+    let generated = set
+        .generate_all(&project.config.project_name, env_name, "{}")
+        .unwrap_or_else(|e| {
+            eprintln!("plugin generate_models error: {e}");
+            process::exit(1);
+        });
+    for gm in generated {
+        if let Err(errs) = inject_virtual_model(project, &gm.virtual_path, &gm.sql) {
+            for err in errs {
+                eprintln!("generated model error: {err}");
+            }
+            process::exit(1);
+        }
+    }
+    Some(set)
+}
+
 fn cmd_export_steps(root: &Path, flags: &[String]) {
-    let project = match load_project(root) {
+    let mut project = match load_project(root) {
         Ok(p) => p,
         Err(errs) => {
             for e in errs {
@@ -1759,10 +1872,16 @@ fn cmd_export_steps(root: &Path, flags: &[String]) {
     };
 
     let mut env_name = project.config.default_env.clone();
+    let mut state_path: Option<String> = None;
     let mut workflow_id = format!("env-apply-{env_name}");
-    let mut cutoff = "2026-10-31 00:00:00".to_string();
+    let mut cutoff_override: Option<String> = None;
+    let mut evict_hot_before: Option<String> = None;
+    let mut restate = false;
+    let mut model_selectors: Vec<String> = Vec::new();
+    let mut plugin_paths: Vec<String> = Vec::new();
     let mut task_queue = "karst-exec".to_string();
     let mut doris_profile: Option<String> = None;
+    let mut ctx = MacroContext::default_for_env(&env_name, "");
 
     let mut i = 0;
     while i < flags.len() {
@@ -1776,7 +1895,24 @@ fn cmd_export_steps(root: &Path, flags: &[String]) {
         match flag {
             "--env" => {
                 env_name = next_val();
+                ctx.env = env_name.clone();
                 workflow_id = format!("env-apply-{env_name}");
+                i += 2;
+            }
+            "--state" => {
+                state_path = Some(next_val());
+                i += 2;
+            }
+            "--start" => {
+                let v = next_val();
+                ctx.start_ts = v.clone();
+                ctx.start_ds = v.chars().take(10).collect();
+                i += 2;
+            }
+            "--end" => {
+                let v = next_val();
+                ctx.end_ts = v.clone();
+                ctx.end_ds = v.chars().take(10).collect();
                 i += 2;
             }
             "--workflow-id" => {
@@ -1784,7 +1920,11 @@ fn cmd_export_steps(root: &Path, flags: &[String]) {
                 i += 2;
             }
             "--cutoff" => {
-                cutoff = next_val();
+                cutoff_override = Some(next_val());
+                i += 2;
+            }
+            "--evict-hot-before" => {
+                evict_hot_before = Some(next_val());
                 i += 2;
             }
             "--task-queue" => {
@@ -1794,6 +1934,18 @@ fn cmd_export_steps(root: &Path, flags: &[String]) {
             "--profile" => {
                 doris_profile = Some(next_val());
                 i += 2;
+            }
+            "--select" => {
+                model_selectors.push(next_val());
+                i += 2;
+            }
+            "--plugin" => {
+                plugin_paths.push(next_val());
+                i += 2;
+            }
+            "--restate" => {
+                restate = true;
+                i += 1;
             }
             other => {
                 eprintln!("error: unknown flag `{other}`");
@@ -1810,19 +1962,67 @@ fn cmd_export_steps(root: &Path, flags: &[String]) {
             .and_then(|e| e.doris_profile.clone());
     }
 
-    let ctx = MacroContext::default_for_env(&env_name, "");
-    let plan = build_dry_run_plan(&project, &env_name, &ctx).unwrap_or_else(|errs| {
-        for e in errs {
-            eprintln!("plan error: {e}");
+    let plugin_set = load_plugin_set(&plugin_paths, &mut project, &env_name);
+    let plugin_eval: Option<&dyn ExternalMacroEvaluator> = plugin_set
+        .as_ref()
+        .map(|s| s as &dyn ExternalMacroEvaluator);
+
+    let mut plan_opts = PlanOptions {
+        evict_hot_before,
+        model_selectors,
+        ..PlanOptions::default()
+    };
+    let mut expected_env_epoch: i64 = 0;
+    if let Some(ref spec) = state_path {
+        let store = open_state_store(spec).unwrap_or_else(|e| {
+            eprintln!("state error: {e}");
+            process::exit(1);
+        });
+        expected_env_epoch = store
+            .get_environment(&env_name)
+            .unwrap_or_else(|e| {
+                eprintln!("state error: {e}");
+                process::exit(1);
+            })
+            .map_or(0, |e| e.env_epoch);
+        if let Err(e) = populate_state_plan_options(
+            &project,
+            &env_name,
+            &ctx,
+            plugin_eval,
+            store.as_ref(),
+            restate,
+            &mut plan_opts,
+        ) {
+            eprintln!("plan state error: {e}");
+            process::exit(1);
         }
-        process::exit(1);
+    }
+    if let Some(ref c) = cutoff_override {
+        plan_opts.view_cutoffs.insert("*".to_string(), c.clone());
+    }
+    let cutoff = cutoff_override.unwrap_or_else(|| {
+        plan_opts
+            .view_cutoffs
+            .values()
+            .next()
+            .cloned()
+            .unwrap_or_else(|| "2026-10-31 00:00:00".to_string())
     });
+
+    let plan = build_dry_run_plan_with_options(&project, &env_name, &ctx, plugin_eval, &plan_opts)
+        .unwrap_or_else(|errs| {
+            for e in errs {
+                eprintln!("plan error: {e}");
+            }
+            process::exit(1);
+        });
 
     let steps = extract_temporal_step_requests(
         &project,
         &plan,
         &workflow_id,
-        0,
+        expected_env_epoch,
         &cutoff,
         &task_queue,
         doris_profile.as_deref(),

@@ -1018,3 +1018,67 @@ fn incremental_snapshot_is_invariant_across_time_windows_and_splits_explicit_bat
         .count();
     assert_eq!(event_batches, 0);
 }
+
+#[test]
+fn model_subgraph_selection_preserves_upstream_hashes_and_filters_steps() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/lakehouse");
+    let project = load_project(&root).expect("lakehouse project loads");
+    let dag = build_dag(&project).expect("dag builds");
+
+    let up_sel = dag
+        .select_models(&["+orders_daily_mv".to_string()])
+        .expect("+orders_daily_mv selects");
+    let up_fqns: Vec<String> = dag
+        .filter_subset(&up_sel)
+        .topo_order
+        .iter()
+        .map(CanonicalTableRef::display_fqn)
+        .collect();
+    assert_eq!(
+        up_fqns,
+        vec![
+            "prod_ml.lakehouse.silver.orders",
+            "prod_ml.internal.gold.orders_daily_mv",
+        ]
+    );
+
+    let down_sel = dag
+        .select_models(&["silver.orders+".to_string()])
+        .expect("silver.orders+ selects");
+    assert_eq!(down_sel.len(), 2);
+    assert!(dag.select_models(&["does_not_exist".to_string()]).is_err());
+
+    let ctx = MacroContext::default_for_env("prod", "");
+    let full_plan = build_dry_run_plan(&project, "prod", &ctx).expect("full plan succeeds");
+    let full_mv = full_plan
+        .models
+        .iter()
+        .find(|m| m.name == "prod_ml.internal.gold.orders_daily_mv")
+        .unwrap();
+
+    let sel_opts = PlanOptions {
+        model_selectors: vec!["orders_daily_mv".to_string()],
+        ..PlanOptions::default()
+    };
+    let sel_plan = build_dry_run_plan_with_options(&project, "prod", &ctx, None, &sel_opts)
+        .expect("selected plan succeeds");
+    assert_eq!(sel_plan.models.len(), 1);
+    assert_eq!(
+        sel_plan.models[0].name,
+        "prod_ml.internal.gold.orders_daily_mv"
+    );
+    assert_eq!(
+        sel_plan.models[0].fingerprints.data_hash,
+        full_mv.fingerprints.data_hash
+    );
+    assert_eq!(
+        sel_plan.models[0].fingerprints.snapshot_id,
+        full_mv.fingerprints.snapshot_id
+    );
+    assert!(!sel_plan.steps.iter().any(|s| matches!(
+        s,
+        PlanStep::RunIntervalBatch(b)
+            if b.model == "prod_ml.lakehouse.silver.orders"
+                || b.model == "prod_ml.lakehouse.analytics.events"
+    )));
+}

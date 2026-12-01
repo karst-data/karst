@@ -1,6 +1,6 @@
 //! Dry-run `ExecutionPlan` builder and JSON serializer.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
 use karst_semantics::CanonicalTableRef;
@@ -165,6 +165,8 @@ pub struct PlanOptions {
     /// Optional explicit `[start_ts, end_ts)` batch windows per model FQN.
     /// When present with an empty `Vec`, all requested intervals are already filled and 0 batches are emitted.
     pub interval_batches: BTreeMap<String, Vec<(String, String)>>,
+    /// Optional dbt/SQLMesh-style model selectors (`model`, `+model`, `model+`, `+model+`).
+    pub model_selectors: Vec<String>,
 }
 
 /// Parse an interval batch size specification (e.g. `"1 DAY"`, `"1 HOUR"`, `"15 MINUTES"`)
@@ -322,6 +324,11 @@ pub fn build_dry_run_plan_with_options(
     if !val_errors.is_empty() {
         return Err(val_errors);
     }
+    let selected_set: Option<BTreeSet<CanonicalTableRef>> = if options.model_selectors.is_empty() {
+        None
+    } else {
+        Some(dag.select_models(&options.model_selectors)?)
+    };
 
     let model_by_name: BTreeMap<&CanonicalTableRef, &LoadedModel> = project
         .models
@@ -468,6 +475,9 @@ pub fn build_dry_run_plan_with_options(
             }
         }
         data_hashes.insert(name.clone(), fingerprints.data_hash.clone());
+        if selected_set.as_ref().is_some_and(|s| !s.contains(name)) {
+            continue;
+        }
 
         let expanded_query = lin.and_then(|l| l.expanded_query.as_ref());
         let write_semantics = determine_write_semantics(model);
@@ -887,6 +897,7 @@ pub fn build_dry_run_plan_with_options(
         topo_order: dag
             .topo_order
             .iter()
+            .filter(|m| selected_set.as_ref().is_none_or(|s| s.contains(*m)))
             .map(CanonicalTableRef::display_fqn)
             .collect(),
         models: planned_models,

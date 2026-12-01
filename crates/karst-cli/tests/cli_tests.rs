@@ -796,3 +796,152 @@ fn cli_incremental_state_aware_plan_apply_skip_and_restate() {
     );
     assert_eq!(event_batches_from_json(&stdout_str(&out)).len(), 2);
 }
+
+#[test]
+fn cli_select_subgraph_and_state_aware_export_steps_epoch_fencing() {
+    let tmp = TempDir::new("karst_cli_e2e_select_fencing");
+    let state_db = tmp.path().join("state.db");
+    let db = state_db.to_str().unwrap();
+    let lh = lakehouse_dir();
+    let lh_str = lh.to_str().unwrap();
+
+    // 1. `dag --select orders_daily_mv --json` returns 1 node
+    let out = run_karst(&["dag", lh_str, "--select", "orders_daily_mv", "--json"]);
+    assert!(
+        out.status.success(),
+        "dag --select stderr: {}",
+        stderr_str(&out)
+    );
+    let dag_one = parse_json(&stdout_str(&out)).expect("dag single JSON");
+    assert_eq!(
+        dag_one
+            .get("nodes")
+            .and_then(JsonValue::as_array)
+            .map(<[_]>::len),
+        Some(1)
+    );
+
+    // 2. `dag --select +orders_daily_mv --json` returns 2 nodes (silver.orders + orders_daily_mv)
+    let out = run_karst(&["dag", lh_str, "--select", "+orders_daily_mv", "--json"]);
+    assert!(
+        out.status.success(),
+        "dag --select +stderr: {}",
+        stderr_str(&out)
+    );
+    let dag_up = parse_json(&stdout_str(&out)).expect("dag upstream JSON");
+    assert_eq!(
+        dag_up
+            .get("nodes")
+            .and_then(JsonValue::as_array)
+            .map(<[_]>::len),
+        Some(2)
+    );
+
+    // 3. Full apply -> epoch 1, then partial `--select orders_daily_mv` apply -> epoch 2 preserving all 3 models
+    let out = run_karst(&["apply", lh_str, "--env", "dev", "--state", db, "--dry-run"]);
+    assert!(
+        out.status.success(),
+        "full apply stderr: {}",
+        stderr_str(&out)
+    );
+    assert!(stdout_str(&out).contains("env_epoch=1"));
+
+    let out = run_karst(&[
+        "apply",
+        lh_str,
+        "--env",
+        "dev",
+        "--state",
+        db,
+        "--select",
+        "orders_daily_mv",
+        "--dry-run",
+    ]);
+    assert!(
+        out.status.success(),
+        "partial apply stderr: {}",
+        stderr_str(&out)
+    );
+    assert!(stdout_str(&out).contains("env_epoch=2"));
+
+    let out = run_karst(&["status", "--state", db, "--env", "dev"]);
+    assert!(out.status.success(), "status stderr: {}", stderr_str(&out));
+    let status_txt = stdout_str(&out);
+    assert!(status_txt.contains("orders_daily_mv"));
+    assert!(status_txt.contains("silver.orders"));
+    assert!(status_txt.contains("analytics.events"));
+
+    // 4. State-aware `export-steps` stamps `expected_env_epoch = 2` and filters subgraph `silver.orders+`
+    let out = run_karst(&[
+        "export-steps",
+        lh_str,
+        "--env",
+        "dev",
+        "--state",
+        db,
+        "--select",
+        "silver.orders+",
+        "--start",
+        "2026-10-30 00:00:00",
+        "--end",
+        "2026-10-30 02:00:00",
+    ]);
+    assert!(
+        out.status.success(),
+        "export-steps stderr: {}",
+        stderr_str(&out)
+    );
+    let steps_raw = stdout_str(&out);
+    let steps_json = parse_json(&steps_raw).expect("export-steps JSON array");
+    let JsonValue::Array(items) = steps_json else {
+        panic!("expected array from export-steps");
+    };
+    assert!(!items.is_empty());
+    for item in &items {
+        assert_eq!(
+            item.get("expected_env_epoch").and_then(JsonValue::as_i64),
+            Some(2)
+        );
+        assert_ne!(
+            item.get("model").and_then(JsonValue::as_str),
+            Some("prod_ml.lakehouse.analytics.events")
+        );
+    }
+
+    // 5. Stale `PromoteEnvironment` payload fails deterministically with `non_retryable` epoch mismatch
+    let promote_line = steps_raw
+        .lines()
+        .map(str::trim)
+        .find(|l| l.starts_with('{') && l.contains("\"step_kind\":\"PromoteEnvironment\""))
+        .expect("PromoteEnvironment step line")
+        .trim_end_matches(',');
+    assert!(promote_line.contains("\"expected_env_epoch\":2"));
+    let stale_payload =
+        promote_line.replace("\"expected_env_epoch\":2", "\"expected_env_epoch\":0");
+
+    let stale_path = tmp.path().join("stale_promote.json");
+    fs::write(&stale_path, stale_payload).unwrap();
+
+    let out = run_karst(&[
+        "exec-step",
+        "--payload",
+        stale_path.to_str().unwrap(),
+        "--state",
+        db,
+        "--dry-run",
+    ]);
+    assert!(
+        !out.status.success(),
+        "stale PromoteEnvironment must fail epoch fencing"
+    );
+    let stale_resp = parse_json(&stdout_str(&out)).expect("stale exec-step JSON response");
+    assert_eq!(
+        stale_resp.get("status").and_then(JsonValue::as_str),
+        Some("non_retryable")
+    );
+    assert!(stale_resp
+        .get("error")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("")
+        .contains("epoch mismatch"));
+}
