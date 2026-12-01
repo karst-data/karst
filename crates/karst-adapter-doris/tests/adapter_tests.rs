@@ -456,3 +456,63 @@ fn virtual_env_doris_and_iceberg_wap_round_trip() {
         );
     }
 }
+
+#[test]
+fn sync_doris_schema_parses_show_tables_and_create_ddl_into_snapshot() {
+    use karst_adapter_doris::sync_doris_schema;
+    use karst_semantics::{CanonicalTableRef, StorageKind};
+
+    let mut mock = MockSqlExecutor::new();
+    // 1. SHOW TABLES FROM internal.bronze;
+    mock.push_response(QueryResult {
+        columns: vec!["Tables_in_bronze".to_string()],
+        rows: vec![vec![Some("orders_raw".to_string())]],
+        affected_rows: 0,
+        connection_id: None,
+    });
+    // 2. SHOW CREATE TABLE internal.bronze.orders_raw;
+    let live_ddl = r#"
+CREATE TABLE `orders_raw` (
+  `order_id` BIGINT NOT NULL,
+  `net_revenue` DECIMAL(18, 2) NULL COMMENT 'net order total'
+) ENGINE=OLAP
+DUPLICATE KEY(`order_id`)
+DISTRIBUTED BY HASH(`order_id`) BUCKETS 8
+PROPERTIES ("replication_num" = "3");
+"#;
+    mock.push_response(QueryResult {
+        columns: vec!["Table".to_string(), "Create Table".to_string()],
+        rows: vec![vec![
+            Some("orders_raw".to_string()),
+            Some(live_ddl.to_string()),
+        ]],
+        affected_rows: 0,
+        connection_id: None,
+    });
+
+    let snap = sync_doris_schema(&mut mock, Some("prod_ml"), "internal", "bronze")
+        .expect("sync_doris_schema succeeds");
+    assert_eq!(snap.tables.len(), 1);
+    let key = CanonicalTableRef {
+        metalake: Some("prod_ml".to_string()),
+        catalog: Some("internal".to_string()),
+        schema: Some("bronze".to_string()),
+        table: "orders_raw".to_string(),
+    };
+    let meta = &snap.tables[&key];
+    assert_eq!(meta.storage, StorageKind::DorisInternal);
+    assert_eq!(meta.columns.len(), 2);
+    assert_eq!(meta.columns[0].data_type, DataType::BigInt);
+    assert!(!meta.columns[0].nullable);
+    assert_eq!(
+        meta.columns[1].data_type,
+        DataType::Decimal {
+            precision: 18,
+            scale: 2
+        }
+    );
+    assert_eq!(
+        meta.properties.get("replication_num").map(String::as_str),
+        Some("3")
+    );
+}

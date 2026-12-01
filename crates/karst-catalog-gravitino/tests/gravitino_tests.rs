@@ -362,3 +362,53 @@ fn gravitino_six_endpoints_and_snapshot_schema() {
         Some("updateComment")
     );
 }
+
+#[test]
+fn push_promotion_metadata_sends_karst_properties_via_put() {
+    use karst_catalog_gravitino::PromotionMetadata;
+
+    let (base, captured) = spawn_mock_http_server(vec![(
+        "PUT",
+        "/api/metalakes/prod_ml/catalogs/lakehouse/schemas/silver/tables/orders",
+        MockRoute {
+            status: 200,
+            chunked: false,
+            body: r#"{"code":0}"#.to_string(),
+        },
+    )]);
+
+    let client = GravitinoClient::new(base, HttpAuth::Bearer("tok".to_string()));
+    client
+        .push_promotion_metadata(&PromotionMetadata {
+            metalake: "prod_ml",
+            catalog: "lakehouse",
+            schema: "silver",
+            table: "orders",
+            plan_id: "plan_abc123",
+            env_name: "prod",
+            env_epoch: 7,
+            snapshot_id: "snap_999",
+            data_hash: "data_888",
+        })
+        .expect("push_promotion_metadata succeeds");
+
+    let log = captured.lock().unwrap();
+    assert_eq!(log.len(), 1);
+    assert_eq!(log[0].method, "PUT");
+    let body = parse_json(&log[0].body).unwrap();
+    let updates = body.get("updates").unwrap().as_array().unwrap();
+    assert_eq!(updates.len(), 5);
+    assert_eq!(
+        updates[0].get("property").and_then(|v| v.as_str()),
+        Some("karst.env")
+    );
+    assert_eq!(
+        updates[0].get("value").and_then(|v| v.as_str()),
+        Some("prod")
+    );
+    assert_eq!(
+        updates[1].get("property").and_then(|v| v.as_str()),
+        Some("karst.env_epoch")
+    );
+    assert_eq!(updates[1].get("value").and_then(|v| v.as_str()), Some("7"));
+}

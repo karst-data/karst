@@ -1,6 +1,6 @@
 # karst Architecture RFC
 
-**Status:** Phase 1 Foundation  
+**Status:** Phases 1–4 Implemented (11 pure-Rust crates, zero crates.io dependencies)  
 **Target Engines:** Apache Doris 4.x+ (Nereids) & Apache Iceberg (via Apache Gravitino)  
 **Orchestration:** Temporal (`EnvApplyWorkflow`, `EnvGcWorkflow`) + local `LocalExecutor`
 
@@ -195,3 +195,4 @@ Identical schema across local SQLite and production Postgres via `sqlx`:
 1. **Phase 1 — Compiler & Dry-Run Planner:** `karst-syntax` (Doris 4.x + Iceberg + `@macro` lexer/parser/formatter with non-fatal diagnostics), `karst-semantics` (4-part refs, type/drift guards, hint classification, CTE-aware dependencies, lineage), `karst-cli` (`parse`, `fmt`, `deps`, `check`, dry-run `plan`).
 2. **Phase 2 — Live Doris + Gravitino Engine:** `karst-catalog-gravitino`, `karst-catalog-doris`, `karst-state` (`sqlx` SQLite/Postgres), `karst-adapter-doris` (MySQL wire, Stream Load, `SHOW ALTER TABLE` polling, `KILL QUERY`), `DorisViewEnv`, `HYBRID_TIERED` + `MTMV`, CTE-injected `karst test`, `LocalExecutor` + Temporal step runner.
 3. **Phase 3 — WASM Plugins, Lakehouse Native Envs & Migration Dialects:** `karst-wasm` (`wasmtime` ABI v1), `IcebergBranchWapEnv` / `IcebergViewEnv`, and composable source dialect rewrite passes (e.g. Spark/Hive/Postgres → Doris) in `karst-dialects`.
+4. **Phase 4 — `SCD_TYPE_2` & Watermark Enforcement, Language Server & Live Sync:** `SCD_TYPE_2` lifecycle rendering, watermark-aware `HYBRID_TIERED` backfill splitting & `EvictHotPartitions`, PostgreSQL Wire `StateStore` (`postgres://`), pure-Rust `karst-lsp` (`karst lsp`), live Doris catalog sync (`karst-adapter-doris`), and Gravitino promotion push-back.

@@ -6,10 +6,10 @@ use std::process;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use karst_adapter_doris::{
-    detect_doris_drift_from_ddl, DorisMysqlConfig, DorisMysqlExecutor, DriftStatus,
-    MockSqlExecutor, SqlExecutor,
+    detect_doris_drift_from_ddl, sync_doris_schema, DorisMysqlConfig, DorisMysqlExecutor,
+    DriftStatus, MockSqlExecutor, SqlExecutor,
 };
-use karst_catalog_gravitino::{GravitinoClient, HttpAuth};
+use karst_catalog_gravitino::{GravitinoClient, HttpAuth, PromotionMetadata};
 use karst_core::{
     build_dag, build_dry_run_plan, build_dry_run_plan_with_options, build_project_lineage,
     expand_query, inject_virtual_model, load_project, render_catalog_toml, render_plan_sql,
@@ -159,11 +159,11 @@ fn print_usage() {
            karst check   <file>\n  \
            karst dag     <project_dir>\n  \
            karst plan    <project_dir> [--env <env>] [--state <db|postgres://...>] [--start <ts>] [--end <ts>] [--cutoff <ts>] [--evict-hot-before <ts>] [--plugin <file.wasm>] [--json]\n  \
-           karst apply   <project_dir> [--env <env>] --state <db|postgres://...> [--start <ts>] [--end <ts>] [--cutoff <ts>] [--evict-hot-before <ts>] --dry-run\n  \
+           karst apply   <project_dir> [--env <env>] --state <db|postgres://...> [--start <ts>] [--end <ts>] [--cutoff <ts>] [--evict-hot-before <ts>] [--gravitino <url>] --dry-run\n  \
            karst status  --state <db|postgres://...> [--env <env>]\n  \
            karst lineage      <project_dir> <model>.<column>\n  \
            karst render       <project_dir> [--env <env>] [--cutoff <ts>]\n  \
-           karst catalog-sync --gravitino <url> --metalake <ml> --catalog <cat> --schema <sch> [--iceberg <url>] [--iceberg-prefix <pfx>] [--user <u>] [--token <t>] [--out <catalog.toml>]\n  \
+           karst catalog-sync <--gravitino <url> --metalake <ml> --catalog <cat> --schema <sch> | --doris-host <h> --schema <sch>> [--out <catalog.toml>]\n  \
            karst drift        <project_dir> --model <name> --live-ddl <sql_file>\n  \
            karst test         <project_dir> [--test <name>] [--render-only | --doris-host <h> ...]\n  \
            karst export-steps <project_dir> [--env <env>] [--workflow-id <id>] [--cutoff <ts>] [--task-queue <q>]\n  \
@@ -476,10 +476,15 @@ fn cmd_catalog_sync(flags: &[String]) {
     let mut user: Option<String> = None;
     let mut token: Option<String> = None;
     let mut out_path: Option<String> = None;
+    let mut doris = DorisCliOpts::default();
 
     let mut i = 0;
     while i < flags.len() {
         let flag = flags[i].as_str();
+        if let Some(consumed) = doris.try_consume(flag, &flags[i..]) {
+            i += consumed;
+            continue;
+        }
         let next_val = || {
             flags.get(i + 1).cloned().unwrap_or_else(|| {
                 eprintln!("error: `{flag}` requires a value");
@@ -530,33 +535,54 @@ fn cmd_catalog_sync(flags: &[String]) {
         }
     }
 
-    let (Some(url), Some(ml), Some(cat), Some(sch)) = (gravitino_url, metalake, catalog, schema)
-    else {
-        eprintln!(
-            "error: `catalog-sync` requires --gravitino, --metalake, --catalog, and --schema"
-        );
-        process::exit(2);
-    };
+    let (snapshot, scope_label) = if doris.host.is_some() && gravitino_url.is_none() {
+        let Some(sch) = schema else {
+            eprintln!("error: Doris `catalog-sync` requires `--schema <sch>`");
+            process::exit(2);
+        };
+        let cat = catalog.unwrap_or_else(|| "internal".to_string());
+        let mut exec = open_executor(false, &doris);
+        let snap = sync_doris_schema(exec.as_mut(), metalake.as_deref(), &cat, &sch)
+            .unwrap_or_else(|e| {
+                eprintln!("doris catalog-sync error: {e}");
+                process::exit(1);
+            });
+        let label = match &metalake {
+            Some(ml) => format!("{ml}.{cat}.{sch}"),
+            None => format!("{cat}.{sch}"),
+        };
+        (snap, label)
+    } else {
+        let (Some(url), Some(ml), Some(cat), Some(sch)) =
+            (gravitino_url, metalake, catalog, schema)
+        else {
+            eprintln!(
+                "error: `catalog-sync` requires --gravitino, --metalake, --catalog, and --schema (or --doris-host and --schema)"
+            );
+            process::exit(2);
+        };
 
-    let auth = match (token, user) {
-        (Some(t), _) => HttpAuth::Bearer(t),
-        (None, Some(u)) => HttpAuth::Simple(u),
-        (None, None) => HttpAuth::None,
-    };
+        let auth = match (token, user) {
+            (Some(t), _) => HttpAuth::Bearer(t),
+            (None, Some(u)) => HttpAuth::Simple(u),
+            (None, None) => HttpAuth::None,
+        };
 
-    let client = GravitinoClient::new(url, auth);
-    let snapshot = client
-        .snapshot_schema(
-            &ml,
-            &cat,
-            &sch,
-            iceberg_url.as_deref(),
-            iceberg_prefix.as_deref(),
-        )
-        .unwrap_or_else(|e| {
-            eprintln!("catalog-sync error: {e}");
-            process::exit(1);
-        });
+        let client = GravitinoClient::new(url, auth);
+        let snap = client
+            .snapshot_schema(
+                &ml,
+                &cat,
+                &sch,
+                iceberg_url.as_deref(),
+                iceberg_prefix.as_deref(),
+            )
+            .unwrap_or_else(|e| {
+                eprintln!("catalog-sync error: {e}");
+                process::exit(1);
+            });
+        (snap, format!("{ml}.{cat}.{sch}"))
+    };
 
     let rendered = render_catalog_toml(&snapshot);
     match out_path {
@@ -566,7 +592,7 @@ fn cmd_catalog_sync(flags: &[String]) {
                 process::exit(1);
             });
             println!(
-                "Wrote {} table(s) from `{ml}.{cat}.{sch}` to {path}",
+                "Wrote {} table(s) from `{scope_label}` to {path}",
                 snapshot.tables.len()
             );
         }
@@ -1205,6 +1231,9 @@ fn cmd_apply(root: &Path, flags: &[String]) {
     let mut evict_hot_before: Option<String> = None;
     let mut strategy = EnvStrategyKind::DorisView;
     let mut workflow_id: Option<String> = None;
+    let mut gravitino_url: Option<String> = None;
+    let mut gravitino_user: Option<String> = None;
+    let mut gravitino_token: Option<String> = None;
     let mut doris = DorisCliOpts::default();
     let mut ctx = MacroContext::default_for_env(&env_name, "");
 
@@ -1267,6 +1296,18 @@ fn cmd_apply(root: &Path, flags: &[String]) {
             }
             "--workflow-id" => {
                 workflow_id = Some(next_val());
+                i += 2;
+            }
+            "--gravitino" => {
+                gravitino_url = Some(next_val());
+                i += 2;
+            }
+            "--gravitino-user" => {
+                gravitino_user = Some(next_val());
+                i += 2;
+            }
+            "--gravitino-token" => {
+                gravitino_token = Some(next_val());
                 i += 2;
             }
             "--dry-run" => {
@@ -1368,6 +1409,46 @@ fn cmd_apply(root: &Path, flags: &[String]) {
             }
         }
         process::exit(1);
+    }
+
+    if let (Some(g_url), Some(epoch)) = (gravitino_url, report.new_env_epoch) {
+        let auth = match (gravitino_token, gravitino_user) {
+            (Some(t), _) => HttpAuth::Bearer(t),
+            (None, Some(u)) => HttpAuth::Simple(u),
+            (None, None) => HttpAuth::None,
+        };
+        let client = GravitinoClient::new(g_url, auth);
+        let model_by_fqn: BTreeMap<String, &karst_core::LoadedModel> = project
+            .models
+            .iter()
+            .map(|m| (m.canonical_name.display_fqn(), m))
+            .collect();
+        let mut pushed = 0usize;
+        for pm in &plan.models {
+            let Some(lm) = model_by_fqn.get(&pm.name).copied() else {
+                continue;
+            };
+            let cn = &lm.canonical_name;
+            if let (Some(ml), Some(cat), Some(sch)) = (&cn.metalake, &cn.catalog, &cn.schema) {
+                let meta = PromotionMetadata {
+                    metalake: ml,
+                    catalog: cat,
+                    schema: sch,
+                    table: &cn.table,
+                    plan_id: &report.plan_id,
+                    env_name: &report.env_name,
+                    env_epoch: epoch,
+                    snapshot_id: &pm.fingerprints.snapshot_id,
+                    data_hash: &pm.fingerprints.data_hash,
+                };
+                if let Err(e) = client.push_promotion_metadata(&meta) {
+                    eprintln!("gravitino push-back error (`{}`): {e}", pm.name);
+                    process::exit(1);
+                }
+                pushed += 1;
+            }
+        }
+        println!("Pushed Gravitino promotion metadata for {pushed} table(s)");
     }
 }
 

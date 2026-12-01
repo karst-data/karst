@@ -73,6 +73,19 @@ impl TableUpdate {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PromotionMetadata<'a> {
+    pub metalake: &'a str,
+    pub catalog: &'a str,
+    pub schema: &'a str,
+    pub table: &'a str,
+    pub plan_id: &'a str,
+    pub env_name: &'a str,
+    pub env_epoch: i64,
+    pub snapshot_id: &'a str,
+    pub data_hash: &'a str,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IcebergRef {
     pub snapshot_id: i64,
     pub ref_type: String,
@@ -309,6 +322,39 @@ impl GravitinoClient {
             ));
         }
         Ok(())
+    }
+
+    /// Push Karst promotion metadata properties back to Gravitino after environment promotion.
+    pub fn push_promotion_metadata(&self, meta: &PromotionMetadata<'_>) -> Result<(), String> {
+        let updates = [
+            TableUpdate::SetProperty {
+                property: "karst.env".to_string(),
+                value: meta.env_name.to_string(),
+            },
+            TableUpdate::SetProperty {
+                property: "karst.env_epoch".to_string(),
+                value: meta.env_epoch.to_string(),
+            },
+            TableUpdate::SetProperty {
+                property: "karst.plan_id".to_string(),
+                value: meta.plan_id.to_string(),
+            },
+            TableUpdate::SetProperty {
+                property: "karst.snapshot_id".to_string(),
+                value: meta.snapshot_id.to_string(),
+            },
+            TableUpdate::SetProperty {
+                property: "karst.data_hash".to_string(),
+                value: meta.data_hash.to_string(),
+            },
+        ];
+        self.update_table(
+            meta.metalake,
+            meta.catalog,
+            meta.schema,
+            meta.table,
+            &updates,
+        )
     }
 
     /// Endpoint 6: `GET {iceberg_base}/v1/{prefix}/namespaces/{ns}/tables/{tbl}`
