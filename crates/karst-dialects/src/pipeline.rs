@@ -5,6 +5,7 @@ use karst_syntax::{format_file, parse_file, Severity};
 
 use crate::dialect::{RewriteNote, RewritePass, SourceDialect, TranspileResult};
 use crate::postgres::PostgresPass;
+use crate::snowflake::SnowflakePass;
 use crate::spark_hive::SparkHivePass;
 use crate::trino::TrinoPass;
 use crate::types::TypeMappingPass;
@@ -30,6 +31,10 @@ impl TranspilePipeline {
             }
             SourceDialect::Trino => {
                 passes.push(Box::new(TrinoPass));
+                passes.push(Box::new(TypeMappingPass { source }));
+            }
+            SourceDialect::Snowflake => {
+                passes.push(Box::new(SnowflakePass));
                 passes.push(Box::new(TypeMappingPass { source }));
             }
         }

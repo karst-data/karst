@@ -532,6 +532,253 @@ pub fn find_references(
     out
 }
 
+fn is_builtin_macro_name(name: &str) -> bool {
+    let with_at = if name.starts_with('@') {
+        name.to_ascii_lowercase()
+    } else {
+        format!("@{}", name.to_ascii_lowercase())
+    };
+    BUILTIN_MACROS.iter().any(|(b, _, _)| *b == with_at)
+}
+
+fn find_model_span_at_offset(
+    source: &str,
+    offset: usize,
+    target: &CanonicalTableRef,
+    def_ml: Option<&str>,
+    def_cat: Option<&str>,
+    def_sch: Option<&str>,
+) -> Option<Span> {
+    let parsed = parse_file(source);
+    for item in &parsed.value {
+        if let FileItem::Model(m) = item {
+            let s = m.header.name.span;
+            if offset >= s.start as usize
+                && offset <= s.end as usize
+                && CanonicalTableRef::resolve(&m.header.name, def_ml, def_cat, def_sch).as_ref()
+                    == Some(target)
+            {
+                return Some(s);
+            }
+        }
+    }
+    for tref in extract_file_dependencies(&parsed.value) {
+        let s = tref.span;
+        if offset >= s.start as usize
+            && offset <= s.end as usize
+            && CanonicalTableRef::resolve(&tref, def_ml, def_cat, def_sch).as_ref() == Some(target)
+        {
+            return Some(s);
+        }
+    }
+    None
+}
+
+/// Validate rename eligibility at `(line, character)` and return `{ range, placeholder }`.
+#[must_use]
+pub fn prepare_rename(
+    uri: &str,
+    source: &str,
+    line: u32,
+    character: u32,
+    workspace_root: Option<&Path>,
+    open_docs: &BTreeMap<String, String>,
+) -> Option<JsonValue> {
+    let word = extract_word_at(source, line, character);
+    if word.is_empty() {
+        return None;
+    }
+    let offset = lsp_pos_to_offset(source, line, character);
+
+    if word.starts_with('@') {
+        if is_builtin_macro_name(&word) {
+            return None;
+        }
+        for tok in tokenize(source).tokens {
+            if let TokenKind::MacroIdent(name) = tok.kind {
+                if offset >= tok.span.start as usize && offset <= tok.span.end as usize {
+                    let ident_span = Span::new(tok.span.start + 1, tok.span.end);
+                    return Some(json_obj(vec![
+                        ("range", span_to_lsp_range(source, ident_span)),
+                        ("placeholder", json_str(name)),
+                    ]));
+                }
+            }
+        }
+        return None;
+    }
+
+    for item in parse_file(source).value {
+        if let FileItem::Macro(def) = item {
+            let s = def.name.span;
+            if offset >= s.start as usize && offset <= s.end as usize {
+                return Some(json_obj(vec![
+                    ("range", span_to_lsp_range(source, s)),
+                    ("placeholder", json_str(def.name.value)),
+                ]));
+            }
+        }
+    }
+
+    let root = resolve_project_root(uri, workspace_root)?;
+    let project = load_project_with_overrides(&root, open_docs)?;
+    let target = match_project_model(&project, &word)?;
+    let span = find_model_span_at_offset(
+        source,
+        offset,
+        &target.canonical_name,
+        project.config.default_metalake.as_deref(),
+        project.config.default_catalog.as_deref(),
+        project.config.default_schema.as_deref(),
+    )?;
+    let placeholder = source
+        .get(span.start as usize..span.end as usize)
+        .unwrap_or(&word)
+        .to_string();
+    Some(json_obj(vec![
+        ("range", span_to_lsp_range(source, span)),
+        ("placeholder", json_str(placeholder)),
+    ]))
+}
+
+/// Rename a workspace-scoped user macro (`@name` / `MACRO name`) or model (`TableRef`).
+#[must_use]
+pub fn rename_symbol(
+    uri: &str,
+    source: &str,
+    line: u32,
+    character: u32,
+    new_name: &str,
+    workspace_root: Option<&Path>,
+    open_docs: &BTreeMap<String, String>,
+) -> Option<JsonValue> {
+    let new_trimmed = new_name.trim();
+    if new_trimmed.is_empty() {
+        return None;
+    }
+    let word = extract_word_at(source, line, character);
+    if word.is_empty() {
+        return None;
+    }
+    let offset = lsp_pos_to_offset(source, line, character);
+
+    let mut macro_target: Option<String> = word.strip_prefix('@').map(str::to_string);
+    if macro_target.is_none() {
+        for item in parse_file(source).value {
+            if let FileItem::Macro(def) = item {
+                let s = def.name.span;
+                if (offset >= s.start as usize && offset <= s.end as usize)
+                    || def.name.value.eq_ignore_ascii_case(&word)
+                {
+                    macro_target = Some(def.name.value);
+                    break;
+                }
+            }
+        }
+    }
+
+    let files = collect_workspace_sql_files(uri, source, workspace_root, open_docs);
+    let mut seen: BTreeSet<(String, u32, u32)> = BTreeSet::new();
+    let mut edits_by_uri: BTreeMap<String, Vec<JsonValue>> = BTreeMap::new();
+
+    if let Some(macro_name) = macro_target {
+        if is_builtin_macro_name(&macro_name) {
+            return None;
+        }
+        let clean_new = new_trimmed.strip_prefix('@').unwrap_or(new_trimmed);
+        if clean_new.is_empty() {
+            return None;
+        }
+        for (file_uri, file_src) in &files {
+            for item in parse_file(file_src).value {
+                if let FileItem::Macro(def) = item {
+                    let s = def.name.span;
+                    if def.name.value.eq_ignore_ascii_case(&macro_name)
+                        && seen.insert((file_uri.clone(), s.start, s.end))
+                    {
+                        edits_by_uri
+                            .entry(file_uri.clone())
+                            .or_default()
+                            .push(json_obj(vec![
+                                ("range", span_to_lsp_range(file_src, s)),
+                                ("newText", json_str(clean_new)),
+                            ]));
+                    }
+                }
+            }
+            for tok in tokenize(file_src).tokens {
+                if let TokenKind::MacroIdent(name) = tok.kind {
+                    let s = tok.span;
+                    if name.eq_ignore_ascii_case(&macro_name)
+                        && seen.insert((file_uri.clone(), s.start, s.end))
+                    {
+                        edits_by_uri
+                            .entry(file_uri.clone())
+                            .or_default()
+                            .push(json_obj(vec![
+                                ("range", span_to_lsp_range(file_src, s)),
+                                ("newText", json_str(format!("@{clean_new}"))),
+                            ]));
+                    }
+                }
+            }
+        }
+    } else {
+        let root = resolve_project_root(uri, workspace_root)?;
+        let project = load_project_with_overrides(&root, open_docs)?;
+        let target = match_project_model(&project, &word)?;
+        let def_ml = project.config.default_metalake.as_deref();
+        let def_cat = project.config.default_catalog.as_deref();
+        let def_sch = project.config.default_schema.as_deref();
+
+        for (file_uri, file_src) in &files {
+            let parsed = parse_file(file_src);
+            for item in &parsed.value {
+                if let FileItem::Model(m) = item {
+                    let s = m.header.name.span;
+                    if CanonicalTableRef::resolve(&m.header.name, def_ml, def_cat, def_sch).as_ref()
+                        == Some(&target.canonical_name)
+                        && seen.insert((file_uri.clone(), s.start, s.end))
+                    {
+                        edits_by_uri
+                            .entry(file_uri.clone())
+                            .or_default()
+                            .push(json_obj(vec![
+                                ("range", span_to_lsp_range(file_src, s)),
+                                ("newText", json_str(new_trimmed)),
+                            ]));
+                    }
+                }
+            }
+            for tref in extract_file_dependencies(&parsed.value) {
+                let s = tref.span;
+                if CanonicalTableRef::resolve(&tref, def_ml, def_cat, def_sch).as_ref()
+                    == Some(&target.canonical_name)
+                    && seen.insert((file_uri.clone(), s.start, s.end))
+                {
+                    edits_by_uri
+                        .entry(file_uri.clone())
+                        .or_default()
+                        .push(json_obj(vec![
+                            ("range", span_to_lsp_range(file_src, s)),
+                            ("newText", json_str(new_trimmed)),
+                        ]));
+                }
+            }
+        }
+    }
+
+    if edits_by_uri.is_empty() {
+        return None;
+    }
+
+    let changes_map: BTreeMap<String, JsonValue> = edits_by_uri
+        .into_iter()
+        .map(|(u, edits)| (u, json_arr(edits)))
+        .collect();
+    Some(json_obj(vec![("changes", JsonValue::Object(changes_map))]))
+}
+
 #[must_use]
 pub fn complete_at(
     uri: &str,

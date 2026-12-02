@@ -155,3 +155,44 @@ GROUP BY DATE_TRUNC('day', started_at), NVL(channel, 'direct');
     assert!(res.sql.contains("ARRAY_AGG(DISTINCT page)"));
     assert_clean_doris_parse(&res.sql);
 }
+
+#[test]
+fn snowflake_to_doris_rewrites_and_round_trips() {
+    let sf_sql = r#"
+SELECT
+  IFF(flag > 0, NVL(label, 'none'), TO_VARCHAR(code)) AS lbl,
+  NVL2(opt, opt, 'fallback') AS opt_val,
+  ZEROIFNULL(cnt) AS safe_cnt,
+  DATE_TRUNC('day', ts) AS dt,
+  DATEADD(day, 7, ts) AS next_wk,
+  DATEDIFF(day, s, e) AS day_diff,
+  PARSE_JSON(raw_json) AS parsed,
+  LISTAGG(tag, ',') AS tags,
+  a || b AS ab,
+  CAST(raw_json AS VARIANT) AS payload_var,
+  CAST(ts AS TIMESTAMP_NTZ) AS ts_ntz,
+  CAST(amount AS NUMBER(18, 2)) AS amt
+FROM sf_events
+WHERE EQUAL_NULL(a, b);
+"#;
+
+    let res =
+        transpile_sql(sf_sql, SourceDialect::Snowflake).expect("snowflake transpile succeeds");
+    assert!(res
+        .sql
+        .contains("IF(flag > 0, COALESCE(label, 'none'), CAST(code AS STRING))"));
+    assert!(res.sql.contains("IF(opt IS NOT NULL, opt, 'fallback')"));
+    assert!(res.sql.contains("COALESCE(cnt, 0)"));
+    assert!(res.sql.contains("DATE_TRUNC(ts, 'day')"));
+    assert!(res.sql.contains("DATE_ADD(ts, INTERVAL 7 DAY)"));
+    assert!(res.sql.contains("DATEDIFF(e, s)"));
+    assert!(res.sql.contains("JSON_PARSE(raw_json)"));
+    assert!(res.sql.contains("GROUP_CONCAT(tag, ',')"));
+    assert!(res.sql.contains("CONCAT(a, b)"));
+    assert!(res.sql.contains("CAST(raw_json AS JSON)"));
+    assert!(res.sql.contains("CAST(ts AS DATETIME(6))"));
+    assert!(res.sql.contains("CAST(amount AS DECIMAL(18, 2))"));
+    assert!(res.sql.contains("a <=> b"));
+
+    assert_clean_doris_parse(&res.sql);
+}

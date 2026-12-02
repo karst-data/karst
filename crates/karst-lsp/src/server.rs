@@ -8,7 +8,7 @@ use karst_catalog_gravitino::{parse_json, JsonValue};
 
 use crate::analysis::{
     complete_at, compute_diagnostics, document_symbols, find_references, format_document,
-    goto_definition, hover_at,
+    goto_definition, hover_at, prepare_rename, rename_symbol,
 };
 use crate::protocol::{
     json_arr, json_bool, json_int, json_obj, json_str, jsonrpc_error, jsonrpc_notification,
@@ -80,6 +80,10 @@ impl LspServer {
                     ("hoverProvider", json_bool(true)),
                     ("definitionProvider", json_bool(true)),
                     ("referencesProvider", json_bool(true)),
+                    (
+                        "renameProvider",
+                        json_obj(vec![("prepareProvider", json_bool(true))]),
+                    ),
                     ("documentFormattingProvider", json_bool(true)),
                     ("documentSymbolProvider", json_bool(true)),
                     (
@@ -280,6 +284,57 @@ impl LspServer {
                     })
                     .unwrap_or_default();
                 vec![jsonrpc_response(req_id, json_arr(locs))]
+            }
+            "textDocument/prepareRename" => {
+                let Some(req_id) = id else {
+                    return Vec::new();
+                };
+                let Some((uri, line, character)) = extract_text_pos(params) else {
+                    return vec![jsonrpc_response(req_id, JsonValue::Null)];
+                };
+                let result = self
+                    .open_docs
+                    .get(&uri)
+                    .and_then(|src| {
+                        prepare_rename(
+                            &uri,
+                            src,
+                            line,
+                            character,
+                            self.workspace_root.as_deref(),
+                            &self.open_docs,
+                        )
+                    })
+                    .unwrap_or(JsonValue::Null);
+                vec![jsonrpc_response(req_id, result)]
+            }
+            "textDocument/rename" => {
+                let Some(req_id) = id else {
+                    return Vec::new();
+                };
+                let Some((uri, line, character)) = extract_text_pos(params) else {
+                    return vec![jsonrpc_response(req_id, JsonValue::Null)];
+                };
+                let new_name = params
+                    .and_then(|p| p.get("newName"))
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or_default();
+                let result = self
+                    .open_docs
+                    .get(&uri)
+                    .and_then(|src| {
+                        rename_symbol(
+                            &uri,
+                            src,
+                            line,
+                            character,
+                            new_name,
+                            self.workspace_root.as_deref(),
+                            &self.open_docs,
+                        )
+                    })
+                    .unwrap_or(JsonValue::Null);
+                vec![jsonrpc_response(req_id, result)]
             }
             "textDocument/completion" => {
                 let Some(req_id) = id else {

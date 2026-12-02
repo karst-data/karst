@@ -1963,6 +1963,11 @@ impl Parser {
                 Ok(Expr::Ident(Ident::new("*", false, span)))
             }
             TokenKind::Ident(_) | TokenKind::QuotedIdent { .. } => self.parse_ident_or_call(),
+            TokenKind::Keyword(Keyword::If)
+                if matches!(self.peek_kind_at(1), Some(TokenKind::LParen)) =>
+            {
+                self.parse_ident_or_call()
+            }
             TokenKind::Keyword(k) if k.is_non_reserved_ident() => self.parse_ident_or_call(),
             other => {
                 self.error(

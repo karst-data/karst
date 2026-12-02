@@ -10,14 +10,14 @@ A pure-Rust (`edition = "2021"`, zero external crates.io dependencies) SQL compi
 | --- | --- |
 | `karst-syntax` | Pure-Rust SQL lexer, parser, AST, and formatter supporting `.ksql` annotations, multi-dialect syntax, and postfix `::TYPE` casts |
 | `karst-semantics` | Logical type system, schema binding, column-level lineage tracing, and semantic validation |
-| `karst-dialects` | Multi-dialect transpiler (`spark`, `hive`, `postgres`, `trino` -> Apache Doris 4.x) |
+| `karst-dialects` | Multi-dialect transpiler (`spark`, `hive`, `postgres`, `trino`, `snowflake` -> Apache Doris 4.x) |
 | `karst-core` | Project loader, macro expansion (`expand_query_with_plugins`), SHA-256 content-addressed fingerprinting, DAG construction, and topological execution planning |
 | `karst-state` | `StateStore` trait with `SqliteStateStore` and pure-Rust PostgreSQL Wire Protocol v3.0 `PostgresStateStore` (`BEGIN`/`FOR UPDATE` concurrency control, watermarks, epoch fencing) |
 | `karst-catalog-gravitino` | Apache Gravitino & Iceberg REST catalog client and `catalog-sync` metadata synchronization |
 | `karst-adapter-doris` | Apache Doris 4.x DDL/DML SQL rendering, `drift` detection against live DDL, and execution helpers |
 | `karst-exec` | `LocalExecutor` step runner, data quality audit execution, and CTE unit test runner |
 | `karst-wasm` | Pure-Rust WASM 1.0 interpreter, ABI v1 host bindings (`WasmPlugin`, `WasmPluginSet`), Tier-1 plan linting (`lint_plan`), and Tier-2 macro evaluation (`eval_macro`) |
-| `karst-lsp` | Pure-Rust Language Server Protocol server over stdio (diagnostics, formatting, hover, go-to-definition, completion, documentSymbol, references) |
+| `karst-lsp` | Pure-Rust Language Server Protocol server over stdio (diagnostics, formatting, hover, go-to-definition, completion, documentSymbol, references, prepareRename, rename) |
 | `karst-cli` | `karst` CLI binary exposing compilation, planning, execution, transpilation, LSP, and plugin subcommands |
 
 ### Temporal Orchestrator (`temporal/go/`)
@@ -54,6 +54,7 @@ cargo run -q -p karst-cli -- render examples/lakehouse [--state karst.db] [--sel
 cargo run -q -p karst-cli -- apply examples/lakehouse --state karst.db [--env pr_42 --ttl 3600] [--select <sel>] [--live-ddl-dir ddls/] [--restate] --dry-run
 cargo run -q -p karst-cli -- status --state postgres://postgres:secret@127.0.0.1:5432/karst --env prod
 cargo run -q -p karst-cli -- envs --state karst.db
+cargo run -q -p karst-cli -- diff --state karst.db --from prod --to pr_99 [--json]
 cargo run -q -p karst-cli -- history --state karst.db --env prod --limit 20
 cargo run -q -p karst-cli -- rollback --state karst.db --env pr_42 --dry-run
 cargo run -q -p karst-cli -- expire-env --state karst.db --env pr_42
@@ -65,7 +66,7 @@ cargo run -q -p karst-cli -- audit examples/lakehouse [--model <name>] [--state 
 cargo run -q -p karst-cli -- catalog-sync --gravitino <url> --metalake <ml> --catalog <cat> --schema <sch>
 cargo run -q -p karst-cli -- drift examples/lakehouse --model <name> <--live-ddl <sql_file> | --doris-host <h>>
 cargo run -q -p karst-cli -- stream-load data.csv --database <db> --table <tbl> --fe-host <h> [--dry-run]
-cargo run -q -p karst-cli -- transpile query.sql --from postgres --explain
+cargo run -q -p karst-cli -- transpile query.sql --from <postgres|spark|hive|trino|snowflake|doris> --explain
 cargo run -q -p karst-cli -- plugin inspect /path/to/plugin.wasm
 cargo run -q -p karst-cli -- export-steps examples/lakehouse --env prod --state karst.db [--select <sel>] [--live-ddl-dir ddls/] --workflow-id env-apply-prod
 cargo run -q -p karst-cli -- exec-step --payload step.json [--project examples/lakehouse] --dry-run

@@ -369,3 +369,105 @@ fn lsp_references_finds_macro_and_model_usages_across_project() {
         "declaration should be excluded when includeDeclaration=false: {model_uris:?}"
     );
 }
+
+#[test]
+fn lsp_prepare_rename_and_rename_updates_macro_and_model_across_files() {
+    let root = fs::canonicalize(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/lakehouse"),
+    )
+    .unwrap();
+    let root_uri = path_to_uri(&root);
+
+    let silver_path = root.join("models/silver_orders.sql");
+    let silver_uri = path_to_uri(&silver_path);
+    let silver_src = fs::read_to_string(&silver_path).unwrap();
+
+    let math_path = root.join("macros/math.sql");
+    let math_uri = path_to_uri(&math_path);
+    let math_src = fs::read_to_string(&math_path).unwrap();
+
+    let mut srv = LspServer::new();
+    let init_out = srv.handle_message(&format!(
+        r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"rootUri":"{root_uri}","capabilities":{{}}}}}}"#
+    ));
+    let init_json = parse_json(&init_out[0]).unwrap();
+    assert_eq!(
+        init_json
+            .get("result")
+            .and_then(|r| r.get("capabilities"))
+            .and_then(|c| c.get("renameProvider"))
+            .and_then(|rp| rp.get("prepareProvider"))
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+
+    srv.handle_message(&format!(
+        r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"{silver_uri}","languageId":"sql","version":1,"text":{}}}}}}}"#,
+        JsonValue::String(silver_src).to_json_string()
+    ));
+    srv.handle_message(&format!(
+        r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"{math_uri}","languageId":"sql","version":1,"text":{}}}}}}}"#,
+        JsonValue::String(math_src).to_json_string()
+    ));
+
+    // 1. `prepareRename` on `@safe_div` call site in silver_orders.sql (line 35, col 4)
+    let prep_user = srv.handle_message(&format!(
+        r#"{{"jsonrpc":"2.0","id":30,"method":"textDocument/prepareRename","params":{{"textDocument":{{"uri":"{silver_uri}"}},"position":{{"line":35,"character":4}}}}}}"#
+    ));
+    let prep_user_json = parse_json(&prep_user[0]).unwrap();
+    assert_eq!(
+        prep_user_json
+            .get("result")
+            .and_then(|r| r.get("placeholder"))
+            .and_then(JsonValue::as_str),
+        Some("safe_div")
+    );
+
+    // 2. `prepareRename` on built-in `@start_ts` in silver_orders.sql (line 28, col 21) -> null
+    let prep_builtin = srv.handle_message(&format!(
+        r#"{{"jsonrpc":"2.0","id":31,"method":"textDocument/prepareRename","params":{{"textDocument":{{"uri":"{silver_uri}"}},"position":{{"line":28,"character":21}}}}}}"#
+    ));
+    let prep_builtin_json = parse_json(&prep_builtin[0]).unwrap();
+    assert_eq!(prep_builtin_json.get("result"), Some(&JsonValue::Null));
+
+    // 3. `textDocument/rename` `safe_div` -> `safe_divide` updates macros/math.sql & models/silver_orders.sql
+    let ren_macro = srv.handle_message(&format!(
+        r#"{{"jsonrpc":"2.0","id":32,"method":"textDocument/rename","params":{{"textDocument":{{"uri":"{math_uri}"}},"position":{{"line":1,"character":8}},"newName":"safe_divide"}}}}"#
+    ));
+    let ren_macro_json = parse_json(&ren_macro[0]).unwrap();
+    let changes = ren_macro_json
+        .get("result")
+        .and_then(|r| r.get("changes"))
+        .and_then(JsonValue::as_object)
+        .expect("macro rename WorkspaceEdit changes map");
+    let math_edits = changes
+        .get(&math_uri)
+        .and_then(JsonValue::as_array)
+        .expect("math.sql edits");
+    assert_eq!(
+        math_edits[0].get("newText").and_then(JsonValue::as_str),
+        Some("safe_divide")
+    );
+    let silver_edits = changes
+        .get(&silver_uri)
+        .and_then(JsonValue::as_array)
+        .expect("silver_orders.sql edits");
+    assert_eq!(
+        silver_edits[0].get("newText").and_then(JsonValue::as_str),
+        Some("@safe_divide")
+    );
+
+    // 4. `textDocument/rename` model `lakehouse.silver.orders` -> `lakehouse.silver.orders_v2`
+    let gold_uri = path_to_uri(&root.join("models/gold_orders_mv.sql"));
+    let ren_model = srv.handle_message(&format!(
+        r#"{{"jsonrpc":"2.0","id":33,"method":"textDocument/rename","params":{{"textDocument":{{"uri":"{silver_uri}"}},"position":{{"line":2,"character":10}},"newName":"lakehouse.silver.orders_v2"}}}}"#
+    ));
+    let ren_model_json = parse_json(&ren_model[0]).unwrap();
+    let m_changes = ren_model_json
+        .get("result")
+        .and_then(|r| r.get("changes"))
+        .and_then(JsonValue::as_object)
+        .expect("model rename WorkspaceEdit changes map");
+    assert!(m_changes.contains_key(&silver_uri));
+    assert!(m_changes.contains_key(&gold_uri));
+}

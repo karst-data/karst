@@ -57,6 +57,10 @@ fn main() {
         cmd_envs(&args[1..]);
         return;
     }
+    if subcmd == "diff" {
+        cmd_diff(&args[1..]);
+        return;
+    }
     if subcmd == "history" {
         cmd_history(&args[1..]);
         return;
@@ -196,6 +200,7 @@ fn print_usage() {
            karst apply   <project_dir> [--env <env>] --state <db|postgres://...> [--select <sel>] [--live-ddl-dir <dir>] [--online-alter] [--start <ts>] [--end <ts>] [--cutoff <ts>] [--evict-hot-before <ts>] [--restate] [--ttl <secs>] [--gravitino <url>] --dry-run\n  \
            karst status  --state <db|postgres://...> [--env <env>]\n  \
            karst envs    --state <db|postgres://...>\n  \
+           karst diff    --state <db|postgres://...> --from <env_a> --to <env_b> [--json]\n  \
            karst history --state <db|postgres://...> [--env <env>] [--limit <n>]\n  \
            karst rollback --state <db|postgres://...> [--env <env>] [--to-plan <id>] [--strategy <doris_view|iceberg_wap>] [--dry-run | --doris-host <h> ...]\n  \
            karst expire-env --state <db|postgres://...> --env <env> [--ttl <secs>]\n  \
@@ -210,7 +215,7 @@ fn print_usage() {
            karst stream-load  <file> --database <db> --table <tbl> [--format <csv|json>] [--separator <sep>] [--columns <c1,c2>] [--label <lbl>] [--fe-host <h>] [--fe-port <8030>] [--dry-run]\n  \
            karst gc           --state <db|postgres://...> [--keep-recent <n>] [--dry-run | --doris-host <h> ...]\n  \
            karst cancel-step  --connection-id <id> [--dry-run | --doris-host <h> ...]\n  \
-           karst transpile    <file> --from <spark|hive|postgres|trino|doris> [--explain] [--out <file>]\n  \
+           karst transpile    <file> --from <spark|hive|postgres|trino|snowflake|doris> [--explain] [--out <file>]\n  \
            karst plugin       <inspect|lint|eval-macro|init-sample> [options]\n  \
            karst lsp          (run JSON-RPC 2.0 Language Server over stdio)"
     );
@@ -3561,6 +3566,291 @@ fn cmd_expire_env(flags: &[String]) {
         "Expired environment `{env}` (expires_at={})",
         format_utc_timestamp(expires_at)
     );
+}
+
+fn cmd_diff(flags: &[String]) {
+    let mut state_path: Option<String> = None;
+    let mut from_env: Option<String> = None;
+    let mut to_env: Option<String> = None;
+    let mut json_output = false;
+
+    let mut i = 0;
+    while i < flags.len() {
+        let flag = flags[i].as_str();
+        let next_val = || {
+            flags.get(i + 1).cloned().unwrap_or_else(|| {
+                eprintln!("error: `{flag}` requires a value");
+                process::exit(2);
+            })
+        };
+        match flag {
+            "--state" => {
+                state_path = Some(next_val());
+                i += 2;
+            }
+            "--from" => {
+                from_env = Some(next_val());
+                i += 2;
+            }
+            "--to" => {
+                to_env = Some(next_val());
+                i += 2;
+            }
+            "--json" => {
+                json_output = true;
+                i += 1;
+            }
+            other => {
+                eprintln!("error: unknown flag `{other}`");
+                process::exit(2);
+            }
+        }
+    }
+
+    let (Some(db_path), Some(from_name), Some(to_name)) = (state_path, from_env, to_env) else {
+        eprintln!(
+            "error: `diff` requires `--state <db|postgres://...> --from <env_a> --to <env_b>`"
+        );
+        process::exit(2);
+    };
+
+    let store = open_state_store(&db_path).unwrap_or_else(|e| {
+        eprintln!("state error: {e}");
+        process::exit(1);
+    });
+    let from_rec = store
+        .get_environment(&from_name)
+        .unwrap_or_else(|e| {
+            eprintln!("state error: {e}");
+            process::exit(1);
+        })
+        .unwrap_or_else(|| {
+            eprintln!("error: environment `{from_name}` does not exist in {db_path}");
+            process::exit(1);
+        });
+    let to_rec = store
+        .get_environment(&to_name)
+        .unwrap_or_else(|e| {
+            eprintln!("state error: {e}");
+            process::exit(1);
+        })
+        .unwrap_or_else(|| {
+            eprintln!("error: environment `{to_name}` does not exist in {db_path}");
+            process::exit(1);
+        });
+
+    let from_bindings: BTreeMap<String, EnvBindingRecord> = store
+        .get_environment_bindings(&from_name)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|b| (b.model_name.clone(), b))
+        .collect();
+    let to_bindings: BTreeMap<String, EnvBindingRecord> = store
+        .get_environment_bindings(&to_name)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|b| (b.model_name.clone(), b))
+        .collect();
+
+    let mut all_models: BTreeSet<String> = BTreeSet::new();
+    all_models.extend(from_bindings.keys().cloned());
+    all_models.extend(to_bindings.keys().cloned());
+
+    struct DiffEntry {
+        model: String,
+        status: String,
+        from_snapshot: Option<String>,
+        to_snapshot: Option<String>,
+        added_columns: Vec<String>,
+        removed_columns: Vec<String>,
+        reason: String,
+    }
+
+    let mut entries = Vec::with_capacity(all_models.len());
+    for model_name in all_models {
+        let from_b = from_bindings.get(&model_name);
+        let to_b = to_bindings.get(&model_name);
+        match (from_b, to_b) {
+            (None, Some(tb)) => {
+                entries.push(DiffEntry {
+                    model: model_name,
+                    status: "added".to_string(),
+                    from_snapshot: None,
+                    to_snapshot: Some(tb.snapshot_id.clone()),
+                    added_columns: Vec::new(),
+                    removed_columns: Vec::new(),
+                    reason: "model added in target environment".to_string(),
+                });
+            }
+            (Some(fb), None) => {
+                entries.push(DiffEntry {
+                    model: model_name,
+                    status: "removed".to_string(),
+                    from_snapshot: Some(fb.snapshot_id.clone()),
+                    to_snapshot: None,
+                    added_columns: Vec::new(),
+                    removed_columns: Vec::new(),
+                    reason: "model removed in target environment".to_string(),
+                });
+            }
+            (Some(fb), Some(tb)) if fb.snapshot_id == tb.snapshot_id => {
+                entries.push(DiffEntry {
+                    model: model_name,
+                    status: "no_change".to_string(),
+                    from_snapshot: Some(fb.snapshot_id.clone()),
+                    to_snapshot: Some(tb.snapshot_id.clone()),
+                    added_columns: Vec::new(),
+                    removed_columns: Vec::new(),
+                    reason: "identical snapshot".to_string(),
+                });
+            }
+            (Some(fb), Some(tb)) => {
+                let from_snap = store.get_snapshot(&fb.snapshot_id).ok().flatten();
+                let to_snap = store.get_snapshot(&tb.snapshot_id).ok().flatten();
+                match (from_snap, to_snap) {
+                    (Some(fs), Some(ts)) => {
+                        let from_cols = deserialize_schema_tsv(&fs.schema_json);
+                        let to_cols = deserialize_schema_tsv(&ts.schema_json);
+                        let from_names: BTreeSet<String> = from_cols
+                            .iter()
+                            .map(|c| c.name.to_ascii_lowercase())
+                            .collect();
+                        let to_names: BTreeSet<String> = to_cols
+                            .iter()
+                            .map(|c| c.name.to_ascii_lowercase())
+                            .collect();
+                        let added_columns: Vec<String> = to_cols
+                            .iter()
+                            .filter(|c| !from_names.contains(&c.name.to_ascii_lowercase()))
+                            .map(|c| c.name.clone())
+                            .collect();
+                        let removed_columns: Vec<String> = from_cols
+                            .iter()
+                            .filter(|c| !to_names.contains(&c.name.to_ascii_lowercase()))
+                            .map(|c| c.name.clone())
+                            .collect();
+
+                        let target = match ts.storage_kind.to_ascii_lowercase().as_str() {
+                            "iceberg" => StorageTarget::Iceberg { format_version: 2 },
+                            "hybrid_tiered" => StorageTarget::HybridTiered {
+                                iceberg_format_version: 2,
+                            },
+                            _ => StorageTarget::DorisInternal,
+                        };
+                        let old_summary = ModelSnapshotSummary {
+                            data_hash: fs.data_hash,
+                            physical_hash: fs.physical_hash,
+                            meta_hash: fs.meta_hash,
+                            storage: None,
+                            columns: from_cols,
+                        };
+                        let new_summary = ModelSnapshotSummary {
+                            data_hash: ts.data_hash,
+                            physical_hash: ts.physical_hash,
+                            meta_hash: ts.meta_hash,
+                            storage: None,
+                            columns: to_cols,
+                        };
+                        let report = classify_model_diff(&old_summary, &new_summary, target);
+                        entries.push(DiffEntry {
+                            model: model_name,
+                            status: report.category.as_str().to_string(),
+                            from_snapshot: Some(fb.snapshot_id.clone()),
+                            to_snapshot: Some(tb.snapshot_id.clone()),
+                            added_columns,
+                            removed_columns,
+                            reason: report.reasons.join("; "),
+                        });
+                    }
+                    _ => {
+                        entries.push(DiffEntry {
+                            model: model_name,
+                            status: "changed".to_string(),
+                            from_snapshot: Some(fb.snapshot_id.clone()),
+                            to_snapshot: Some(tb.snapshot_id.clone()),
+                            added_columns: Vec::new(),
+                            removed_columns: Vec::new(),
+                            reason: "snapshot metadata unavailable".to_string(),
+                        });
+                    }
+                }
+            }
+            (None, None) => {}
+        }
+    }
+
+    if json_output {
+        let model_objs: Vec<JsonValue> = entries
+            .into_iter()
+            .map(|e| {
+                let mut m = BTreeMap::new();
+                m.insert("model".to_string(), JsonValue::String(e.model));
+                m.insert("status".to_string(), JsonValue::String(e.status));
+                m.insert(
+                    "from_snapshot".to_string(),
+                    e.from_snapshot.map_or(JsonValue::Null, JsonValue::String),
+                );
+                m.insert(
+                    "to_snapshot".to_string(),
+                    e.to_snapshot.map_or(JsonValue::Null, JsonValue::String),
+                );
+                m.insert(
+                    "added_columns".to_string(),
+                    JsonValue::Array(e.added_columns.into_iter().map(JsonValue::String).collect()),
+                );
+                m.insert(
+                    "removed_columns".to_string(),
+                    JsonValue::Array(
+                        e.removed_columns
+                            .into_iter()
+                            .map(JsonValue::String)
+                            .collect(),
+                    ),
+                );
+                m.insert("reason".to_string(), JsonValue::String(e.reason));
+                JsonValue::Object(m)
+            })
+            .collect();
+        let mut root_obj = BTreeMap::new();
+        root_obj.insert("from_env".to_string(), JsonValue::String(from_name));
+        root_obj.insert("from_epoch".to_string(), JsonValue::Int(from_rec.env_epoch));
+        root_obj.insert("to_env".to_string(), JsonValue::String(to_name));
+        root_obj.insert("to_epoch".to_string(), JsonValue::Int(to_rec.env_epoch));
+        root_obj.insert("models".to_string(), JsonValue::Array(model_objs));
+        println!("{}", JsonValue::Object(root_obj).to_json_string());
+        return;
+    }
+
+    println!(
+        "Environment Diff: `{from_name}` (epoch={}) -> `{to_name}` (epoch={})",
+        from_rec.env_epoch, to_rec.env_epoch
+    );
+    for e in entries {
+        let from_short = e
+            .from_snapshot
+            .as_deref()
+            .map_or("none", |s| &s[..12.min(s.len())]);
+        let to_short = e
+            .to_snapshot
+            .as_deref()
+            .map_or("none", |s| &s[..12.min(s.len())]);
+        let mut details = Vec::new();
+        if !e.added_columns.is_empty() {
+            details.push(format!("+cols:[{}]", e.added_columns.join(", ")));
+        }
+        if !e.removed_columns.is_empty() {
+            details.push(format!("-cols:[{}]", e.removed_columns.join(", ")));
+        }
+        if !e.reason.is_empty() {
+            details.push(e.reason);
+        }
+        println!(
+            "  - {} => {} ({from_short} -> {to_short}; {})",
+            e.model,
+            e.status,
+            details.join(", ")
+        );
+    }
 }
 
 fn deserialize_schema_tsv(raw: &str) -> Vec<ColumnMeta> {

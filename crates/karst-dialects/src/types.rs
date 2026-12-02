@@ -99,12 +99,16 @@ pub fn map_type_to_doris(raw: &str, source: SourceDialect) -> Option<String> {
 
     if let Some(params) = upper
         .strip_prefix("NUMERIC(")
+        .or_else(|| upper.strip_prefix("NUMBER("))
         .and_then(|s| s.strip_suffix(')'))
     {
         return Some(format!("DECIMAL({params})"));
     }
     if let Some(params) = upper
-        .strip_prefix("TIMESTAMP(")
+        .strip_prefix("TIMESTAMP_NTZ(")
+        .or_else(|| upper.strip_prefix("TIMESTAMP_LTZ("))
+        .or_else(|| upper.strip_prefix("TIMESTAMP_TZ("))
+        .or_else(|| upper.strip_prefix("TIMESTAMP("))
         .and_then(|s| s.strip_suffix(')'))
     {
         return Some(format!("DATETIME({params})"));
@@ -144,6 +148,17 @@ pub fn map_type_to_doris(raw: &str, source: SourceDialect) -> Option<String> {
             "VARCHAR" => Some("STRING"),
             "VARBINARY" => Some("VARBINARY"),
             "TIMESTAMP" | "TIMESTAMP WITH TIME ZONE" => Some("DATETIME(6)"),
+            _ => None,
+        },
+        SourceDialect::Snowflake => match upper.as_str() {
+            "NUMBER" => Some("DECIMAL(38, 0)"),
+            "INTEGER" => Some("INT"),
+            "FLOAT4" | "REAL" => Some("FLOAT"),
+            "FLOAT8" | "DOUBLE PRECISION" => Some("DOUBLE"),
+            "TEXT" | "VARCHAR" => Some("STRING"),
+            "VARIANT" | "OBJECT" => Some("JSON"),
+            "TIMESTAMP" | "TIMESTAMP_NTZ" | "TIMESTAMP_LTZ" | "TIMESTAMP_TZ" => Some("DATETIME(6)"),
+            "BINARY" => Some("VARBINARY"),
             _ => None,
         },
         SourceDialect::Doris => None,

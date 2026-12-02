@@ -1508,3 +1508,184 @@ fn cli_downstream_lineage_standalone_audit_and_lsp_references() {
         "expected gold_orders_mv.sql reference in {locs:?}"
     );
 }
+
+#[test]
+fn cli_env_diff_snowflake_transpile_and_lsp_rename() {
+    let tmp = TempDir::new("karst_cli_e2e_phase4n");
+    let proj_dir = tmp.path().join("diff_proj");
+    let state_db = tmp.path().join("state.db");
+    let proj = proj_dir.to_str().unwrap();
+    let db = state_db.to_str().unwrap();
+
+    // 1. Scaffold project & apply v1 to `prod`
+    let out = run_karst(&["init", proj]);
+    assert!(out.status.success(), "init stderr: {}", stderr_str(&out));
+    let out = run_karst(&["apply", proj, "--env", "prod", "--state", db, "--dry-run"]);
+    assert!(
+        out.status.success(),
+        "apply prod stderr: {}",
+        stderr_str(&out)
+    );
+
+    // Mutate `models/orders.sql` to add `'v2' AS rev` and apply v2 to `pr_99`
+    let orders_path = proj_dir.join("models/orders.sql");
+    let orig_orders = fs::read_to_string(&orders_path).unwrap();
+    let updated_orders = orig_orders.replace(
+        "@safe_div(o.net_revenue, o.item_count) AS avg_item_price",
+        "@safe_div(o.net_revenue, o.item_count) AS avg_item_price,\n  'v2' AS rev",
+    );
+    assert_ne!(orig_orders, updated_orders);
+    fs::write(&orders_path, updated_orders).unwrap();
+
+    let out = run_karst(&["apply", proj, "--env", "pr_99", "--state", db, "--dry-run"]);
+    assert!(
+        out.status.success(),
+        "apply pr_99 stderr: {}",
+        stderr_str(&out)
+    );
+
+    // 2. Run `karst diff --state <db> --from prod --to pr_99 --json`
+    let out = run_karst(&[
+        "diff", "--state", db, "--from", "prod", "--to", "pr_99", "--json",
+    ]);
+    assert!(out.status.success(), "diff stderr: {}", stderr_str(&out));
+    let diff_json = parse_json(&stdout_str(&out)).expect("diff JSON");
+    let models = diff_json
+        .get("models")
+        .and_then(JsonValue::as_array)
+        .expect("diff models array");
+    let orders_diff = models
+        .iter()
+        .find(|m| {
+            m.get("model")
+                .and_then(JsonValue::as_str)
+                .is_some_and(|n| n.ends_with("gold.orders"))
+        })
+        .expect("orders diff entry");
+    assert_ne!(
+        orders_diff.get("status").and_then(JsonValue::as_str),
+        Some("no_change")
+    );
+    let added_cols = orders_diff
+        .get("added_columns")
+        .and_then(JsonValue::as_array)
+        .expect("added_columns array");
+    assert!(
+        added_cols.iter().any(|c| c.as_str() == Some("rev")),
+        "expected `rev` in added_columns: {added_cols:?}"
+    );
+    let cc_diff = models
+        .iter()
+        .find(|m| {
+            m.get("model")
+                .and_then(JsonValue::as_str)
+                .is_some_and(|n| n.ends_with("raw.country_codes"))
+        })
+        .expect("country_codes diff entry");
+    assert_eq!(
+        cc_diff.get("status").and_then(JsonValue::as_str),
+        Some("no_change")
+    );
+
+    // 3. `karst transpile --from snowflake --explain`
+    let sf_file = tmp.path().join("snowflake_query.sql");
+    fs::write(
+        &sf_file,
+        "SELECT IFF(a > 0, NVL(b, 0), ZEROIFNULL(c)) AS v, DATEADD(day, 7, ts) AS d, CAST(payload AS VARIANT) AS p FROM sf_tbl;",
+    )
+    .unwrap();
+    let out = run_karst(&[
+        "transpile",
+        sf_file.to_str().unwrap(),
+        "--from",
+        "snowflake",
+        "--explain",
+    ]);
+    assert!(
+        out.status.success(),
+        "snowflake transpile stderr: {}",
+        stderr_str(&out)
+    );
+    let trans_out = stdout_str(&out);
+    assert!(trans_out.contains("IF("), "expected IF(: {trans_out}");
+    assert!(
+        trans_out.contains("COALESCE("),
+        "expected COALESCE(: {trans_out}"
+    );
+    assert!(
+        trans_out.contains("DATE_ADD("),
+        "expected DATE_ADD(: {trans_out}"
+    );
+    assert!(
+        trans_out.contains("INTERVAL 7 DAY"),
+        "expected INTERVAL 7 DAY: {trans_out}"
+    );
+    assert!(
+        trans_out.contains("AS JSON"),
+        "expected AS JSON: {trans_out}"
+    );
+
+    // 4. `karst lsp` `textDocument/rename` updates macro across workspace files
+    let lh = fs::canonicalize(lakehouse_dir()).expect("canonical lakehouse path");
+    let root_uri = format!("file://{}", lh.display());
+    let math_path = lh.join("macros/math.sql");
+    let math_uri = format!("file://{}", math_path.display());
+    let silver_uri = format!("file://{}", lh.join("models/silver_orders.sql").display());
+    let math_src = fs::read_to_string(&math_path).unwrap();
+
+    let mut child = Command::new(karst_bin())
+        .arg("lsp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn karst lsp");
+
+    {
+        let mut stdin = child.stdin.take().expect("piped stdin");
+        let stream = [
+            frame_lsp(&format!(
+                r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"rootUri":"{root_uri}","capabilities":{{}}}}}}"#
+            )),
+            frame_lsp(r#"{"jsonrpc":"2.0","method":"initialized","params":{}}"#),
+            frame_lsp(&format!(
+                r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"{math_uri}","languageId":"sql","version":1,"text":{}}}}}}}"#,
+                JsonValue::String(math_src).to_json_string()
+            )),
+            frame_lsp(&format!(
+                r#"{{"jsonrpc":"2.0","id":2,"method":"textDocument/rename","params":{{"textDocument":{{"uri":"{math_uri}"}},"position":{{"line":1,"character":8}},"newName":"safe_divide"}}}}"#
+            )),
+            frame_lsp(r#"{"jsonrpc":"2.0","id":3,"method":"shutdown","params":null}"#),
+            frame_lsp(r#"{"jsonrpc":"2.0","method":"exit","params":null}"#),
+        ]
+        .concat();
+        stdin.write_all(stream.as_bytes()).expect("write lsp stdin");
+        stdin.flush().expect("flush lsp stdin");
+    }
+
+    let lsp_out = child.wait_with_output().expect("wait karst lsp");
+    assert!(
+        lsp_out.status.success(),
+        "karst lsp stderr: {}",
+        stderr_str(&lsp_out)
+    );
+    let mut reader = std::io::BufReader::new(std::io::Cursor::new(lsp_out.stdout));
+    let mut msgs = Vec::new();
+    while let Some(raw) = read_lsp_message(&mut reader).expect("read lsp msg") {
+        msgs.push(parse_json(&raw).expect("parse lsp json"));
+    }
+    let rename_resp = msgs
+        .iter()
+        .find(|m| m.get("id").and_then(JsonValue::as_i64) == Some(2))
+        .expect("rename response id=2");
+    let changes = rename_resp
+        .get("result")
+        .and_then(|r| r.get("changes"))
+        .and_then(JsonValue::as_object)
+        .expect("WorkspaceEdit changes map");
+    assert!(changes.contains_key(&math_uri), "missing math.sql edit");
+    assert!(
+        changes.contains_key(&silver_uri),
+        "missing silver_orders.sql edit"
+    );
+}
