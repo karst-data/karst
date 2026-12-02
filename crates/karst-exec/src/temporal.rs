@@ -14,7 +14,7 @@ use karst_state::{
 };
 use karst_syntax::ast::AuditDef;
 
-use crate::audit::run_audit;
+use crate::audit::{compile_audit_sql, run_audit};
 use crate::local::{derive_virtual_view_name_from_fqn, query_attribution_comment};
 
 #[must_use]
@@ -415,6 +415,8 @@ pub fn extract_temporal_step_requests(
                 let candidate_tbl = pm
                     .and_then(|p| p.physical_targets.first())
                     .map_or_else(|| model.clone(), |pt| pt.table_fqn.clone());
+                let audit_sql =
+                    compile_audit_sql(&candidate_tbl, audit_expr, &project.audits).unwrap_or(sql);
                 out.push(TemporalStepRequest {
                     plan_id: plan.plan_id.clone(),
                     workflow_id: workflow_id.to_string(),
@@ -428,7 +430,7 @@ pub fn extract_temporal_step_requests(
                     task_queue: task_queue_for_step(base_task_queue, cg.as_deref()),
                     write_semantics: "view_only".to_string(),
                     retry_safe: true,
-                    sql,
+                    sql: audit_sql,
                     physical_table: Some(candidate_tbl),
                     audit_expr: Some(audit_expr.clone()),
                     tier: None,
@@ -684,6 +686,44 @@ pub fn execute_temporal_step(
     }
 
     if req.step_kind == "RunAudit" {
+        if !req.sql.trim().is_empty() {
+            let attributed_sql = format!("{comment}\n{}", req.sql);
+            return match sql_exec.execute(&attributed_sql) {
+                Ok(res) if res.rows.is_empty() => TemporalStepResponse {
+                    step_id: req.step_id.clone(),
+                    status: "ok".to_string(),
+                    rows_affected: 0,
+                    connection_id: res.connection_id.or(conn_id),
+                    task_queue: req.task_queue.clone(),
+                    audit_passed: Some(true),
+                    error: None,
+                },
+                Ok(res) => {
+                    let failing_rows = res.rows.len();
+                    let label = req.audit_expr.as_deref().unwrap_or("<compiled>");
+                    TemporalStepResponse {
+                        step_id: req.step_id.clone(),
+                        status: "non_retryable".to_string(),
+                        rows_affected: u64::try_from(failing_rows).unwrap_or(u64::MAX),
+                        connection_id: res.connection_id.or(conn_id),
+                        task_queue: req.task_queue.clone(),
+                        audit_passed: Some(false),
+                        error: Some(format!(
+                            "audit `{label}` failed with {failing_rows} violating row(s)"
+                        )),
+                    }
+                }
+                Err(e) => TemporalStepResponse {
+                    step_id: req.step_id.clone(),
+                    status: "failed".to_string(),
+                    rows_affected: 0,
+                    connection_id: conn_id,
+                    task_queue: req.task_queue.clone(),
+                    audit_passed: Some(false),
+                    error: Some(e),
+                },
+            };
+        }
         let Some(audit_expr) = req.audit_expr.as_deref() else {
             return TemporalStepResponse {
                 step_id: req.step_id.clone(),

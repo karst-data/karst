@@ -10,11 +10,11 @@ use karst_core::{
     LoadedProject, MacroContext, ProjectLineage,
 };
 use karst_semantics::CanonicalTableRef;
-use karst_syntax::ast::{FileItem, MacroDef};
-use karst_syntax::{format_sql, parse_file, Severity};
+use karst_syntax::ast::{FileItem, MacroDef, ModelKind, Query, Statement};
+use karst_syntax::{format_sql, parse_file, Severity, Span};
 
 use crate::protocol::{
-    full_document_range, json_int, json_obj, json_str, lsp_pos_to_offset, path_to_uri,
+    full_document_range, json_arr, json_int, json_obj, json_str, lsp_pos_to_offset, path_to_uri,
     span_to_lsp_range, uri_to_path,
 };
 
@@ -468,6 +468,155 @@ pub fn complete_at(
     }
 
     items
+}
+
+/// Extract hierarchical LSP `DocumentSymbol` entries (`MODEL`, `MACRO`, `AUDIT`, DDL, CTEs).
+#[must_use]
+pub fn document_symbols(source: &str) -> JsonValue {
+    let parsed = parse_file(source);
+    let mut symbols = Vec::new();
+
+    for item in &parsed.value {
+        match item {
+            FileItem::Model(m) => {
+                let name = m.header.name.display_name();
+                let children = m
+                    .query
+                    .as_ref()
+                    .map(|q| cte_symbols(source, q))
+                    .unwrap_or_default();
+                symbols.push(make_symbol(
+                    source,
+                    &name,
+                    model_kind_label(&m.header.kind),
+                    23, // SymbolKind::Struct
+                    m.span,
+                    m.header.name.span,
+                    children,
+                ));
+            }
+            FileItem::Macro(mac) => {
+                let name = format!("@{}", mac.name.value);
+                symbols.push(make_symbol(
+                    source,
+                    &name,
+                    "MACRO",
+                    12, // SymbolKind::Function
+                    mac.span,
+                    mac.name.span,
+                    Vec::new(),
+                ));
+            }
+            FileItem::Audit(aud) => {
+                let children = cte_symbols(source, &aud.query);
+                symbols.push(make_symbol(
+                    source,
+                    &aud.name.value,
+                    "AUDIT",
+                    6, // SymbolKind::Method
+                    aud.span,
+                    aud.name.span,
+                    children,
+                ));
+            }
+            FileItem::Statement(Statement::CreateTable(ct)) => {
+                let name = ct.name.display_name();
+                symbols.push(make_symbol(
+                    source,
+                    &name,
+                    "CREATE TABLE",
+                    5, // SymbolKind::Class
+                    ct.span,
+                    ct.name.span,
+                    Vec::new(),
+                ));
+            }
+            FileItem::Statement(Statement::CreateView(cv)) => {
+                let name = cv.name.display_name();
+                let children = cte_symbols(source, &cv.query);
+                symbols.push(make_symbol(
+                    source,
+                    &name,
+                    "CREATE VIEW",
+                    5, // SymbolKind::Class
+                    cv.span,
+                    cv.name.span,
+                    children,
+                ));
+            }
+            FileItem::Statement(Statement::CreateMaterializedView(cmv)) => {
+                let name = cmv.name.display_name();
+                let children = cte_symbols(source, &cmv.query);
+                symbols.push(make_symbol(
+                    source,
+                    &name,
+                    "CREATE MATERIALIZED VIEW",
+                    5, // SymbolKind::Class
+                    cmv.span,
+                    cmv.name.span,
+                    children,
+                ));
+            }
+            FileItem::Statement(Statement::Query(q)) => {
+                symbols.extend(cte_symbols(source, q));
+            }
+            FileItem::Statement(_) | FileItem::Error(_) => {}
+        }
+    }
+
+    json_arr(symbols)
+}
+
+fn make_symbol(
+    source: &str,
+    name: &str,
+    detail: &str,
+    kind: i64,
+    range_span: Span,
+    sel_span: Span,
+    children: Vec<JsonValue>,
+) -> JsonValue {
+    let full_span = range_span.merge(sel_span);
+    json_obj(vec![
+        ("name", json_str(name)),
+        ("detail", json_str(detail)),
+        ("kind", json_int(kind)),
+        ("range", span_to_lsp_range(source, full_span)),
+        ("selectionRange", span_to_lsp_range(source, sel_span)),
+        ("children", json_arr(children)),
+    ])
+}
+
+fn cte_symbols(source: &str, query: &Query) -> Vec<JsonValue> {
+    query
+        .with
+        .iter()
+        .map(|cte| {
+            let children = cte_symbols(source, &cte.query);
+            make_symbol(
+                source,
+                &cte.name.value,
+                "CTE",
+                13, // SymbolKind::Variable
+                cte.name.span.merge(cte.query.span),
+                cte.name.span,
+                children,
+            )
+        })
+        .collect()
+}
+
+const fn model_kind_label(kind: &ModelKind) -> &'static str {
+    match kind {
+        ModelKind::View => "VIEW",
+        ModelKind::Full => "FULL",
+        ModelKind::IncrementalByTimeRange { .. } => "INCREMENTAL_BY_TIME_RANGE",
+        ModelKind::IncrementalByUniqueKey { .. } => "INCREMENTAL_BY_UNIQUE_KEY",
+        ModelKind::MaterializedView { .. } => "MATERIALIZED_VIEW",
+        ModelKind::ScdType2 { .. } => "SCD_TYPE_2",
+        ModelKind::Seed => "SEED",
+        ModelKind::External => "EXTERNAL",
+    }
 }
 
 fn hover_markdown(md: &str) -> JsonValue {

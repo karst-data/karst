@@ -1135,3 +1135,214 @@ fn cli_temporal_export_steps_to_exec_step_full_workflow_promotes_state() {
         "expected all 3 models no_change:\n{plan_txt}"
     );
 }
+
+#[test]
+fn cli_stream_load_dry_run_custom_audit_exec_step_and_lsp_symbols() {
+    let tmp = TempDir::new("karst_cli_e2e_phase4l");
+
+    // 1. `karst stream-load --dry-run` against a CSV file
+    let csv_path = tmp.path().join("countries.csv");
+    fs::write(&csv_path, "US,United States\nDE,Germany\n").unwrap();
+    let out = run_karst(&[
+        "stream-load",
+        csv_path.to_str().unwrap(),
+        "--database",
+        "analytics",
+        "--table",
+        "countries",
+        "--columns",
+        "code,country_name",
+        "--label",
+        "lbl_countries_1",
+        "--dry-run",
+    ]);
+    assert!(
+        out.status.success(),
+        "stream-load stderr: {}",
+        stderr_str(&out)
+    );
+    let sl_json = parse_json(&stdout_str(&out)).expect("stream-load dry_run JSON");
+    assert_eq!(
+        sl_json.get("status").and_then(JsonValue::as_str),
+        Some("dry_run")
+    );
+    assert_eq!(
+        sl_json.get("database").and_then(JsonValue::as_str),
+        Some("analytics")
+    );
+    assert_eq!(
+        sl_json.get("table").and_then(JsonValue::as_str),
+        Some("countries")
+    );
+    assert_eq!(
+        sl_json.get("label").and_then(JsonValue::as_str),
+        Some("lbl_countries_1")
+    );
+    assert!(
+        sl_json
+            .get("bytes")
+            .and_then(JsonValue::as_i64)
+            .is_some_and(|b| b > 0),
+        "expected non-zero bytes: {}",
+        stdout_str(&out)
+    );
+
+    // 2. Mini project with custom `AUDIT positive_revenue()` -> `export-steps` -> standalone `exec-step`
+    let proj_dir = tmp.path().join("audit_proj");
+    fs::create_dir_all(proj_dir.join("models")).unwrap();
+    fs::create_dir_all(proj_dir.join("audits")).unwrap();
+    fs::write(
+        proj_dir.join("karst.toml"),
+        "project = \"audit_proj\"\n\
+         default_env = \"dev\"\n\
+         default_metalake = \"ml\"\n\
+         default_catalog = \"lakehouse\"\n\
+         default_schema = \"silver\"\n",
+    )
+    .unwrap();
+    fs::write(
+        proj_dir.join("audits/positive_revenue.sql"),
+        "AUDIT (\n  name positive_revenue\n);\n\nSELECT *\nFROM @this_model\nWHERE avg_item_price < 0;\n",
+    )
+    .unwrap();
+    let model_src = "\
+MODEL (
+  name lakehouse.silver.orders,
+  kind FULL,
+  audits (positive_revenue())
+);
+
+WITH cleaned AS (
+  SELECT 1 AS order_id, 10.0 AS avg_item_price
+)
+SELECT order_id, avg_item_price FROM cleaned;
+";
+    fs::write(proj_dir.join("models/orders.sql"), model_src).unwrap();
+
+    let out = run_karst(&[
+        "export-steps",
+        proj_dir.to_str().unwrap(),
+        "--env",
+        "dev",
+        "--workflow-id",
+        "wf-audit-4l",
+    ]);
+    assert!(
+        out.status.success(),
+        "export-steps stderr: {}",
+        stderr_str(&out)
+    );
+    let step_lines: Vec<String> = stdout_str(&out)
+        .lines()
+        .map(str::trim)
+        .filter(|l| l.starts_with('{'))
+        .map(|l| l.trim_end_matches(',').to_string())
+        .collect();
+    let audit_step_raw = step_lines
+        .iter()
+        .find(|raw| {
+            parse_json(raw)
+                .ok()
+                .and_then(|v| {
+                    v.get("step_kind")
+                        .and_then(JsonValue::as_str)
+                        .map(str::to_string)
+                })
+                .as_deref()
+                == Some("RunAudit")
+        })
+        .expect("exported RunAudit step");
+    let audit_step_json = parse_json(audit_step_raw).unwrap();
+    let compiled_sql = audit_step_json
+        .get("sql")
+        .and_then(JsonValue::as_str)
+        .unwrap_or_default();
+    assert!(
+        compiled_sql.contains("avg_item_price < 0"),
+        "expected compiled custom audit SQL in TemporalStepRequest: {audit_step_raw}"
+    );
+
+    let audit_payload = tmp.path().join("audit_step.json");
+    fs::write(&audit_payload, audit_step_raw).unwrap();
+    let out = run_karst(&[
+        "exec-step",
+        "--payload",
+        audit_payload.to_str().unwrap(),
+        "--dry-run",
+    ]);
+    assert!(
+        out.status.success(),
+        "exec-step audit stderr: {}",
+        stderr_str(&out)
+    );
+    let exec_resp = parse_json(&stdout_str(&out)).expect("exec-step response JSON");
+    assert_eq!(
+        exec_resp.get("status").and_then(JsonValue::as_str),
+        Some("ok")
+    );
+    assert_eq!(
+        exec_resp.get("audit_passed").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+
+    // 3. `karst lsp` `textDocument/documentSymbol` returns model + CTE child
+    let mut child = Command::new(karst_bin())
+        .arg("lsp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn karst lsp");
+
+    {
+        let mut stdin = child.stdin.take().expect("piped stdin");
+        let stream = [
+            frame_lsp(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{}}}"#),
+            frame_lsp(r#"{"jsonrpc":"2.0","method":"initialized","params":{}}"#),
+            frame_lsp(&format!(
+                r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"file:///tmp/orders_4l.sql","languageId":"sql","version":1,"text":{}}}}}}}"#,
+                JsonValue::String(model_src.to_string()).to_json_string()
+            )),
+            frame_lsp(r#"{"jsonrpc":"2.0","id":2,"method":"textDocument/documentSymbol","params":{"textDocument":{"uri":"file:///tmp/orders_4l.sql"}}}"#),
+            frame_lsp(r#"{"jsonrpc":"2.0","id":3,"method":"shutdown","params":null}"#),
+            frame_lsp(r#"{"jsonrpc":"2.0","method":"exit","params":null}"#),
+        ]
+        .concat();
+        stdin.write_all(stream.as_bytes()).expect("write lsp stdin");
+        stdin.flush().expect("flush lsp stdin");
+    }
+
+    let lsp_out = child.wait_with_output().expect("wait karst lsp");
+    assert!(
+        lsp_out.status.success(),
+        "karst lsp stderr: {}",
+        stderr_str(&lsp_out)
+    );
+    let mut reader = std::io::BufReader::new(std::io::Cursor::new(lsp_out.stdout));
+    let mut msgs = Vec::new();
+    while let Some(raw) = read_lsp_message(&mut reader).expect("read lsp msg") {
+        msgs.push(parse_json(&raw).expect("parse lsp json"));
+    }
+    let sym_resp = msgs
+        .iter()
+        .find(|m| m.get("id").and_then(JsonValue::as_i64) == Some(2))
+        .expect("documentSymbol response id=2");
+    let syms = sym_resp
+        .get("result")
+        .and_then(JsonValue::as_array)
+        .expect("documentSymbol array");
+    let model_sym = syms
+        .iter()
+        .find(|s| s.get("name").and_then(JsonValue::as_str) == Some("lakehouse.silver.orders"))
+        .expect("model outline symbol");
+    let children = model_sym
+        .get("children")
+        .and_then(JsonValue::as_array)
+        .expect("model children");
+    assert!(
+        children
+            .iter()
+            .any(|c| c.get("name").and_then(JsonValue::as_str) == Some("cleaned")),
+        "expected CTE `cleaned` child symbol in {syms:?}"
+    );
+}

@@ -200,3 +200,84 @@ fn lsp_hover_definition_and_completion_against_lakehouse_project() {
         .collect();
     assert!(labels.contains(&"@safe_div"));
 }
+
+#[test]
+fn lsp_document_symbols_lists_models_ctes_macros_and_audits() {
+    let doc_src = "\
+MACRO safe_div(num, den) AS CASE WHEN @den = 0 THEN NULL ELSE @num / @den END;
+
+AUDIT (
+  name positive_revenue
+);
+SELECT * FROM @this_model WHERE rev < 0;
+
+MODEL (
+  name lakehouse.silver.orders,
+  kind FULL
+);
+WITH deduped AS (
+  SELECT id, rev FROM lakehouse.bronze.orders_raw
+)
+SELECT id, rev FROM deduped;
+";
+    let uri = "file:///tmp/karst_symbols_test.sql";
+    let mut srv = LspServer::new();
+
+    let init_out = srv.handle_message(
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{}}}"#,
+    );
+    let init_json = parse_json(&init_out[0]).unwrap();
+    assert_eq!(
+        init_json
+            .get("result")
+            .and_then(|r| r.get("capabilities"))
+            .and_then(|c| c.get("documentSymbolProvider"))
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+
+    srv.handle_message(&format!(
+        r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"{uri}","languageId":"sql","version":1,"text":{}}}}}}}"#,
+        JsonValue::String(doc_src.to_string()).to_json_string()
+    ));
+
+    let sym_out = srv.handle_message(&format!(
+        r#"{{"jsonrpc":"2.0","id":2,"method":"textDocument/documentSymbol","params":{{"textDocument":{{"uri":"{uri}"}}}}}}"#
+    ));
+    let sym_json = parse_json(&sym_out[0]).unwrap();
+    let symbols = sym_json
+        .get("result")
+        .and_then(JsonValue::as_array)
+        .expect("documentSymbol result array");
+
+    let names: Vec<&str> = symbols
+        .iter()
+        .filter_map(|s| s.get("name").and_then(JsonValue::as_str))
+        .collect();
+    assert!(names.contains(&"@safe_div"), "missing macro: {names:?}");
+    assert!(
+        names.contains(&"positive_revenue"),
+        "missing audit: {names:?}"
+    );
+    assert!(
+        names.contains(&"lakehouse.silver.orders"),
+        "missing model: {names:?}"
+    );
+
+    let model_sym = symbols
+        .iter()
+        .find(|s| s.get("name").and_then(JsonValue::as_str) == Some("lakehouse.silver.orders"))
+        .expect("model symbol");
+    let children = model_sym
+        .get("children")
+        .and_then(JsonValue::as_array)
+        .expect("model symbol children");
+    let child_names: Vec<&str> = children
+        .iter()
+        .filter_map(|c| c.get("name").and_then(JsonValue::as_str))
+        .collect();
+    assert!(
+        child_names.contains(&"deduped"),
+        "missing CTE child symbol: {child_names:?}"
+    );
+}

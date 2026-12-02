@@ -1024,3 +1024,79 @@ fn temporal_export_and_exec_all_steps_promotes_fresh_state_store_end_to_end() {
         .is_empty());
     assert!(!state.get_intervals(events_snap, "hot").unwrap().is_empty());
 }
+
+#[test]
+fn temporal_custom_audit_executes_standalone_without_project_context() {
+    let mut project = load_project(&lakehouse_root()).expect("lakehouse project loads");
+    let custom_model_src = "MODEL (\n\
+          name lakehouse.silver.orders,\n\
+          kind FULL,\n\
+          audits (positive_revenue())\n\
+        );\n\
+        SELECT 1 AS order_id, 10.0 AS avg_item_price;";
+    let parsed_item = parse_file(custom_model_src)
+        .value
+        .into_iter()
+        .next()
+        .expect("parsed model");
+    let karst_syntax::FileItem::Model(mdef) = parsed_item else {
+        panic!("expected Model");
+    };
+    let silver = project
+        .models
+        .iter_mut()
+        .find(|m| m.canonical_name.display_fqn().ends_with("silver.orders"))
+        .expect("silver.orders model");
+    silver.def.header.audits = mdef.header.audits;
+
+    let ctx = MacroContext::default_for_env("dev", "");
+    let plan = build_dry_run_plan(&project, "dev", &ctx).expect("plan builds");
+    let step_reqs = extract_temporal_step_requests(
+        &project,
+        &plan,
+        "wf-custom-audit",
+        0,
+        "2026-10-31 00:00:00",
+        "karst-env-apply",
+        None,
+    );
+    let audit_req = step_reqs
+        .iter()
+        .find(|r| {
+            r.step_kind == "RunAudit" && r.audit_expr.as_deref() == Some("positive_revenue()")
+        })
+        .expect("custom RunAudit step exported");
+    assert!(
+        audit_req.sql.contains("avg_item_price < 0"),
+        "expected pre-compiled custom audit SQL, got: {}",
+        audit_req.sql
+    );
+    let wire = audit_req.to_json();
+    let decoded = TemporalStepRequest::from_json(&wire).expect("decode audit request");
+
+    // 1. Standalone execution with custom_audits = &[] passes when 0 violating rows returned
+    let mut mock_pass = MockSqlExecutor::new();
+    let pass_resp = execute_temporal_step(&decoded, &mut mock_pass, None, &[], 1_793_404_800);
+    assert_eq!(pass_resp.status, "ok", "err: {:?}", pass_resp.error);
+    assert_eq!(pass_resp.audit_passed, Some(true));
+    assert!(
+        mock_pass
+            .executed_sql()
+            .iter()
+            .any(|s| s.contains("avg_item_price < 0")),
+        "executed SQL missing compiled audit predicate: {:?}",
+        mock_pass.executed_sql()
+    );
+
+    // 2. Standalone execution marks violating rows as non_retryable failure
+    let mut mock_fail = MockSqlExecutor::new();
+    mock_fail.push_response(QueryResult {
+        columns: vec!["order_id".to_string(), "avg_item_price".to_string()],
+        rows: vec![vec![Some("42".to_string()), Some("-5.0".to_string())]],
+        ..QueryResult::default()
+    });
+    let fail_resp = execute_temporal_step(&decoded, &mut mock_fail, None, &[], 1_793_404_800);
+    assert_eq!(fail_resp.status, "non_retryable");
+    assert_eq!(fail_resp.audit_passed, Some(false));
+    assert_eq!(fail_resp.rows_affected, 1);
+}

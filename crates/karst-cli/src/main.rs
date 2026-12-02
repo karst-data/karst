@@ -6,10 +6,11 @@ use std::process;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use karst_adapter_doris::{
-    detect_doris_drift, detect_doris_drift_from_ddl, sync_doris_schema, AlterPollConfig,
-    DorisMysqlConfig, DorisMysqlExecutor, DriftStatus, MockSqlExecutor, SqlExecutor,
+    detect_doris_drift, detect_doris_drift_from_ddl, stream_load, sync_doris_schema,
+    AlterPollConfig, DorisMysqlConfig, DorisMysqlExecutor, DriftStatus, MockSqlExecutor,
+    SqlExecutor, StreamLoadConfig, StreamLoadFormat,
 };
-use karst_catalog_gravitino::{GravitinoClient, HttpAuth, PromotionMetadata};
+use karst_catalog_gravitino::{GravitinoClient, HttpAuth, JsonValue, PromotionMetadata};
 use karst_core::{
     build_dag, build_dry_run_plan, build_dry_run_plan_with_options, build_project_lineage,
     expand_query, inject_virtual_model, load_project, render_catalog_toml, render_plan_sql,
@@ -139,6 +140,10 @@ fn main() {
             cmd_render(Path::new(path), &args[2..]);
             return;
         }
+        "stream-load" => {
+            cmd_stream_load(Path::new(path), &args[2..]);
+            return;
+        }
         _ => {}
     }
 
@@ -194,7 +199,8 @@ fn print_usage() {
            karst drift        <project_dir> --model <name> <--live-ddl <sql_file> | --doris-host <h> ...>\n  \
            karst test         <project_dir> [--test <name>] [--render-only | --doris-host <h> ...]\n  \
            karst export-steps <project_dir> [--env <env>] [--state <db|postgres://...>] [--select <sel>] [--live-ddl-dir <dir>] [--start <ts>] [--end <ts>] [--restate] [--evict-hot-before <ts>] [--plugin <file.wasm>] [--workflow-id <id>] [--cutoff <ts>] [--task-queue <q>]\n  \
-           karst exec-step    --payload <json_file> [--state <db|postgres://...>] [--dry-run | --doris-host <h> ...]\n  \
+           karst exec-step    --payload <json_file> [--project <dir>] [--state <db|postgres://...>] [--dry-run | --doris-host <h> ...]
+           karst stream-load  <file> --database <db> --table <tbl> [--format <csv|json>] [--separator <sep>] [--columns <c1,c2>] [--label <lbl>] [--fe-host <h>] [--fe-port <8030>] [--dry-run]\n  \
            karst gc           --state <db|postgres://...> [--keep-recent <n>] [--dry-run | --doris-host <h> ...]\n  \
            karst cancel-step  --connection-id <id> [--dry-run | --doris-host <h> ...]\n  \
            karst transpile    <file> --from <spark|hive|postgres|trino|doris> [--explain] [--out <file>]\n  \
@@ -2158,6 +2164,7 @@ fn cmd_export_steps(root: &Path, flags: &[String]) {
 
 fn cmd_exec_step(flags: &[String]) {
     let mut payload_path: Option<String> = None;
+    let mut project_path: Option<String> = None;
     let mut state_path: Option<String> = None;
     let mut dry_run = false;
     let mut doris = DorisCliOpts::default();
@@ -2176,6 +2183,15 @@ fn cmd_exec_step(flags: &[String]) {
                     i += 2;
                 } else {
                     eprintln!("error: `--payload` requires a value");
+                    process::exit(2);
+                }
+            }
+            "--project" => {
+                if let Some(v) = flags.get(i + 1) {
+                    project_path = Some(v.clone());
+                    i += 2;
+                } else {
+                    eprintln!("error: `--project` requires a value");
                     process::exit(2);
                 }
             }
@@ -2217,6 +2233,17 @@ fn cmd_exec_step(flags: &[String]) {
         process::exit(1);
     });
 
+    let custom_audits = project_path
+        .map(|dir| {
+            load_project(Path::new(&dir))
+                .unwrap_or_else(|errs| {
+                    eprintln!("project load error `{dir}`: {}", errs.join("; "));
+                    process::exit(1);
+                })
+                .audits
+        })
+        .unwrap_or_default();
+
     let store = state_path.map(|p| {
         open_state_store(&p).unwrap_or_else(|e| {
             eprintln!("state error: {e}");
@@ -2228,10 +2255,276 @@ fn cmd_exec_step(flags: &[String]) {
         .map_or(0, |d| d.as_secs() as i64);
 
     let mut exec = open_executor(dry_run, &doris);
-    let resp = execute_temporal_step(&req, exec.as_mut(), store.as_deref(), &[], now_ts);
+    let resp = execute_temporal_step(
+        &req,
+        exec.as_mut(),
+        store.as_deref(),
+        &custom_audits,
+        now_ts,
+    );
     println!("{}", resp.to_json());
     if resp.status != "ok" {
         process::exit(1);
+    }
+}
+
+fn cmd_stream_load(file_path: &Path, flags: &[String]) {
+    let mut database: Option<String> = None;
+    let mut table: Option<String> = None;
+    let mut format = StreamLoadFormat::Csv;
+    let mut column_separator = ",".to_string();
+    let mut columns: Vec<String> = Vec::new();
+    let mut label: Option<String> = None;
+    let mut fe_host: Option<String> = None;
+    let mut fe_port: u16 = 8030;
+    let mut user = "root".to_string();
+    let mut password = String::new();
+    let mut timeout_secs: u64 = 60;
+    let mut dry_run = false;
+
+    let mut i = 0;
+    while i < flags.len() {
+        match flags[i].as_str() {
+            "--database" => {
+                if let Some(v) = flags.get(i + 1) {
+                    database = Some(v.clone());
+                    i += 2;
+                } else {
+                    eprintln!("error: `--database` requires a value");
+                    process::exit(2);
+                }
+            }
+            "--table" => {
+                if let Some(v) = flags.get(i + 1) {
+                    table = Some(v.clone());
+                    i += 2;
+                } else {
+                    eprintln!("error: `--table` requires a value");
+                    process::exit(2);
+                }
+            }
+            "--format" => {
+                if let Some(v) = flags.get(i + 1) {
+                    format = match v.to_ascii_lowercase().as_str() {
+                        "csv" => StreamLoadFormat::Csv,
+                        "json" => StreamLoadFormat::Json,
+                        other => {
+                            eprintln!(
+                                "error: unknown stream-load format `{other}` (expected csv|json)"
+                            );
+                            process::exit(2);
+                        }
+                    };
+                    i += 2;
+                } else {
+                    eprintln!("error: `--format` requires a value");
+                    process::exit(2);
+                }
+            }
+            "--separator" => {
+                if let Some(v) = flags.get(i + 1) {
+                    column_separator = v.clone();
+                    i += 2;
+                } else {
+                    eprintln!("error: `--separator` requires a value");
+                    process::exit(2);
+                }
+            }
+            "--columns" => {
+                if let Some(v) = flags.get(i + 1) {
+                    columns = v
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|c| !c.is_empty())
+                        .map(str::to_string)
+                        .collect();
+                    i += 2;
+                } else {
+                    eprintln!("error: `--columns` requires a value");
+                    process::exit(2);
+                }
+            }
+            "--label" => {
+                if let Some(v) = flags.get(i + 1) {
+                    label = Some(v.clone());
+                    i += 2;
+                } else {
+                    eprintln!("error: `--label` requires a value");
+                    process::exit(2);
+                }
+            }
+            "--fe-host" => {
+                if let Some(v) = flags.get(i + 1) {
+                    fe_host = Some(v.clone());
+                    i += 2;
+                } else {
+                    eprintln!("error: `--fe-host` requires a value");
+                    process::exit(2);
+                }
+            }
+            "--fe-port" => {
+                if let Some(v) = flags.get(i + 1) {
+                    fe_port = v.parse::<u16>().unwrap_or_else(|_| {
+                        eprintln!("error: invalid `--fe-port` `{v}`");
+                        process::exit(2);
+                    });
+                    i += 2;
+                } else {
+                    eprintln!("error: `--fe-port` requires a value");
+                    process::exit(2);
+                }
+            }
+            "--user" => {
+                if let Some(v) = flags.get(i + 1) {
+                    user = v.clone();
+                    i += 2;
+                } else {
+                    eprintln!("error: `--user` requires a value");
+                    process::exit(2);
+                }
+            }
+            "--password" => {
+                if let Some(v) = flags.get(i + 1) {
+                    password = v.clone();
+                    i += 2;
+                } else {
+                    eprintln!("error: `--password` requires a value");
+                    process::exit(2);
+                }
+            }
+            "--timeout" => {
+                if let Some(v) = flags.get(i + 1) {
+                    timeout_secs = v.parse::<u64>().unwrap_or_else(|_| {
+                        eprintln!("error: invalid `--timeout` `{v}`");
+                        process::exit(2);
+                    });
+                    i += 2;
+                } else {
+                    eprintln!("error: `--timeout` requires a value");
+                    process::exit(2);
+                }
+            }
+            "--dry-run" => {
+                dry_run = true;
+                i += 1;
+            }
+            other => {
+                eprintln!("error: unknown flag `{other}`");
+                process::exit(2);
+            }
+        }
+    }
+
+    let Some(db) = database else {
+        eprintln!("error: `stream-load` requires `--database <db>`");
+        process::exit(2);
+    };
+    let Some(tbl) = table else {
+        eprintln!("error: `stream-load` requires `--table <tbl>`");
+        process::exit(2);
+    };
+    let resolved_host = match (fe_host, dry_run) {
+        (Some(h), _) => h,
+        (None, true) => "127.0.0.1".to_string(),
+        (None, false) => {
+            eprintln!("error: `stream-load` requires `--dry-run` or `--fe-host <host>`");
+            process::exit(2);
+        }
+    };
+
+    let payload = fs::read(file_path).unwrap_or_else(|e| {
+        eprintln!("error reading `{}`: {e}", file_path.display());
+        process::exit(1);
+    });
+    let now_ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let resolved_label = label.unwrap_or_else(|| format!("karst_sl_{now_ts}"));
+    let format_str = match format {
+        StreamLoadFormat::Csv => "csv",
+        StreamLoadFormat::Json => "json",
+    };
+
+    let cfg = StreamLoadConfig {
+        fe_host: resolved_host,
+        fe_port,
+        user,
+        password,
+        database: db,
+        table: tbl,
+        label: resolved_label,
+        column_separator,
+        columns,
+        format,
+        timeout_secs,
+    };
+
+    if dry_run {
+        let mut map = BTreeMap::new();
+        map.insert(
+            "status".to_string(),
+            JsonValue::String("dry_run".to_string()),
+        );
+        map.insert(
+            "url".to_string(),
+            JsonValue::String(format!(
+                "http://{}:{}/api/{}/{}/_stream_load",
+                cfg.fe_host, cfg.fe_port, cfg.database, cfg.table
+            )),
+        );
+        map.insert("database".to_string(), JsonValue::String(cfg.database));
+        map.insert("table".to_string(), JsonValue::String(cfg.table));
+        map.insert("label".to_string(), JsonValue::String(cfg.label));
+        map.insert(
+            "format".to_string(),
+            JsonValue::String(format_str.to_string()),
+        );
+        map.insert(
+            "column_separator".to_string(),
+            JsonValue::String(cfg.column_separator),
+        );
+        map.insert(
+            "columns".to_string(),
+            JsonValue::Array(cfg.columns.into_iter().map(JsonValue::String).collect()),
+        );
+        map.insert(
+            "bytes".to_string(),
+            JsonValue::Int(i64::try_from(payload.len()).unwrap_or(i64::MAX)),
+        );
+        println!("{}", JsonValue::Object(map).to_json_string());
+        return;
+    }
+
+    match stream_load(&cfg, &payload) {
+        Ok(resp) => {
+            let mut map = BTreeMap::new();
+            map.insert("status".to_string(), JsonValue::String(resp.status.clone()));
+            map.insert(
+                "txn_id".to_string(),
+                match resp.txn_id {
+                    Some(id) => JsonValue::Int(id),
+                    None => JsonValue::Null,
+                },
+            );
+            map.insert("label".to_string(), JsonValue::String(resp.label));
+            map.insert("message".to_string(), JsonValue::String(resp.message));
+            map.insert(
+                "number_loaded_rows".to_string(),
+                JsonValue::Int(i64::try_from(resp.number_loaded_rows).unwrap_or(i64::MAX)),
+            );
+            map.insert(
+                "number_filtered_rows".to_string(),
+                JsonValue::Int(i64::try_from(resp.number_filtered_rows).unwrap_or(i64::MAX)),
+            );
+            println!("{}", JsonValue::Object(map).to_json_string());
+            if !resp.status.eq_ignore_ascii_case("success") {
+                process::exit(1);
+            }
+        }
+        Err(e) => {
+            eprintln!("stream-load error: {e}");
+            process::exit(1);
+        }
     }
 }
 

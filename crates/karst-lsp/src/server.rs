@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use karst_catalog_gravitino::{parse_json, JsonValue};
 
 use crate::analysis::{
-    complete_at, compute_diagnostics, format_document, goto_definition, hover_at,
+    complete_at, compute_diagnostics, document_symbols, format_document, goto_definition, hover_at,
 };
 use crate::protocol::{
     json_arr, json_bool, json_int, json_obj, json_str, jsonrpc_error, jsonrpc_notification,
@@ -79,6 +79,7 @@ impl LspServer {
                     ("hoverProvider", json_bool(true)),
                     ("definitionProvider", json_bool(true)),
                     ("documentFormattingProvider", json_bool(true)),
+                    ("documentSymbolProvider", json_bool(true)),
                     (
                         "completionProvider",
                         json_obj(vec![(
@@ -271,6 +272,23 @@ impl LspServer {
                     })
                     .unwrap_or_default();
                 vec![jsonrpc_response(req_id, json_arr(items))]
+            }
+            "textDocument/documentSymbol" => {
+                let Some(req_id) = id else {
+                    return Vec::new();
+                };
+                let Some(uri) = params
+                    .and_then(|p| p.get("textDocument"))
+                    .and_then(|td| td.get("uri"))
+                    .and_then(JsonValue::as_str)
+                else {
+                    return vec![jsonrpc_response(req_id, json_arr(Vec::new()))];
+                };
+                let result = self
+                    .open_docs
+                    .get(uri)
+                    .map_or_else(|| json_arr(Vec::new()), |src| document_symbols(src));
+                vec![jsonrpc_response(req_id, result)]
             }
             other => id.map_or_else(Vec::new, |req_id| {
                 vec![jsonrpc_error(
