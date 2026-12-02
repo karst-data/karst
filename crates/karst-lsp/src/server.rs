@@ -9,7 +9,7 @@ use karst_catalog_gravitino::{parse_json, JsonValue};
 use crate::analysis::{
     code_actions, complete_at, compute_diagnostics, document_symbols, find_references,
     format_document, goto_definition, hover_at, prepare_rename, rename_symbol,
-    semantic_tokens_full, workspace_symbols, SEMANTIC_TOKEN_TYPES,
+    semantic_tokens_full, signature_help, workspace_symbols, SEMANTIC_TOKEN_TYPES,
 };
 use crate::protocol::{
     json_arr, json_bool, json_int, json_obj, json_str, jsonrpc_error, jsonrpc_notification,
@@ -116,6 +116,13 @@ impl LspServer {
                         json_obj(vec![(
                             "triggerCharacters",
                             json_arr(vec![json_str("@"), json_str(".")]),
+                        )]),
+                    ),
+                    (
+                        "signatureHelpProvider",
+                        json_obj(vec![(
+                            "triggerCharacters",
+                            json_arr(vec![json_str("("), json_str(",")]),
                         )]),
                     ),
                 ]);
@@ -445,6 +452,29 @@ impl LspServer {
                     .and_then(|u| self.open_docs.get(u))
                     .map(|src| semantic_tokens_full(src))
                     .unwrap_or_else(|| json_obj(vec![("data", json_arr(Vec::new()))]));
+                vec![jsonrpc_response(req_id, result)]
+            }
+            "textDocument/signatureHelp" => {
+                let Some(req_id) = id else {
+                    return Vec::new();
+                };
+                let Some((uri, line, character)) = extract_text_pos(params) else {
+                    return vec![jsonrpc_response(req_id, JsonValue::Null)];
+                };
+                let result = self
+                    .open_docs
+                    .get(&uri)
+                    .and_then(|src| {
+                        signature_help(
+                            &uri,
+                            src,
+                            line,
+                            character,
+                            self.workspace_root.as_deref(),
+                            &self.open_docs,
+                        )
+                    })
+                    .unwrap_or(JsonValue::Null);
                 vec![jsonrpc_response(req_id, result)]
             }
             other => id.map_or_else(Vec::new, |req_id| {

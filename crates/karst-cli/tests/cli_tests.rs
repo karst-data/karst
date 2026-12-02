@@ -2097,3 +2097,181 @@ fn cli_clickhouse_transpile_dir_fmt_and_lsp_semantic_tokens() {
     }
     assert!(found_tokens, "expected id=2 semanticTokens/full response");
 }
+
+#[test]
+fn cli_duckdb_transpile_inspect_and_lsp_signature_help() {
+    let dir = TempDir::new("phase4r");
+    let duck_sql = dir.path().join("duck.sql");
+    fs::write(
+        &duck_sql,
+        "SELECT STRING_AGG(tag, ','), STRFTIME(ts, '%Y-%m-%d'), DATE_DIFF('day', a, b), CAST(x AS HUGEINT) FROM events;",
+    )
+    .expect("write duck.sql");
+
+    let transpile_out = run_karst(&[
+        "transpile",
+        duck_sql.to_str().unwrap(),
+        "--from",
+        "duckdb",
+        "--explain",
+    ]);
+    assert!(
+        transpile_out.status.success(),
+        "duckdb transpile failed: {}",
+        stderr_str(&transpile_out)
+    );
+    let transpiled = stdout_str(&transpile_out);
+    assert!(
+        transpiled.contains("GROUP_CONCAT")
+            && transpiled.contains("DATE_FORMAT")
+            && transpiled.contains("DATEDIFF(b, a)")
+            && transpiled.contains("AS LARGEINT"),
+        "expected DuckDB rewrites in:\n{transpiled}"
+    );
+    assert!(
+        stderr_str(&transpile_out).contains("duckdb"),
+        "expected duckdb provenance in:\n{}",
+        stderr_str(&transpile_out)
+    );
+
+    let lakehouse = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/lakehouse");
+    let inspect_json_out = run_karst(&["inspect", lakehouse.to_str().unwrap(), "--json"]);
+    assert!(
+        inspect_json_out.status.success(),
+        "karst inspect --json failed: {}",
+        stderr_str(&inspect_json_out)
+    );
+    let inspect_json = parse_json(&stdout_str(&inspect_json_out)).expect("parse inspect JSON");
+    assert_eq!(
+        inspect_json.get("project").and_then(JsonValue::as_str),
+        Some("lakehouse")
+    );
+    let macros = inspect_json
+        .get("macros")
+        .and_then(JsonValue::as_array)
+        .expect("inspect macros array");
+    assert!(
+        macros
+            .iter()
+            .any(|m| m.get("name").and_then(JsonValue::as_str) == Some("safe_div")),
+        "expected safe_div in {macros:?}"
+    );
+    let models = inspect_json
+        .get("models")
+        .and_then(JsonValue::as_array)
+        .expect("inspect models array");
+    let orders_model = models
+        .iter()
+        .find(|m| {
+            m.get("name").and_then(JsonValue::as_str) == Some("prod_ml.lakehouse.silver.orders")
+        })
+        .expect("expected prod_ml.lakehouse.silver.orders in inspect output");
+    assert!(
+        !orders_model
+            .get("snapshot_id")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("")
+            .is_empty()
+            && !orders_model
+                .get("data_hash")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("")
+                .is_empty()
+    );
+    assert!(!orders_model
+        .get("columns")
+        .and_then(JsonValue::as_array)
+        .unwrap()
+        .is_empty());
+    assert!(!orders_model
+        .get("external_sources")
+        .and_then(JsonValue::as_array)
+        .unwrap()
+        .is_empty());
+    assert!(!orders_model
+        .get("downstream")
+        .and_then(JsonValue::as_array)
+        .unwrap()
+        .is_empty());
+    let mv_model = models
+        .iter()
+        .find(|m| {
+            m.get("name")
+                .and_then(JsonValue::as_str)
+                .is_some_and(|n| n.ends_with(".orders_daily_mv"))
+        })
+        .expect("expected orders_daily_mv in inspect output");
+    assert!(!mv_model
+        .get("upstream")
+        .and_then(JsonValue::as_array)
+        .unwrap()
+        .is_empty());
+
+    let inspect_text_out =
+        run_karst(&["inspect", lakehouse.to_str().unwrap(), "--model", "orders"]);
+    assert!(
+        inspect_text_out.status.success(),
+        "karst inspect --model failed: {}",
+        stderr_str(&inspect_text_out)
+    );
+    let inspect_text = stdout_str(&inspect_text_out);
+    assert!(
+        inspect_text.contains("lakehouse.silver.orders") && inspect_text.contains("SELECT"),
+        "expected orders summary + expanded SQL in:\n{inspect_text}"
+    );
+
+    let uri = "file:///cli_sig.sql";
+    let lsp_payload = format!(
+        "{}{}{}{}{}",
+        frame_lsp(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{}}}"#),
+        frame_lsp(&format!(
+            r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"{uri}","languageId":"sql","version":1,"text":"SELECT DATE_TRUNC(ts, 'day');"}}}}}}"#
+        )),
+        frame_lsp(&format!(
+            r#"{{"jsonrpc":"2.0","id":2,"method":"textDocument/signatureHelp","params":{{"textDocument":{{"uri":"{uri}"}},"position":{{"line":0,"character":23}}}}}}"#
+        )),
+        frame_lsp(r#"{"jsonrpc":"2.0","id":3,"method":"shutdown","params":null}"#),
+        frame_lsp(r#"{"jsonrpc":"2.0","method":"exit","params":null}"#),
+    );
+    let mut child = Command::new(karst_bin())
+        .arg("lsp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn karst lsp");
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(lsp_payload.as_bytes())
+        .expect("write lsp payload");
+    let lsp_out = child.wait_with_output().expect("wait karst lsp");
+    assert!(
+        lsp_out.status.success(),
+        "karst lsp failed: {}",
+        stderr_str(&lsp_out)
+    );
+    let mut reader = std::io::BufReader::new(std::io::Cursor::new(lsp_out.stdout));
+    let mut found_sig = false;
+    while let Some(msg) = read_lsp_message(&mut reader).expect("read lsp message") {
+        let json = parse_json(&msg).expect("parse lsp json");
+        if json.get("id").and_then(JsonValue::as_i64) == Some(2) {
+            let res = json.get("result").expect("signatureHelp result");
+            assert_eq!(
+                res.get("activeParameter").and_then(JsonValue::as_i64),
+                Some(1)
+            );
+            let sigs = res
+                .get("signatures")
+                .and_then(JsonValue::as_array)
+                .expect("signatures array");
+            assert_eq!(
+                sigs[0].get("label").and_then(JsonValue::as_str),
+                Some("DATE_TRUNC(datetime, unit)")
+            );
+            found_sig = true;
+        }
+    }
+    assert!(found_sig, "expected id=2 signatureHelp response");
+}

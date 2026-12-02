@@ -6,6 +6,7 @@ use karst_syntax::{format_file, parse_file, Severity};
 use crate::bigquery::BigQueryPass;
 use crate::clickhouse::ClickHousePass;
 use crate::dialect::{RewriteNote, RewritePass, SourceDialect, TranspileResult};
+use crate::duckdb::DuckDbPass;
 use crate::postgres::PostgresPass;
 use crate::snowflake::SnowflakePass;
 use crate::spark_hive::SparkHivePass;
@@ -45,6 +46,10 @@ impl TranspilePipeline {
             }
             SourceDialect::ClickHouse => {
                 passes.push(Box::new(ClickHousePass));
+                passes.push(Box::new(TypeMappingPass { source }));
+            }
+            SourceDialect::DuckDb => {
+                passes.push(Box::new(DuckDbPass));
                 passes.push(Box::new(TypeMappingPass { source }));
             }
         }

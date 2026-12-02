@@ -677,3 +677,113 @@ fn lsp_semantic_tokens_full_classifies_comments_hints_macros_and_keywords() {
     assert!(types.contains(&5), "expected number (5) in {types:?}");
     assert!(types.contains(&4), "expected string (4) in {types:?}");
 }
+
+#[test]
+fn lsp_signature_help_resolves_project_macros_builtins_and_doris_functions() {
+    let root = fs::canonicalize(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/lakehouse"),
+    )
+    .unwrap();
+    let root_uri = path_to_uri(&root);
+    let doc_uri = path_to_uri(&root.join("models/sig_test.sql"));
+    let src = "SELECT @safe_div(a, b), @if(x, 1, 2), DATE_TRUNC(ts, 'day') FROM t;";
+
+    let mut srv = LspServer::new();
+    let init_out = srv.handle_message(&format!(
+        r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"rootUri":"{root_uri}","capabilities":{{}}}}}}"#
+    ));
+    let init_json = parse_json(&init_out[0]).expect("parse initialize");
+    let trigger_chars = init_json
+        .get("result")
+        .and_then(|r| r.get("capabilities"))
+        .and_then(|c| c.get("signatureHelpProvider"))
+        .and_then(|s| s.get("triggerCharacters"))
+        .and_then(JsonValue::as_array)
+        .expect("signatureHelpProvider.triggerCharacters");
+    let chars: Vec<&str> = trigger_chars.iter().filter_map(JsonValue::as_str).collect();
+    assert!(chars.contains(&"(") && chars.contains(&","));
+
+    srv.handle_message(&format!(
+        r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"{doc_uri}","languageId":"sql","version":1,"text":{}}}}}}}"#,
+        JsonValue::String(src.to_string()).to_json_string()
+    ));
+
+    // 1. Project macro `@safe_div(a` -> activeParameter 0
+    let col_a = src.find("(a,").unwrap() + 2;
+    let out1 = srv.handle_message(&format!(
+        r#"{{"jsonrpc":"2.0","id":2,"method":"textDocument/signatureHelp","params":{{"textDocument":{{"uri":"{doc_uri}"}},"position":{{"line":0,"character":{col_a}}}}}}}"#
+    ));
+    let r1 = parse_json(&out1[0]).unwrap();
+    let res1 = r1.get("result").unwrap();
+    assert_eq!(
+        res1.get("activeParameter").and_then(JsonValue::as_i64),
+        Some(0)
+    );
+    let sig1 = &res1
+        .get("signatures")
+        .and_then(JsonValue::as_array)
+        .unwrap()[0];
+    assert_eq!(
+        sig1.get("label").and_then(JsonValue::as_str),
+        Some("@safe_div(num, den)")
+    );
+    assert_eq!(
+        sig1.get("parameters")
+            .and_then(JsonValue::as_array)
+            .map(<[_]>::len),
+        Some(2)
+    );
+
+    // 2. Project macro `@safe_div(a, b` -> activeParameter 1
+    let col_b = src.find(", b)").unwrap() + 3;
+    let out2 = srv.handle_message(&format!(
+        r#"{{"jsonrpc":"2.0","id":3,"method":"textDocument/signatureHelp","params":{{"textDocument":{{"uri":"{doc_uri}"}},"position":{{"line":0,"character":{col_b}}}}}}}"#
+    ));
+    let r2 = parse_json(&out2[0]).unwrap();
+    assert_eq!(
+        r2.get("result")
+            .and_then(|r| r.get("activeParameter"))
+            .and_then(JsonValue::as_i64),
+        Some(1)
+    );
+
+    // 3. Builtin macro `@if(x, 1, 2)` inside 3rd arg -> activeParameter 2
+    let col_if = src.find("1, 2)").unwrap() + 4;
+    let out3 = srv.handle_message(&format!(
+        r#"{{"jsonrpc":"2.0","id":4,"method":"textDocument/signatureHelp","params":{{"textDocument":{{"uri":"{doc_uri}"}},"position":{{"line":0,"character":{col_if}}}}}}}"#
+    ));
+    let r3 = parse_json(&out3[0]).unwrap();
+    let res3 = r3.get("result").unwrap();
+    assert_eq!(
+        res3.get("activeParameter").and_then(JsonValue::as_i64),
+        Some(2)
+    );
+    assert_eq!(
+        res3.get("signatures")
+            .and_then(JsonValue::as_array)
+            .unwrap()[0]
+            .get("label")
+            .and_then(JsonValue::as_str),
+        Some("@if(cond, then_expr, else_expr)")
+    );
+
+    // 4. Builtin SQL function `DATE_TRUNC(ts, 'day')` inside 2nd arg -> activeParameter 1
+    let col_dt = src.find("ts, 'day'").unwrap() + 5;
+    let out4 = srv.handle_message(&format!(
+        r#"{{"jsonrpc":"2.0","id":5,"method":"textDocument/signatureHelp","params":{{"textDocument":{{"uri":"{doc_uri}"}},"position":{{"line":0,"character":{col_dt}}}}}}}"#
+    ));
+    let r4 = parse_json(&out4[0]).unwrap();
+    let res4 = r4.get("result").unwrap();
+    assert_eq!(
+        res4.get("activeParameter").and_then(JsonValue::as_i64),
+        Some(1)
+    );
+    assert_eq!(
+        res4.get("signatures")
+            .and_then(JsonValue::as_array)
+            .unwrap()[0]
+            .get("label")
+            .and_then(JsonValue::as_str),
+        Some("DATE_TRUNC(datetime, unit)")
+    );
+}

@@ -1303,6 +1303,226 @@ pub fn semantic_tokens_full(source: &str) -> JsonValue {
     json_obj(vec![("data", json_arr(data))])
 }
 
+const BUILTIN_SQL_SIGNATURES: &[(&str, &str, &[&str], &str)] = &[
+    (
+        "COALESCE",
+        "COALESCE(expr1, expr2, ...)",
+        &["expr1", "expr2", "..."],
+        "Returns the first non-NULL expression in the argument list.",
+    ),
+    (
+        "DATE_TRUNC",
+        "DATE_TRUNC(datetime, unit)",
+        &["datetime", "unit"],
+        "Truncates `datetime` to the specified grain (`'day'`, `'hour'`, `'month'`, `'year'`).",
+    ),
+    (
+        "DATE_ADD",
+        "DATE_ADD(date, interval)",
+        &["date", "interval"],
+        "Adds a SQL `INTERVAL` expression to a date or datetime value.",
+    ),
+    (
+        "DATEDIFF",
+        "DATEDIFF(end_date, start_date)",
+        &["end_date", "start_date"],
+        "Returns `end_date - start_date` in days.",
+    ),
+    (
+        "IF",
+        "IF(cond, then_expr, else_expr)",
+        &["cond", "then_expr", "else_expr"],
+        "Evaluates `then_expr` when `cond` is true, otherwise `else_expr`.",
+    ),
+    (
+        "GROUP_CONCAT",
+        "GROUP_CONCAT(expr, separator)",
+        &["expr", "separator"],
+        "Concatenates non-NULL values within each group using `separator`.",
+    ),
+    (
+        "ARRAY_AGG",
+        "ARRAY_AGG(expr)",
+        &["expr"],
+        "Collects input values from each group into a Doris `ARRAY`.",
+    ),
+    (
+        "ROUND",
+        "ROUND(value, digits)",
+        &["value", "digits"],
+        "Rounds a numeric `value` to `digits` decimal places.",
+    ),
+];
+
+fn extract_callee_before(bytes: &[u8], open_paren_idx: usize) -> Option<String> {
+    let mut end = open_paren_idx;
+    while end > 0 && matches!(bytes[end - 1], b' ' | b'\t') {
+        end -= 1;
+    }
+    if end == 0 {
+        return None;
+    }
+    let mut start = end;
+    while start > 0 && (bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_') {
+        start -= 1;
+    }
+    if start == end {
+        return None;
+    }
+    if start > 0 && bytes[start - 1] == b'@' {
+        start -= 1;
+    }
+    std::str::from_utf8(&bytes[start..end])
+        .ok()
+        .map(str::to_string)
+}
+
+fn find_enclosing_call(source: &str, cursor_offset: usize) -> Option<(String, usize)> {
+    let bytes = source.as_bytes();
+    let limit = cursor_offset.min(bytes.len());
+    let mut stack: Vec<(Option<String>, usize)> = Vec::new();
+    let mut i = 0usize;
+    let mut in_single_quote = false;
+    let mut in_line_comment = false;
+    let mut in_block_comment = false;
+
+    while i < limit {
+        if in_line_comment {
+            if bytes[i] == b'\n' {
+                in_line_comment = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_block_comment {
+            if i + 1 < limit && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                in_block_comment = false;
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if in_single_quote {
+            if bytes[i] == b'\'' {
+                if i + 1 < limit && bytes[i + 1] == b'\'' {
+                    i += 2;
+                    continue;
+                }
+                in_single_quote = false;
+            }
+            i += 1;
+            continue;
+        }
+
+        if i + 1 < limit && bytes[i] == b'-' && bytes[i + 1] == b'-' {
+            in_line_comment = true;
+            i += 2;
+            continue;
+        }
+        if i + 1 < limit && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            in_block_comment = true;
+            i += 2;
+            continue;
+        }
+        match bytes[i] {
+            b'\'' => in_single_quote = true,
+            b'(' => stack.push((extract_callee_before(bytes, i), 0)),
+            b',' => {
+                if let Some(top) = stack.last_mut() {
+                    top.1 += 1;
+                }
+            }
+            b')' => {
+                stack.pop();
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+
+    stack
+        .into_iter()
+        .rev()
+        .find_map(|(callee, arg_idx)| callee.map(|name| (name, arg_idx)))
+}
+
+/// Resolve active call signature and parameter index for `textDocument/signatureHelp`.
+#[must_use]
+pub fn signature_help(
+    uri: &str,
+    source: &str,
+    line: u32,
+    character: u32,
+    workspace_root: Option<&Path>,
+    open_docs: &BTreeMap<String, String>,
+) -> Option<JsonValue> {
+    let offset = lsp_pos_to_offset(source, line, character);
+    let (callee, active_param) = find_enclosing_call(source, offset)?;
+
+    let (label, params, doc): (String, Vec<String>, String) = if let Some(macro_name) =
+        callee.strip_prefix('@')
+    {
+        match macro_name.to_ascii_lowercase().as_str() {
+            "if" => (
+                "@if(cond, then_expr, else_expr)".to_string(),
+                vec![
+                    "cond".to_string(),
+                    "then_expr".to_string(),
+                    "else_expr".to_string(),
+                ],
+                "Tier-1 compile-time AST conditional macro.".to_string(),
+            ),
+            "each" => (
+                "@each(items, var, expr)".to_string(),
+                vec!["items".to_string(), "var".to_string(), "expr".to_string()],
+                "Tier-1 compile-time AST iteration macro.".to_string(),
+            ),
+            _ => {
+                let def = find_local_macro(source, macro_name).or_else(|| {
+                    let root = resolve_project_root(uri, workspace_root)?;
+                    let project = load_project_with_overrides(&root, open_docs)?;
+                    project.macros.get(macro_name).cloned()
+                })?;
+                let param_names: Vec<String> = def.params.iter().map(|p| p.value.clone()).collect();
+                let label = format!("@{}({})", def.name.value, param_names.join(", "));
+                (label, param_names, "Karst user-defined macro.".to_string())
+            }
+        }
+    } else {
+        let fn_upper = callee.to_ascii_uppercase();
+        let (_, sig_label, sig_params, sig_doc) = BUILTIN_SQL_SIGNATURES
+            .iter()
+            .find(|(name, _, _, _)| *name == fn_upper)?;
+        (
+            (*sig_label).to_string(),
+            sig_params.iter().map(|s| (*s).to_string()).collect(),
+            (*sig_doc).to_string(),
+        )
+    };
+
+    let active = if params.is_empty() {
+        0
+    } else {
+        active_param.min(params.len() - 1)
+    };
+    let param_objs: Vec<JsonValue> = params
+        .into_iter()
+        .map(|p| json_obj(vec![("label", json_str(p))]))
+        .collect();
+    let sig_obj = json_obj(vec![
+        ("label", json_str(label)),
+        ("documentation", json_str(doc)),
+        ("parameters", json_arr(param_objs)),
+    ]);
+
+    Some(json_obj(vec![
+        ("signatures", json_arr(vec![sig_obj])),
+        ("activeSignature", json_int(0)),
+        ("activeParameter", json_int(active as i64)),
+    ]))
+}
+
 fn hover_markdown(md: &str) -> JsonValue {
     json_obj(vec![(
         "contents",

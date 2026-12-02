@@ -291,3 +291,65 @@ WHERE match(path, '^/api');
 
     assert_clean_doris_parse(&res.sql);
 }
+
+#[test]
+fn duckdb_to_doris_rewrites_and_round_trips() {
+    assert_eq!(SourceDialect::parse("duckdb"), Ok(SourceDialect::DuckDb));
+    assert_eq!(SourceDialect::parse("duck"), Ok(SourceDialect::DuckDb));
+
+    let duck_sql = r#"
+CREATE TABLE duck_events (
+  big_id HUGEINT NOT NULL,
+  unsigned_id UBIGINT NOT NULL,
+  tags LIST(VARCHAR) NULL,
+  nums INT[] NULL,
+  created_at TIMESTAMPTZ NOT NULL
+);
+
+SELECT
+  STRING_AGG(tag, ',') AS all_tags,
+  LIST(tag) AS tag_list,
+  LIST_VALUE(1, 2, 3) AS nums_literal,
+  STRFTIME(created_at, '%Y-%m-%d') AS fmt_dt,
+  STRPTIME(ds, '%Y-%m-%d') AS parsed_dt,
+  EPOCH(created_at) AS epoch_secs,
+  TO_TIMESTAMP(epoch_val) AS ts_val,
+  DATE_TRUNC('day', created_at) AS day_bucket,
+  DATE_DIFF('day', start_dt, end_dt) AS diff_days,
+  DATE_DIFF('hour', start_dt, end_dt) AS diff_hours,
+  IFNULL(region, 'US') AS rgn,
+  STRPOS(path, '/v1') AS pos,
+  LEN(path) AS path_len,
+  a || b AS ab,
+  CAST(big_id AS HUGEINT) AS huge_id
+FROM duck_events
+WHERE REGEXP_MATCHES(path, '^/api');
+"#;
+
+    let res = transpile_sql(duck_sql, SourceDialect::DuckDb).expect("duckdb transpile succeeds");
+    assert!(res.sql.contains("big_id LARGEINT"));
+    assert!(res.sql.contains("unsigned_id LARGEINT"));
+    assert!(res.sql.contains("tags ARRAY<STRING>"));
+    assert!(res.sql.contains("nums ARRAY<INT>"));
+    assert!(res.sql.contains("created_at DATETIME(6)"));
+
+    assert!(res.sql.contains("GROUP_CONCAT(tag, ',')"));
+    assert!(res.sql.contains("ARRAY_AGG(tag)"));
+    assert!(res.sql.contains("ARRAY(1, 2, 3)"));
+    assert!(res.sql.contains("DATE_FORMAT(created_at, '%Y-%m-%d')"));
+    assert!(res.sql.contains("STR_TO_DATE(ds, '%Y-%m-%d')"));
+    assert!(res.sql.contains("UNIX_TIMESTAMP(created_at)"));
+    assert!(res.sql.contains("FROM_UNIXTIME(epoch_val)"));
+    assert!(res.sql.contains("DATE_TRUNC(created_at, 'day')"));
+    assert!(res.sql.contains("DATEDIFF(end_dt, start_dt)"));
+    assert!(res.sql.contains("TIMESTAMPDIFF(HOUR, start_dt, end_dt)"));
+    assert!(res.sql.contains("COALESCE(region, 'US')"));
+    assert!(res.sql.contains("INSTR(path, '/v1')"));
+    assert!(res.sql.contains("LENGTH(path)"));
+    assert!(res.sql.contains("CONCAT(a, b)"));
+    assert!(res.sql.contains("CAST(big_id AS LARGEINT)"));
+    assert!(res.sql.contains("path REGEXP '^/api'"));
+    assert!(!res.notes.is_empty());
+
+    assert_clean_doris_parse(&res.sql);
+}

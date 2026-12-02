@@ -124,6 +124,17 @@ pub fn map_type_to_doris(raw: &str, source: SourceDialect) -> Option<String> {
         }
     }
 
+    if source == SourceDialect::DuckDb {
+        if let Some(inner) = upper
+            .strip_prefix("LIST(")
+            .and_then(|s| s.strip_suffix(')'))
+        {
+            let mapped =
+                map_type_to_doris(inner, source).unwrap_or_else(|| inner.trim().to_string());
+            return Some(format!("ARRAY<{mapped}>"));
+        }
+    }
+
     if let Some(params) = upper
         .strip_prefix("NUMERIC(")
         .or_else(|| upper.strip_prefix("BIGNUMERIC("))
@@ -211,6 +222,23 @@ pub fn map_type_to_doris(raw: &str, source: SourceDialect) -> Option<String> {
             "STRING" | "FIXEDSTRING" => Some("STRING"),
             "DATETIME" => Some("DATETIME(6)"),
             "UUID" => Some("VARCHAR(36)"),
+            _ => None,
+        },
+        SourceDialect::DuckDb => match upper.as_str() {
+            "HUGEINT" | "UHUGEINT" | "UBIGINT" => Some("LARGEINT"),
+            "UINTEGER" | "UINT" | "INT8" => Some("BIGINT"),
+            "USMALLINT" | "INT4" | "INTEGER" => Some("INT"),
+            "UTINYINT" | "INT2" => Some("SMALLINT"),
+            "INT1" => Some("TINYINT"),
+            "FLOAT4" | "REAL" => Some("FLOAT"),
+            "FLOAT8" | "DOUBLE PRECISION" => Some("DOUBLE"),
+            "BOOL" => Some("BOOLEAN"),
+            "VARCHAR" | "TEXT" | "BPCHAR" | "UUID" => Some("STRING"),
+            "BLOB" | "BYTEA" => Some("VARBINARY"),
+            "TIMESTAMPTZ"
+            | "TIMESTAMP"
+            | "TIMESTAMP WITH TIME ZONE"
+            | "TIMESTAMP WITHOUT TIME ZONE" => Some("DATETIME(6)"),
             _ => None,
         },
         SourceDialect::Doris => None,
