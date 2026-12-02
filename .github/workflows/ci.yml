@@ -19,3 +19,21 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
+
+  temporal-go:
+    name: Temporal Go template fmt & vet
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: temporal/go
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.22'
+      - name: Check gofmt
+        run: test -z "$(gofmt -l .)"
+      - name: Tidy and vet
+        run: |
+          go mod tidy
+          go vet ./...

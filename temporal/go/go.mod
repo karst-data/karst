@@ -1,4 +1,4 @@
-module github.com/karst-sql/karst/temporal/go
+module github.com/karst-data/karst/temporal/go
 
 go 1.22
 

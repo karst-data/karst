@@ -34,7 +34,7 @@ Surface AST + Diagnostics (non-fatal error recovery, zero I/O, LSP-ready)
   ▼  [3. Semantic Binder]  (karst-semantics)
 Resolved HIR (4-part TableRef, CatalogProvider, SELECT * expansion, canonical DataType, column lineage)
   │
-  ▼  [4. Composable Dialect Rewrite Passes]  (karst-dialects, future)
+  ▼  [4. Composable Dialect Rewrite Passes]  (karst-dialects: Spark, Hive, Postgres, Trino, Snowflake, BigQuery, ClickHouse, DuckDB -> Doris 4.x)
 Target-Normalized AST (date tokens, indexing, types, nulls)
   │
   ▼  [5. Unparser / Formatter]  (karst-syntax)
@@ -65,8 +65,8 @@ Canonical formatted SQL (with trivia) or normalized fingerprint SQL (without tri
   ```
 - Parsed into the AST, preserving exact source spans and deterministic hashing.
 
-### Tier 2: `wasmtime` Plugin ABI (`abi_version = 1`, Phase 3)
-Sandboxed WASM modules with fuel metering and epoch interruption implement any subset of 3 pure functions (JSON/Protobuf over linear memory):
+### Tier 2: Pure-Rust WASM Plugin ABI (`abi_version = 1`, `karst-wasm`)
+Sandboxed WASM 1.0 interpreter with deterministic fuel metering (`karst-wasm`) implementing any subset of 3 pure functions (JSON over linear memory):
 1. `eval_macro(MacroRequest) -> MacroResponse { sql_fragment }` — host immediately parses and binds the returned SQL fragment through `karst-syntax`.
 2. `generate_models(GenerateRequest) -> GenerateResponse { models: [{ virtual_path, sql }] }` — e.g., generating Doris/Iceberg staging models from Gravitino catalog tags.
 3. `lint_plan(LintRequest) -> LintResponse { diagnostics }` — e.g., blocking `plan` when `pii`-tagged columns reach `gold` without masking.
@@ -155,9 +155,9 @@ At the start of `plan`, `CatalogProvider` (`GravitinoCatalog`, `DorisCatalog`, o
 
 | Hash | Inputs | Change Classification |
 | :--- | :--- | :--- |
-| **`data_hash`** (`blake3`) | Normalized query AST + expanded `SELECT *` + upstream `data_hash`es + `HintClass::Semantic` hints + macro/WASM bytes | AST/column diff → **Non-Breaking** (additive) or **Breaking** (new physical table + backfill + view swap) |
-| **`physical_hash`** (`blake3`) | `storage` spec diffed against live `SHOW CREATE TABLE` / Gravitino metadata | Online-alterable (`PROPERTIES`, inverted index, dynamic partitions, Iceberg field-ID evolution) → `ALTER TABLE`; immutable (Doris key model/columns, `DISTRIBUTED BY`) → **Breaking** |
-| **`meta_hash`** (`blake3`) | Descriptions, tags, owners, audits, `HintClass::ExecutionOnly` hints, `session` settings | Metadata/view update only; zero data rebuild |
+| **`data_hash`** (`SHA-256`) | Normalized query AST + expanded `SELECT *` + upstream `data_hash`es + `HintClass::Semantic` hints + macro/WASM bytes | AST/column diff → **Non-Breaking** (additive) or **Breaking** (new physical table + backfill + view swap) |
+| **`physical_hash`** (`SHA-256`) | `storage` spec diffed against live `SHOW CREATE TABLE` / Gravitino metadata | Online-alterable (`PROPERTIES`, inverted index, dynamic partitions, Iceberg field-ID evolution) → `ALTER TABLE`; immutable (Doris key model/columns, `DISTRIBUTED BY`) → **Breaking** |
+| **`meta_hash`** (`SHA-256`) | Descriptions, tags, owners, audits, `HintClass::ExecutionOnly` hints, `session` settings | Metadata/view update only; zero data rebuild |
 
 ### Safe-by-Default Hint Classification
 - `HintClass::ExecutionOnly` (excluded from `data_hash`): `LEADING(...)`, `BROADCAST`, `SHUFFLE`, and allowlisted `SET_VAR` keys (`query_timeout`, `exec_mem_limit`, `parallel_pipeline_task_num`, `cloud_cluster`, `compute_group`, `workload_group`, `enable_profile`).
@@ -167,9 +167,9 @@ At the start of `plan`, `CatalogProvider` (`GravitinoCatalog`, `DorisCatalog`, o
 
 ## 8. 5-Table `StateStore` (SQLite & Postgres)
 
-Identical schema across local SQLite and production Postgres via `sqlx`:
+Identical schema across local SQLite and production Postgres via `karst-state` (direct `libsqlite3` FFI for SQLite and pure-Rust PostgreSQL Wire Protocol v3.0 for Postgres):
 
-1. `snapshots` — `snapshot_id` (`blake3`), `model_name`, `data_hash`, `physical_hash`, `meta_hash`, `storage_kind`, `physical_targets_json` (`[{ tier, storage_kind, table_ref }]`), `schema_json`, `upstream_ids_json`, `created_at`
+1. `snapshots` — `snapshot_id` (`SHA-256`), `model_name`, `data_hash`, `physical_hash`, `meta_hash`, `storage_kind`, `physical_targets_json` (`[{ tier, storage_kind, table_ref }]`), `schema_json`, `upstream_ids_json`, `created_at`
 2. `environments` — `env_name`, `env_epoch` (monotonic fencing), `active_plan_id`, `expires_at`, `updated_at`
 3. `environment_bindings` — `(env_name, model_name)` → `snapshot_id`, `virtual_ref`, `view_cutoff_ts`
 4. `intervals` — `(snapshot_id, tier, start_ts, end_ts)` half-open UTC epochs coalesced on write, `plan_id`, `filled_at`
@@ -193,6 +193,6 @@ Identical schema across local SQLite and production Postgres via `sqlx`:
 ## 10. Phased Roadmap
 
 1. **Phase 1 — Compiler & Dry-Run Planner:** `karst-syntax` (Doris 4.x + Iceberg + `@macro` lexer/parser/formatter with non-fatal diagnostics), `karst-semantics` (4-part refs, type/drift guards, hint classification, CTE-aware dependencies, lineage), `karst-cli` (`parse`, `fmt`, `deps`, `check`, dry-run `plan`).
-2. **Phase 2 — Live Doris + Gravitino Engine:** `karst-catalog-gravitino`, `karst-catalog-doris`, `karst-state` (`sqlx` SQLite/Postgres), `karst-adapter-doris` (MySQL wire, Stream Load, `SHOW ALTER TABLE` polling, `KILL QUERY`), `DorisViewEnv`, `HYBRID_TIERED` + `MTMV`, CTE-injected `karst test`, `LocalExecutor` + Temporal step runner.
-3. **Phase 3 — WASM Plugins, Lakehouse Native Envs & Migration Dialects:** `karst-wasm` (`wasmtime` ABI v1), `IcebergBranchWapEnv` / `IcebergViewEnv`, and composable source dialect rewrite passes (e.g. Spark/Hive/Postgres → Doris) in `karst-dialects`.
-4. **Phase 4 — `SCD_TYPE_2` & Watermark Enforcement, Language Server, Lifecycle & Online Operations:** `SCD_TYPE_2` lifecycle rendering, watermark-aware `HYBRID_TIERED` backfill splitting & `EvictHotPartitions`, PostgreSQL Wire `StateStore` (`postgres://`), pure-Rust `karst-lsp` (`karst lsp`), live Doris catalog sync (`karst-adapter-doris`), Gravitino promotion push-back, RFC 4180 CSV seeds (`karst init`), virtual env `envs`/`history`/`rollback`/`expire-env`/`--ttl`, state-aware incremental batching (`batch_size`, `lookback`, `--restate`), `--select` subgraph filtering with epoch-fenced `export-steps`, online `ALTER TABLE` auto-planning & `SHOW ALTER TABLE COLUMN` polling, and full end-to-end CLI binary test coverage.
+2. **Phase 2 — Live Doris + Gravitino Engine:** `karst-catalog-gravitino`, `karst-catalog-doris`, `karst-state` (SQLite/Postgres), `karst-adapter-doris` (MySQL wire, Stream Load, `SHOW ALTER TABLE` polling, `KILL QUERY`), `DorisViewEnv`, `HYBRID_TIERED` + `MTMV`, CTE-injected `karst test`, `LocalExecutor` + Temporal step runner.
+3. **Phase 3 — WASM Plugins, Lakehouse Native Envs & Migration Dialects:** `karst-wasm` (pure-Rust WASM 1.0 ABI v1), `IcebergBranchWapEnv` / `IcebergViewEnv`, and composable source dialect rewrite passes (`Spark/Hive/Postgres/Trino/Snowflake/BigQuery/ClickHouse/DuckDB → Doris`) in `karst-dialects`.
+4. **Phase 4 — `SCD_TYPE_2` & Watermark Enforcement, Language Server, Lifecycle & Online Operations:** `SCD_TYPE_2` lifecycle rendering, watermark-aware `HYBRID_TIERED` backfill splitting & `EvictHotPartitions`, PostgreSQL Wire `StateStore` (`postgres://`), pure-Rust `karst-lsp` (`diagnostics`, `formatting`, `hover`, `definition`, `completion`, `documentSymbol`, `references`, `prepareRename`/`rename`, `workspaceSymbol`, `codeAction`, `semanticTokens`, `signatureHelp`), live Doris catalog sync (`karst-adapter-doris`), Gravitino promotion push-back, RFC 4180 CSV seeds (`karst init`), virtual env `envs`/`history`/`rollback`/`expire-env`/`--ttl`, state-aware incremental batching (`batch_size`, `lookback`, `--restate`), `--select` subgraph filtering with epoch-fenced `export-steps`, online `ALTER TABLE` auto-planning & `SHOW ALTER TABLE COLUMN` polling, stateful Temporal `PromoteEnvironment` & Go `ExportStepsActivity`, self-contained Temporal custom audits, `stream-load` CLI, downstream column lineage, standalone `audit`, `diff`, `docs`, `validate`, `migrate`, `inspect`, directory-aware `fmt`, full multi-dialect suite (`spark`, `hive`, `postgres`, `trino`, `snowflake`, `bigquery`, `clickhouse`, `duckdb`), and end-to-end CLI binary test coverage.
