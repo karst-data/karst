@@ -616,3 +616,64 @@ fn lsp_code_actions_offers_select_star_expansion_and_formatting() {
         "missing Format SQL code action in {actions:?}"
     );
 }
+
+#[test]
+fn lsp_semantic_tokens_full_classifies_comments_hints_macros_and_keywords() {
+    let uri = "file:///semantic.sql";
+    let src = "-- comment\nSELECT /*+ BROADCAST */ @safe_div(a, 1), 'hi' FROM t;";
+
+    let mut srv = LspServer::new();
+    let init_out = srv.handle_message(
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{}}}"#,
+    );
+    let init_resp = parse_json(&init_out[0]).expect("parse initialize response");
+    let token_types = init_resp
+        .get("result")
+        .and_then(|r| r.get("capabilities"))
+        .and_then(|c| c.get("semanticTokensProvider"))
+        .and_then(|p| p.get("legend"))
+        .and_then(|l| l.get("tokenTypes"))
+        .and_then(JsonValue::as_array)
+        .expect("semanticTokensProvider.legend.tokenTypes must be an array");
+    assert_eq!(token_types.len(), 7);
+    assert_eq!(token_types[0].as_str(), Some("keyword"));
+    assert_eq!(token_types[1].as_str(), Some("macro"));
+    assert_eq!(token_types[2].as_str(), Some("decorator"));
+    assert_eq!(token_types[3].as_str(), Some("comment"));
+    assert_eq!(token_types[4].as_str(), Some("string"));
+    assert_eq!(token_types[5].as_str(), Some("number"));
+    assert_eq!(token_types[6].as_str(), Some("variable"));
+
+    srv.handle_message(&format!(
+        r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"{uri}","languageId":"sql","version":1,"text":{}}}}}}}"#,
+        JsonValue::String(src.to_string()).to_json_string()
+    ));
+
+    let sem_out = srv.handle_message(&format!(
+        r#"{{"jsonrpc":"2.0","id":2,"method":"textDocument/semanticTokens/full","params":{{"textDocument":{{"uri":"{uri}"}}}}}}"#
+    ));
+    let sem_resp = parse_json(&sem_out[0]).expect("parse semanticTokens/full response");
+    let data = sem_resp
+        .get("result")
+        .and_then(|r| r.get("data"))
+        .and_then(JsonValue::as_array)
+        .expect("semanticTokens/full result.data must be an array");
+    assert!(data.len().is_multiple_of(5));
+    assert!(!data.is_empty());
+
+    let types: Vec<i64> = data
+        .as_chunks::<5>()
+        .0
+        .iter()
+        .map(|chunk| chunk[3].as_i64().expect("token type integer"))
+        .collect();
+    assert!(types.contains(&3), "expected comment (3) in {types:?}");
+    assert!(types.contains(&0), "expected keyword (0) in {types:?}");
+    assert!(
+        types.contains(&2),
+        "expected decorator/hint (2) in {types:?}"
+    );
+    assert!(types.contains(&1), "expected macro (1) in {types:?}");
+    assert!(types.contains(&5), "expected number (5) in {types:?}");
+    assert!(types.contains(&4), "expected string (4) in {types:?}");
+}

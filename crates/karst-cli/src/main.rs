@@ -169,6 +169,10 @@ fn main() {
             cmd_stream_load(Path::new(path), &args[2..]);
             return;
         }
+        "fmt" => {
+            cmd_fmt(Path::new(path), &args[2..]);
+            return;
+        }
         _ => {}
     }
 
@@ -182,7 +186,6 @@ fn main() {
 
     match subcmd {
         "parse" => cmd_parse(path, &source),
-        "fmt" => cmd_fmt(path, &source),
         "deps" => cmd_deps(path, &source),
         "check" => cmd_check(path, &source),
         "transpile" => cmd_transpile(path, &source, &args[2..]),
@@ -206,14 +209,14 @@ fn print_usage() {
         "karst — Doris 4.x + Gravitino Iceberg SQL compiler & transformation CLI\n\n\
          USAGE:\n  \
            karst parse   <file>\n  \
-           karst fmt     <file>\n  \
+           karst fmt     <file|dir> [--check | --write]\n  \
            karst deps    <file>\n  \
            karst check   <file>\n  \
            karst init    <project_dir>\n  \
            karst dag     <project_dir> [--select <sel>] [--dot | --json]\n  \
            karst docs    <project_dir> [--select <sel>] [--format <md|json>] [--out <file>]\n  \
            karst validate <project_dir> [--env <env>] [--plugin <file.wasm>] [--json]\n  \
-           karst migrate  <input_dir> --from <spark|hive|postgres|trino|snowflake|bigquery|doris> [--out <dir> | --dry-run] [--json]\n  \
+           karst migrate  <input_dir> --from <spark|hive|postgres|trino|snowflake|bigquery|clickhouse|doris> [--out <dir> | --dry-run] [--json]\n  \
            karst plan    <project_dir> [--env <env>] [--state <db|postgres://...>] [--select <sel>] [--live-ddl-dir <dir>] [--start <ts>] [--end <ts>] [--cutoff <ts>] [--evict-hot-before <ts>] [--restate] [--plugin <file.wasm>] [--json]\n  \
            karst apply   <project_dir> [--env <env>] --state <db|postgres://...> [--select <sel>] [--live-ddl-dir <dir>] [--online-alter] [--start <ts>] [--end <ts>] [--cutoff <ts>] [--evict-hot-before <ts>] [--restate] [--ttl <secs>] [--gravitino <url>] --dry-run\n  \
            karst status  --state <db|postgres://...> [--env <env>]\n  \
@@ -233,7 +236,7 @@ fn print_usage() {
            karst stream-load  <file> --database <db> --table <tbl> [--format <csv|json>] [--separator <sep>] [--columns <c1,c2>] [--label <lbl>] [--fe-host <h>] [--fe-port <8030>] [--dry-run]\n  \
            karst gc           --state <db|postgres://...> [--keep-recent <n>] [--dry-run | --doris-host <h> ...]\n  \
            karst cancel-step  --connection-id <id> [--dry-run | --doris-host <h> ...]\n  \
-           karst transpile    <file> --from <spark|hive|postgres|trino|snowflake|bigquery|doris> [--explain] [--out <file>]\n  \
+           karst transpile    <file> --from <spark|hive|postgres|trino|snowflake|bigquery|clickhouse|doris> [--explain] [--out <file>]\n  \
            karst plugin       <inspect|lint|eval-macro|init-sample> [options]\n  \
            karst lsp          (run JSON-RPC 2.0 Language Server over stdio)"
     );
@@ -4771,12 +4774,100 @@ fn cmd_parse(path: &str, source: &str) {
     }
 }
 
-fn cmd_fmt(path: &str, source: &str) {
-    let formatted = format_sql(source);
-    let has_errors = report_diagnostics(path, source, &formatted.diagnostics);
-    print!("{}", formatted.value);
-    if has_errors {
+fn cmd_fmt(target: &Path, flags: &[String]) {
+    let mut check = false;
+    let mut write = false;
+    for flag in flags {
+        match flag.as_str() {
+            "--check" => check = true,
+            "--write" | "-w" => write = true,
+            other => {
+                eprintln!("error: unknown flag `{other}`");
+                process::exit(2);
+            }
+        }
+    }
+    if check && write {
+        eprintln!("error: `--check` and `--write` are mutually exclusive");
+        process::exit(2);
+    }
+
+    if target.is_file() && !check && !write {
+        let path_str = target.to_string_lossy();
+        let source = fs::read_to_string(target).unwrap_or_else(|err| {
+            eprintln!("error: failed to read `{path_str}`: {err}");
+            process::exit(1);
+        });
+        let formatted = format_sql(&source);
+        let has_errors = report_diagnostics(&path_str, &source, &formatted.diagnostics);
+        print!("{}", formatted.value);
+        if has_errors {
+            process::exit(1);
+        }
+        return;
+    }
+
+    let files = if target.is_dir() {
+        if !check && !write {
+            eprintln!("error: formatting a directory requires `--check` or `--write`");
+            process::exit(2);
+        }
+        let mut collected = Vec::new();
+        collect_sql_files_recursive(target, &mut collected);
+        collected
+    } else if target.is_file() {
+        vec![target.to_path_buf()]
+    } else {
+        eprintln!("error: `{}` does not exist", target.display());
         process::exit(1);
+    };
+
+    let mut parse_errors = 0usize;
+    let mut changed = 0usize;
+    for file in &files {
+        let path_str = file.to_string_lossy();
+        let src = match fs::read_to_string(file) {
+            Ok(s) => s,
+            Err(err) => {
+                eprintln!("error: failed to read `{path_str}`: {err}");
+                parse_errors += 1;
+                continue;
+            }
+        };
+        let formatted = format_sql(&src);
+        if report_diagnostics(&path_str, &src, &formatted.diagnostics) {
+            parse_errors += 1;
+            continue;
+        }
+        if formatted.value != src {
+            changed += 1;
+            if check {
+                eprintln!("Would reformat: {path_str}");
+            } else if write {
+                if let Err(err) = fs::write(file, &formatted.value) {
+                    eprintln!("error writing `{path_str}`: {err}");
+                    parse_errors += 1;
+                } else {
+                    println!("Formatted: {path_str}");
+                }
+            }
+        }
+    }
+
+    if check {
+        if parse_errors > 0 || changed > 0 {
+            eprintln!(
+                "Format check failed across {} file(s): {changed} need formatting, {parse_errors} parse error(s)",
+                files.len()
+            );
+            process::exit(1);
+        }
+        println!("Format check passed ({} file(s))", files.len());
+    } else if write {
+        println!("Formatted {changed} of {} file(s)", files.len());
+        if parse_errors > 0 {
+            process::exit(1);
+        }
     }
 }
 

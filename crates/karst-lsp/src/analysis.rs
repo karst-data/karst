@@ -16,8 +16,8 @@ use karst_syntax::token::{TokenKind, TriviaStore};
 use karst_syntax::{format_file, format_sql, parse_file, Severity, Span};
 
 use crate::protocol::{
-    full_document_range, json_arr, json_int, json_obj, json_str, lsp_pos_to_offset, path_to_uri,
-    span_to_lsp_range, uri_to_path,
+    full_document_range, json_arr, json_int, json_obj, json_str, lsp_pos_to_offset,
+    offset_to_lsp_pos, path_to_uri, span_to_lsp_range, uri_to_path,
 };
 
 const BUILTIN_MACROS: &[(&str, &str, &str)] = &[
@@ -1218,6 +1218,89 @@ pub fn code_actions(
     }
 
     actions
+}
+
+/// Canonical LSP semantic token type legend published during `initialize`.
+pub const SEMANTIC_TOKEN_TYPES: &[&str] = &[
+    "keyword",
+    "macro",
+    "decorator",
+    "comment",
+    "string",
+    "number",
+    "variable",
+];
+
+fn push_span_lines(source: &str, span: Span, tok_type: u32, out: &mut Vec<(u32, u32, u32, u32)>) {
+    let start = (span.start as usize).min(source.len());
+    let end = (span.end as usize).min(source.len());
+    if start >= end {
+        return;
+    }
+    let slice = &source[start..end];
+    let (mut line, mut col) = offset_to_lsp_pos(source, start as u32);
+    for (idx, piece) in slice.split('\n').enumerate() {
+        if idx > 0 {
+            line += 1;
+            col = 0;
+        }
+        let cleaned = piece.strip_suffix('\r').unwrap_or(piece);
+        let len = cleaned.encode_utf16().count() as u32;
+        if len > 0 {
+            out.push((line, col, len, tok_type));
+        }
+    }
+}
+
+/// Encode lexed tokens, hints, macros, and comments into LSP delta semantic tokens.
+#[must_use]
+pub fn semantic_tokens_full(source: &str) -> JsonValue {
+    let lex = tokenize(source);
+    let mut raw: Vec<(u32, u32, u32, u32)> = Vec::new();
+
+    for tok in &lex.tokens {
+        let tok_type = match &tok.kind {
+            TokenKind::Keyword(_) => Some(0),
+            TokenKind::MacroIdent(_) => Some(1),
+            TokenKind::Hint(_) => Some(2),
+            TokenKind::StringLit(_) => Some(4),
+            TokenKind::Number(_) => Some(5),
+            TokenKind::Ident(_) | TokenKind::QuotedIdent { .. } => Some(6),
+            _ => None,
+        };
+        if let Some(ty) = tok_type {
+            push_span_lines(source, tok.span, ty, &mut raw);
+        }
+    }
+
+    for (_, trivia_list) in lex.trivia.iter() {
+        for tr in trivia_list {
+            push_span_lines(source, tr.span, 3, &mut raw);
+        }
+    }
+
+    raw.sort_by_key(|&(line, col, _, _)| (line, col));
+
+    let mut data = Vec::with_capacity(raw.len() * 5);
+    let mut prev_line = 0u32;
+    let mut prev_col = 0u32;
+    for (line, col, len, tok_type) in raw {
+        let delta_line = line - prev_line;
+        let delta_start = if delta_line == 0 {
+            col.saturating_sub(prev_col)
+        } else {
+            col
+        };
+        data.push(json_int(i64::from(delta_line)));
+        data.push(json_int(i64::from(delta_start)));
+        data.push(json_int(i64::from(len)));
+        data.push(json_int(i64::from(tok_type)));
+        data.push(json_int(0));
+        prev_line = line;
+        prev_col = col;
+    }
+
+    json_obj(vec![("data", json_arr(data))])
 }
 
 fn hover_markdown(md: &str) -> JsonValue {

@@ -1985,3 +1985,115 @@ fn cli_validate_batch_migrate_and_lsp_code_action() {
         "expected Format SQL with Karst action in {actions:?}"
     );
 }
+
+#[test]
+fn cli_clickhouse_transpile_dir_fmt_and_lsp_semantic_tokens() {
+    let dir = TempDir::new("phase4q");
+    let ch_sql = dir.path().join("ch.sql");
+    fs::write(
+        &ch_sql,
+        "SELECT ifNull(a, 0), uniqExact(user_id), toStartOfDay(ts) FROM events;",
+    )
+    .expect("write ch.sql");
+
+    let transpile_out = run_karst(&[
+        "transpile",
+        ch_sql.to_str().unwrap(),
+        "--from",
+        "clickhouse",
+        "--explain",
+    ]);
+    assert!(
+        transpile_out.status.success(),
+        "clickhouse transpile failed: {}",
+        stderr_str(&transpile_out)
+    );
+    let transpiled = stdout_str(&transpile_out);
+    assert!(
+        transpiled.contains("COALESCE")
+            && transpiled.contains("COUNT(DISTINCT")
+            && transpiled.contains("DATE_TRUNC(ts, 'day')"),
+        "expected ClickHouse rewrites in:\n{transpiled}"
+    );
+    assert!(
+        stderr_str(&transpile_out).contains("clickhouse"),
+        "expected clickhouse provenance in:\n{}",
+        stderr_str(&transpile_out)
+    );
+
+    let fmt_dir = dir.path().join("fmt_proj");
+    let sub_dir = fmt_dir.join("nested");
+    fs::create_dir_all(&sub_dir).expect("create fmt_proj/nested");
+    let f1 = fmt_dir.join("a.sql");
+    let f2 = sub_dir.join("b.sql");
+    fs::write(&f1, "select   a,b  from   t;").expect("write a.sql");
+    fs::write(&f2, "select  1  from dual;").expect("write b.sql");
+
+    let check_before = run_karst(&["fmt", fmt_dir.to_str().unwrap(), "--check"]);
+    assert!(
+        !check_before.status.success(),
+        "expected fmt --check to exit non-zero on unformatted files"
+    );
+
+    let write_out = run_karst(&["fmt", fmt_dir.to_str().unwrap(), "--write"]);
+    assert!(
+        write_out.status.success(),
+        "fmt --write failed: {}",
+        stderr_str(&write_out)
+    );
+
+    let check_after = run_karst(&["fmt", fmt_dir.to_str().unwrap(), "--check"]);
+    assert!(
+        check_after.status.success(),
+        "expected fmt --check to pass after --write, stderr: {}",
+        stderr_str(&check_after)
+    );
+
+    let uri = "file:///cli_semantic.sql";
+    let lsp_payload = format!(
+        "{}{}{}{}{}",
+        frame_lsp(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{}}}"#),
+        frame_lsp(&format!(
+            r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"{uri}","languageId":"sql","version":1,"text":"-- note\nSELECT @safe_div(x, 2) FROM tbl;"}}}}}}"#
+        )),
+        frame_lsp(&format!(
+            r#"{{"jsonrpc":"2.0","id":2,"method":"textDocument/semanticTokens/full","params":{{"textDocument":{{"uri":"{uri}"}}}}}}"#
+        )),
+        frame_lsp(r#"{"jsonrpc":"2.0","id":3,"method":"shutdown","params":null}"#),
+        frame_lsp(r#"{"jsonrpc":"2.0","method":"exit","params":null}"#),
+    );
+    let mut child = Command::new(karst_bin())
+        .arg("lsp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn karst lsp");
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(lsp_payload.as_bytes())
+        .expect("write lsp payload");
+    let lsp_out = child.wait_with_output().expect("wait karst lsp");
+    assert!(
+        lsp_out.status.success(),
+        "karst lsp failed: {}",
+        stderr_str(&lsp_out)
+    );
+    let mut reader = std::io::BufReader::new(std::io::Cursor::new(lsp_out.stdout));
+    let mut found_tokens = false;
+    while let Some(msg) = read_lsp_message(&mut reader).expect("read lsp message") {
+        let json = parse_json(&msg).expect("parse lsp json");
+        if json.get("id").and_then(JsonValue::as_i64) == Some(2) {
+            let data = json
+                .get("result")
+                .and_then(|r| r.get("data"))
+                .and_then(JsonValue::as_array)
+                .expect("semanticTokens data array");
+            assert!(!data.is_empty() && data.len().is_multiple_of(5));
+            found_tokens = true;
+        }
+    }
+    assert!(found_tokens, "expected id=2 semanticTokens/full response");
+}

@@ -8,7 +8,8 @@ use karst_catalog_gravitino::{parse_json, JsonValue};
 
 use crate::analysis::{
     code_actions, complete_at, compute_diagnostics, document_symbols, find_references,
-    format_document, goto_definition, hover_at, prepare_rename, rename_symbol, workspace_symbols,
+    format_document, goto_definition, hover_at, prepare_rename, rename_symbol,
+    semantic_tokens_full, workspace_symbols, SEMANTIC_TOKEN_TYPES,
 };
 use crate::protocol::{
     json_arr, json_bool, json_int, json_obj, json_str, jsonrpc_error, jsonrpc_notification,
@@ -88,6 +89,28 @@ impl LspServer {
                     ("codeActionProvider", json_bool(true)),
                     ("documentSymbolProvider", json_bool(true)),
                     ("workspaceSymbolProvider", json_bool(true)),
+                    (
+                        "semanticTokensProvider",
+                        json_obj(vec![
+                            (
+                                "legend",
+                                json_obj(vec![
+                                    (
+                                        "tokenTypes",
+                                        json_arr(
+                                            SEMANTIC_TOKEN_TYPES
+                                                .iter()
+                                                .copied()
+                                                .map(json_str)
+                                                .collect(),
+                                        ),
+                                    ),
+                                    ("tokenModifiers", json_arr(Vec::new())),
+                                ]),
+                            ),
+                            ("full", json_bool(true)),
+                        ]),
+                    ),
                     (
                         "completionProvider",
                         json_obj(vec![(
@@ -409,6 +432,20 @@ impl LspServer {
                 let syms =
                     workspace_symbols(query, self.workspace_root.as_deref(), &self.open_docs);
                 vec![jsonrpc_response(req_id, json_arr(syms))]
+            }
+            "textDocument/semanticTokens/full" => {
+                let Some(req_id) = id else {
+                    return Vec::new();
+                };
+                let uri = params
+                    .and_then(|p| p.get("textDocument"))
+                    .and_then(|td| td.get("uri"))
+                    .and_then(JsonValue::as_str);
+                let result = uri
+                    .and_then(|u| self.open_docs.get(u))
+                    .map(|src| semantic_tokens_full(src))
+                    .unwrap_or_else(|| json_obj(vec![("data", json_arr(Vec::new()))]));
+                vec![jsonrpc_response(req_id, result)]
             }
             other => id.map_or_else(Vec::new, |req_id| {
                 vec![jsonrpc_error(

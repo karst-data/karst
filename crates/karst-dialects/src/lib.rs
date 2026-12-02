@@ -1,6 +1,7 @@
-//! Composable AST-level source dialect transpilation passes (Spark/Hive, Postgres, Trino, Snowflake, BigQuery -> Doris 4.x).
+//! Composable AST-level source dialect transpilation passes (Spark/Hive, Postgres, Trino, Snowflake, BigQuery, ClickHouse -> Doris 4.x).
 
 pub mod bigquery;
+pub mod clickhouse;
 pub mod dialect;
 pub mod pipeline;
 pub mod postgres;
@@ -11,6 +12,7 @@ pub mod types;
 pub mod walk;
 
 pub use bigquery::BigQueryPass;
+pub use clickhouse::ClickHousePass;
 pub use dialect::{RewriteNote, RewritePass, SourceDialect, TranspileResult};
 pub use pipeline::{transpile_sql, TranspilePipeline};
 pub use postgres::PostgresPass;

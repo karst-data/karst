@@ -11,6 +11,7 @@ pub enum SourceDialect {
     Trino,
     Snowflake,
     BigQuery,
+    ClickHouse,
 }
 
 impl SourceDialect {
@@ -23,8 +24,9 @@ impl SourceDialect {
             "trino" | "presto" => Ok(Self::Trino),
             "snowflake" | "sf" => Ok(Self::Snowflake),
             "bigquery" | "bq" => Ok(Self::BigQuery),
+            "clickhouse" | "ch" => Ok(Self::ClickHouse),
             other => Err(format!(
-                "unknown source dialect `{other}` (expected doris, spark, hive, postgres, trino, snowflake, or bigquery)"
+                "unknown source dialect `{other}` (expected doris, spark, hive, postgres, trino, snowflake, bigquery, or clickhouse)"
             )),
         }
     }
@@ -39,6 +41,7 @@ impl SourceDialect {
             Self::Trino => "trino",
             Self::Snowflake => "snowflake",
             Self::BigQuery => "bigquery",
+            Self::ClickHouse => "clickhouse",
         }
     }
 }

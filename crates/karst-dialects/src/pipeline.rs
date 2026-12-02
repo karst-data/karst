@@ -4,6 +4,7 @@ use karst_syntax::ast::{FileItem, Statement};
 use karst_syntax::{format_file, parse_file, Severity};
 
 use crate::bigquery::BigQueryPass;
+use crate::clickhouse::ClickHousePass;
 use crate::dialect::{RewriteNote, RewritePass, SourceDialect, TranspileResult};
 use crate::postgres::PostgresPass;
 use crate::snowflake::SnowflakePass;
@@ -40,6 +41,10 @@ impl TranspilePipeline {
             }
             SourceDialect::BigQuery => {
                 passes.push(Box::new(BigQueryPass));
+                passes.push(Box::new(TypeMappingPass { source }));
+            }
+            SourceDialect::ClickHouse => {
+                passes.push(Box::new(ClickHousePass));
                 passes.push(Box::new(TypeMappingPass { source }));
             }
         }

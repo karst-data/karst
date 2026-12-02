@@ -97,6 +97,33 @@ pub fn map_type_to_doris(raw: &str, source: SourceDialect) -> Option<String> {
         }
     }
 
+    if source == SourceDialect::ClickHouse {
+        if let Some(inner) = upper
+            .strip_prefix("NULLABLE(")
+            .or_else(|| upper.strip_prefix("LOWCARDINALITY("))
+            .and_then(|s| s.strip_suffix(')'))
+        {
+            return Some(
+                map_type_to_doris(inner, source).unwrap_or_else(|| inner.trim().to_string()),
+            );
+        }
+        if let Some(inner) = upper
+            .strip_prefix("ARRAY(")
+            .and_then(|s| s.strip_suffix(')'))
+        {
+            let mapped =
+                map_type_to_doris(inner, source).unwrap_or_else(|| inner.trim().to_string());
+            return Some(format!("ARRAY<{mapped}>"));
+        }
+        if let Some(params) = upper
+            .strip_prefix("DATETIME64(")
+            .and_then(|s| s.strip_suffix(')'))
+        {
+            let precision = params.split(',').next().unwrap_or("3").trim();
+            return Some(format!("DATETIME({precision})"));
+        }
+    }
+
     if let Some(params) = upper
         .strip_prefix("NUMERIC(")
         .or_else(|| upper.strip_prefix("BIGNUMERIC("))
@@ -105,6 +132,7 @@ pub fn map_type_to_doris(raw: &str, source: SourceDialect) -> Option<String> {
     {
         return Some(format!("DECIMAL({params})"));
     }
+
     if let Some(params) = upper
         .strip_prefix("TIMESTAMP_NTZ(")
         .or_else(|| upper.strip_prefix("TIMESTAMP_LTZ("))
@@ -170,6 +198,19 @@ pub fn map_type_to_doris(raw: &str, source: SourceDialect) -> Option<String> {
             "NUMERIC" | "BIGNUMERIC" => Some("DECIMAL(38, 9)"),
             "TIMESTAMP" => Some("DATETIME(6)"),
             "GEOGRAPHY" => Some("STRING"),
+            _ => None,
+        },
+        SourceDialect::ClickHouse => match upper.as_str() {
+            "INT8" | "UINT8" => Some("TINYINT"),
+            "INT16" => Some("SMALLINT"),
+            "INT32" | "UINT16" => Some("INT"),
+            "INT64" | "UINT32" => Some("BIGINT"),
+            "UINT64" => Some("LARGEINT"),
+            "FLOAT32" => Some("FLOAT"),
+            "FLOAT64" => Some("DOUBLE"),
+            "STRING" | "FIXEDSTRING" => Some("STRING"),
+            "DATETIME" => Some("DATETIME(6)"),
+            "UUID" => Some("VARCHAR(36)"),
             _ => None,
         },
         SourceDialect::Doris => None,

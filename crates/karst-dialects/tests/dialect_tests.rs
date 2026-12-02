@@ -236,3 +236,58 @@ WHERE REGEXP_CONTAINS(path, '^/api');
 
     assert_clean_doris_parse(&res.sql);
 }
+
+#[test]
+fn clickhouse_to_doris_rewrites_and_round_trips() {
+    let ch_sql = r#"
+CREATE TABLE ch_events (
+  event_id UInt64 NOT NULL,
+  user_agent Nullable(String) NULL,
+  env_tag LowCardinality(String) NULL,
+  tags Array(Int64) NULL,
+  ts DateTime64(3) NOT NULL
+);
+
+SELECT
+  uniqExact(user_id) AS exact_uv,
+  uniq(user_id) AS approx_uv,
+  groupArray(tag) AS tags,
+  groupUniqArray(tag) AS uniq_tags,
+  toStartOfDay(ts) AS d,
+  toStartOfHour(ts) AS h,
+  toString(event_id) AS id_str,
+  toInt64(raw_id) AS id_num,
+  toDate(ts) AS dt,
+  ifNull(env_tag, 'prod') AS env,
+  position(path, '/v1') AS p,
+  JSONExtractString(meta, 'plan') AS plan_tier,
+  arrayElement(tags, 1) AS first_tag
+FROM ch_events
+WHERE match(path, '^/api');
+"#;
+
+    let res =
+        transpile_sql(ch_sql, SourceDialect::ClickHouse).expect("clickhouse transpile succeeds");
+    assert!(res.sql.contains("event_id LARGEINT"));
+    assert!(res.sql.contains("user_agent STRING"));
+    assert!(res.sql.contains("env_tag STRING"));
+    assert!(res.sql.contains("tags ARRAY<BIGINT>"));
+    assert!(res.sql.contains("ts DATETIME(3)"));
+
+    assert!(res.sql.contains("COUNT(DISTINCT user_id)"));
+    assert!(res.sql.contains("APPROX_COUNT_DISTINCT(user_id)"));
+    assert!(res.sql.contains("ARRAY_AGG(tag)"));
+    assert!(res.sql.contains("ARRAY_AGG(DISTINCT tag)"));
+    assert!(res.sql.contains("DATE_TRUNC(ts, 'day')"));
+    assert!(res.sql.contains("DATE_TRUNC(ts, 'hour')"));
+    assert!(res.sql.contains("CAST(event_id AS STRING)"));
+    assert!(res.sql.contains("CAST(raw_id AS BIGINT)"));
+    assert!(res.sql.contains("CAST(ts AS DATE)"));
+    assert!(res.sql.contains("COALESCE(env_tag, 'prod')"));
+    assert!(res.sql.contains("INSTR(path, '/v1')"));
+    assert!(res.sql.contains("JSON_EXTRACT_STRING(meta, 'plan')"));
+    assert!(res.sql.contains("ELEMENT_AT(tags, 1)"));
+    assert!(res.sql.contains("path REGEXP '^/api'"));
+
+    assert_clean_doris_parse(&res.sql);
+}
