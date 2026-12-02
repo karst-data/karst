@@ -1689,3 +1689,162 @@ fn cli_env_diff_snowflake_transpile_and_lsp_rename() {
         "missing silver_orders.sql edit"
     );
 }
+
+#[test]
+fn cli_docs_bigquery_transpile_and_lsp_workspace_symbol() {
+    let tmp = TempDir::new("karst_cli_e2e_phase4o");
+    let lh = fs::canonicalize(lakehouse_dir()).expect("canonical lakehouse path");
+    let lh_str = lh.to_str().unwrap();
+
+    // 1. `karst docs` Markdown output written to file
+    let doc_md = tmp.path().join("catalog.md");
+    let out = run_karst(&[
+        "docs",
+        lh_str,
+        "--format",
+        "md",
+        "--out",
+        doc_md.to_str().unwrap(),
+    ]);
+    assert!(out.status.success(), "docs md stderr: {}", stderr_str(&out));
+    let md_txt = fs::read_to_string(&doc_md).expect("read catalog.md");
+    assert!(
+        md_txt.contains("flowchart LR"),
+        "missing mermaid graph:\n{md_txt}"
+    );
+    assert!(
+        md_txt.contains("silver.orders"),
+        "missing silver.orders:\n{md_txt}"
+    );
+    assert!(
+        md_txt.contains("avg_item_price"),
+        "missing avg_item_price:\n{md_txt}"
+    );
+    assert!(md_txt.contains("@safe_div"), "missing @safe_div:\n{md_txt}");
+    assert!(
+        md_txt.contains("positive_revenue"),
+        "missing positive_revenue:\n{md_txt}"
+    );
+
+    // 2. `karst docs --select +orders_daily_mv --format json`
+    let out = run_karst(&[
+        "docs",
+        lh_str,
+        "--select",
+        "+orders_daily_mv",
+        "--format",
+        "json",
+    ]);
+    assert!(
+        out.status.success(),
+        "docs json stderr: {}",
+        stderr_str(&out)
+    );
+    let docs_json = parse_json(&stdout_str(&out)).expect("docs JSON");
+    let models = docs_json
+        .get("models")
+        .and_then(JsonValue::as_array)
+        .expect("docs models array");
+    assert_eq!(models.len(), 2, "expected 2 selected models: {models:?}");
+    let macros = docs_json
+        .get("macros")
+        .and_then(JsonValue::as_array)
+        .expect("docs macros array");
+    assert!(!macros.is_empty());
+    let audits = docs_json
+        .get("audits")
+        .and_then(JsonValue::as_array)
+        .expect("docs audits array");
+    assert!(!audits.is_empty());
+
+    // 3. `karst transpile --from bigquery --explain`
+    let bq_file = tmp.path().join("bq_query.sql");
+    fs::write(
+        &bq_file,
+        "SELECT SAFE_DIVIDE(a, b) AS ratio, FORMAT_TIMESTAMP('%Y-%m-%d', ts) AS d, DATE_TRUNC(ts, DAY) AS dt, SAFE_CAST(id AS INT64) AS uid FROM bq_tbl WHERE REGEXP_CONTAINS(path, '^/v1');",
+    )
+    .unwrap();
+    let out = run_karst(&[
+        "transpile",
+        bq_file.to_str().unwrap(),
+        "--from",
+        "bigquery",
+        "--explain",
+    ]);
+    assert!(
+        out.status.success(),
+        "bigquery transpile stderr: {}",
+        stderr_str(&out)
+    );
+    let trans_out = stdout_str(&out);
+    assert!(trans_out.contains("IF("), "expected IF(: {trans_out}");
+    assert!(
+        trans_out.contains("DATE_FORMAT(ts, '%Y-%m-%d')"),
+        "expected DATE_FORMAT: {trans_out}"
+    );
+    assert!(
+        trans_out.contains("DATE_TRUNC(ts, 'day')"),
+        "expected DATE_TRUNC: {trans_out}"
+    );
+    assert!(
+        trans_out.contains("TRY_CAST(id AS BIGINT)"),
+        "expected TRY_CAST: {trans_out}"
+    );
+    assert!(trans_out.contains("REGEXP"), "expected REGEXP: {trans_out}");
+
+    // 4. `karst lsp` `workspace/symbol` searches disk workspace for `safe_div`
+    let root_uri = format!("file://{}", lh.display());
+    let mut child = Command::new(karst_bin())
+        .arg("lsp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn karst lsp");
+
+    {
+        let mut stdin = child.stdin.take().expect("piped stdin");
+        let stream = [
+            frame_lsp(&format!(
+                r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"rootUri":"{root_uri}","capabilities":{{}}}}}}"#
+            )),
+            frame_lsp(r#"{"jsonrpc":"2.0","method":"initialized","params":{}}"#),
+            frame_lsp(r#"{"jsonrpc":"2.0","id":2,"method":"workspace/symbol","params":{"query":"safe_div"}}"#),
+            frame_lsp(r#"{"jsonrpc":"2.0","id":3,"method":"shutdown","params":null}"#),
+            frame_lsp(r#"{"jsonrpc":"2.0","method":"exit","params":null}"#),
+        ]
+        .concat();
+        stdin.write_all(stream.as_bytes()).expect("write lsp stdin");
+        stdin.flush().expect("flush lsp stdin");
+    }
+
+    let lsp_out = child.wait_with_output().expect("wait karst lsp");
+    assert!(
+        lsp_out.status.success(),
+        "karst lsp stderr: {}",
+        stderr_str(&lsp_out)
+    );
+    let mut reader = std::io::BufReader::new(std::io::Cursor::new(lsp_out.stdout));
+    let mut msgs = Vec::new();
+    while let Some(raw) = read_lsp_message(&mut reader).expect("read lsp msg") {
+        msgs.push(parse_json(&raw).expect("parse lsp json"));
+    }
+    let sym_resp = msgs
+        .iter()
+        .find(|m| m.get("id").and_then(JsonValue::as_i64) == Some(2))
+        .expect("workspace/symbol response id=2");
+    let syms = sym_resp
+        .get("result")
+        .and_then(JsonValue::as_array)
+        .expect("workspace/symbol array");
+    assert!(
+        syms.iter().any(|s| {
+            s.get("name").and_then(JsonValue::as_str) == Some("@safe_div")
+                && s.get("location")
+                    .and_then(|l| l.get("uri"))
+                    .and_then(JsonValue::as_str)
+                    .is_some_and(|u| u.ends_with("macros/math.sql"))
+        }),
+        "expected @safe_div from macros/math.sql in {syms:?}"
+    );
+}

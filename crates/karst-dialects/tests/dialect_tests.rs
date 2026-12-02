@@ -196,3 +196,43 @@ WHERE EQUAL_NULL(a, b);
 
     assert_clean_doris_parse(&res.sql);
 }
+
+#[test]
+fn bigquery_to_doris_rewrites_and_round_trips() {
+    let bq_sql = r#"
+SELECT
+  SAFE_DIVIDE(total_rev, items) AS avg_rev,
+  IFNULL(region, 'US') AS rgn,
+  ARRAY_LENGTH(tags) AS tag_cnt,
+  STRING_AGG(tag, ',') AS all_tags,
+  JSON_VALUE(meta, '$.plan') AS plan_tier,
+  FORMAT_TIMESTAMP('%Y-%m-%d', created_at) AS fmt_ts,
+  PARSE_DATE('%Y-%m-%d', ds) AS parsed_dt,
+  DATE_TRUNC(created_at, DAY) AS dt,
+  TO_JSON_STRING(meta) AS meta_str,
+  SAFE_CAST(user_id AS INT64) AS uid,
+  CAST(score AS FLOAT64) AS f_score,
+  CAST(raw_bytes AS BYTES) AS bin_val
+FROM bq_events
+WHERE REGEXP_CONTAINS(path, '^/api');
+"#;
+
+    let res = transpile_sql(bq_sql, SourceDialect::BigQuery).expect("bigquery transpile succeeds");
+    assert!(res
+        .sql
+        .contains("IF(items = 0 OR items IS NULL, NULL, total_rev / items)"));
+    assert!(res.sql.contains("COALESCE(region, 'US')"));
+    assert!(res.sql.contains("ARRAY_SIZE(tags)"));
+    assert!(res.sql.contains("GROUP_CONCAT(tag, ',')"));
+    assert!(res.sql.contains("JSON_EXTRACT_STRING(meta, '$.plan')"));
+    assert!(res.sql.contains("DATE_FORMAT(created_at, '%Y-%m-%d')"));
+    assert!(res.sql.contains("STR_TO_DATE(ds, '%Y-%m-%d')"));
+    assert!(res.sql.contains("DATE_TRUNC(created_at, 'day')"));
+    assert!(res.sql.contains("CAST(meta AS STRING)"));
+    assert!(res.sql.contains("TRY_CAST(user_id AS BIGINT)"));
+    assert!(res.sql.contains("CAST(score AS DOUBLE)"));
+    assert!(res.sql.contains("CAST(raw_bytes AS VARBINARY)"));
+    assert!(res.sql.contains("path REGEXP '^/api'"));
+
+    assert_clean_doris_parse(&res.sql);
+}

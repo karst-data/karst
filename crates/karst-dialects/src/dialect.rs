@@ -10,6 +10,7 @@ pub enum SourceDialect {
     Postgres,
     Trino,
     Snowflake,
+    BigQuery,
 }
 
 impl SourceDialect {
@@ -21,8 +22,9 @@ impl SourceDialect {
             "postgres" | "postgresql" | "pg" => Ok(Self::Postgres),
             "trino" | "presto" => Ok(Self::Trino),
             "snowflake" | "sf" => Ok(Self::Snowflake),
+            "bigquery" | "bq" => Ok(Self::BigQuery),
             other => Err(format!(
-                "unknown source dialect `{other}` (expected doris, spark, hive, postgres, trino, or snowflake)"
+                "unknown source dialect `{other}` (expected doris, spark, hive, postgres, trino, snowflake, or bigquery)"
             )),
         }
     }
@@ -36,6 +38,7 @@ impl SourceDialect {
             Self::Postgres => "postgres",
             Self::Trino => "trino",
             Self::Snowflake => "snowflake",
+            Self::BigQuery => "bigquery",
         }
     }
 }

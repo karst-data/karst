@@ -1025,6 +1025,73 @@ const fn model_kind_label(kind: &ModelKind) -> &'static str {
     }
 }
 
+/// Search models, macros, and audits across the workspace for `workspace/symbol`.
+#[must_use]
+pub fn workspace_symbols(
+    query: &str,
+    workspace_root: Option<&Path>,
+    open_docs: &BTreeMap<String, String>,
+) -> Vec<JsonValue> {
+    let mut files = BTreeMap::new();
+    let project_root = workspace_root.and_then(find_project_root).or_else(|| {
+        open_docs
+            .keys()
+            .find_map(|u| resolve_project_root(u, workspace_root))
+    });
+
+    if let Some(root) = project_root {
+        if let Ok(project) = load_project(&root) {
+            for rel in [
+                &project.config.models_dir,
+                &project.config.macros_dir,
+                &project.config.audits_dir,
+            ] {
+                collect_dir_sql_files(&root.join(rel), &mut files);
+            }
+        }
+    }
+    for (open_uri, open_src) in open_docs {
+        files.insert(canonical_uri_key(open_uri), open_src.clone());
+    }
+
+    let needle = query.trim().to_ascii_lowercase();
+    let mut out = Vec::new();
+    for (file_uri, file_src) in &files {
+        for item in &parse_file(file_src).value {
+            let (name, kind, container, span) = match item {
+                FileItem::Model(m) => (
+                    m.header.name.display_name(),
+                    23, // SymbolKind::Struct
+                    model_kind_label(&m.header.kind),
+                    m.header.name.span,
+                ),
+                FileItem::Macro(mac) => (
+                    format!("@{}", mac.name.value),
+                    12, // SymbolKind::Function
+                    "MACRO",
+                    mac.name.span,
+                ),
+                FileItem::Audit(aud) => (
+                    aud.name.value.clone(),
+                    6, // SymbolKind::Method
+                    "AUDIT",
+                    aud.name.span,
+                ),
+                _ => continue,
+            };
+            if needle.is_empty() || name.to_ascii_lowercase().contains(&needle) {
+                out.push(json_obj(vec![
+                    ("name", json_str(name)),
+                    ("kind", json_int(kind)),
+                    ("containerName", json_str(container)),
+                    ("location", location_json(file_uri, file_src, span)),
+                ]));
+            }
+        }
+    }
+    out
+}
+
 fn hover_markdown(md: &str) -> JsonValue {
     json_obj(vec![(
         "contents",

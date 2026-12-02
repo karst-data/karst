@@ -471,3 +471,71 @@ fn lsp_prepare_rename_and_rename_updates_macro_and_model_across_files() {
     assert!(m_changes.contains_key(&silver_uri));
     assert!(m_changes.contains_key(&gold_uri));
 }
+
+#[test]
+fn lsp_workspace_symbol_searches_models_macros_and_audits() {
+    let root = fs::canonicalize(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/lakehouse"),
+    )
+    .unwrap();
+    let root_uri = path_to_uri(&root);
+
+    let mut srv = LspServer::new();
+    let init_out = srv.handle_message(&format!(
+        r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"rootUri":"{root_uri}","capabilities":{{}}}}}}"#
+    ));
+    let init_json = parse_json(&init_out[0]).unwrap();
+    assert_eq!(
+        init_json
+            .get("result")
+            .and_then(|r| r.get("capabilities"))
+            .and_then(|c| c.get("workspaceSymbolProvider"))
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+
+    // Query "" across disk project without opening any file first
+    let all_out = srv.handle_message(
+        r#"{"jsonrpc":"2.0","id":40,"method":"workspace/symbol","params":{"query":""}}"#,
+    );
+    let all_json = parse_json(&all_out[0]).unwrap();
+    let all_names: Vec<&str> = all_json
+        .get("result")
+        .and_then(JsonValue::as_array)
+        .expect("workspace/symbol array")
+        .iter()
+        .filter_map(|s| s.get("name").and_then(JsonValue::as_str))
+        .collect();
+    assert!(
+        all_names.contains(&"lakehouse.silver.orders"),
+        "missing silver model: {all_names:?}"
+    );
+    assert!(
+        all_names.contains(&"internal.gold.orders_daily_mv"),
+        "missing gold MV model: {all_names:?}"
+    );
+    assert!(
+        all_names.contains(&"@safe_div"),
+        "missing @safe_div macro: {all_names:?}"
+    );
+    assert!(
+        all_names.contains(&"positive_revenue"),
+        "missing positive_revenue audit: {all_names:?}"
+    );
+
+    // Filtered query "orders"
+    let filtered_out = srv.handle_message(
+        r#"{"jsonrpc":"2.0","id":41,"method":"workspace/symbol","params":{"query":"orders"}}"#,
+    );
+    let filtered_json = parse_json(&filtered_out[0]).unwrap();
+    let filtered_names: Vec<&str> = filtered_json
+        .get("result")
+        .and_then(JsonValue::as_array)
+        .expect("filtered workspace/symbol array")
+        .iter()
+        .filter_map(|s| s.get("name").and_then(JsonValue::as_str))
+        .collect();
+    assert!(filtered_names.contains(&"lakehouse.silver.orders"));
+    assert!(filtered_names.contains(&"internal.gold.orders_daily_mv"));
+    assert!(!filtered_names.contains(&"@safe_div"));
+}

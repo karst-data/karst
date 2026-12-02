@@ -8,7 +8,7 @@ use karst_catalog_gravitino::{parse_json, JsonValue};
 
 use crate::analysis::{
     complete_at, compute_diagnostics, document_symbols, find_references, format_document,
-    goto_definition, hover_at, prepare_rename, rename_symbol,
+    goto_definition, hover_at, prepare_rename, rename_symbol, workspace_symbols,
 };
 use crate::protocol::{
     json_arr, json_bool, json_int, json_obj, json_str, jsonrpc_error, jsonrpc_notification,
@@ -86,6 +86,7 @@ impl LspServer {
                     ),
                     ("documentFormattingProvider", json_bool(true)),
                     ("documentSymbolProvider", json_bool(true)),
+                    ("workspaceSymbolProvider", json_bool(true)),
                     (
                         "completionProvider",
                         json_obj(vec![(
@@ -375,6 +376,18 @@ impl LspServer {
                     .get(uri)
                     .map_or_else(|| json_arr(Vec::new()), |src| document_symbols(src));
                 vec![jsonrpc_response(req_id, result)]
+            }
+            "workspace/symbol" => {
+                let Some(req_id) = id else {
+                    return Vec::new();
+                };
+                let query = params
+                    .and_then(|p| p.get("query"))
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("");
+                let syms =
+                    workspace_symbols(query, self.workspace_root.as_deref(), &self.open_docs);
+                vec![jsonrpc_response(req_id, json_arr(syms))]
             }
             other => id.map_or_else(Vec::new, |req_id| {
                 vec![jsonrpc_error(

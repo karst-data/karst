@@ -99,6 +99,7 @@ pub fn map_type_to_doris(raw: &str, source: SourceDialect) -> Option<String> {
 
     if let Some(params) = upper
         .strip_prefix("NUMERIC(")
+        .or_else(|| upper.strip_prefix("BIGNUMERIC("))
         .or_else(|| upper.strip_prefix("NUMBER("))
         .and_then(|s| s.strip_suffix(')'))
     {
@@ -159,6 +160,16 @@ pub fn map_type_to_doris(raw: &str, source: SourceDialect) -> Option<String> {
             "VARIANT" | "OBJECT" => Some("JSON"),
             "TIMESTAMP" | "TIMESTAMP_NTZ" | "TIMESTAMP_LTZ" | "TIMESTAMP_TZ" => Some("DATETIME(6)"),
             "BINARY" => Some("VARBINARY"),
+            _ => None,
+        },
+        SourceDialect::BigQuery => match upper.as_str() {
+            "INT64" => Some("BIGINT"),
+            "FLOAT64" => Some("DOUBLE"),
+            "BOOL" => Some("BOOLEAN"),
+            "BYTES" => Some("VARBINARY"),
+            "NUMERIC" | "BIGNUMERIC" => Some("DECIMAL(38, 9)"),
+            "TIMESTAMP" => Some("DATETIME(6)"),
+            "GEOGRAPHY" => Some("STRING"),
             _ => None,
         },
         SourceDialect::Doris => None,

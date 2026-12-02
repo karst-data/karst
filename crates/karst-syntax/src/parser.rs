@@ -1900,6 +1900,12 @@ impl Parser {
             TokenKind::Keyword(Keyword::Case) => self.parse_case_expr(),
             TokenKind::Keyword(Keyword::Cast) => self.parse_cast_expr(false),
             TokenKind::Keyword(Keyword::TryCast) => self.parse_cast_expr(true),
+            TokenKind::Ident(s)
+                if s.eq_ignore_ascii_case("SAFE_CAST")
+                    && matches!(self.peek_kind_at(1), Some(TokenKind::LParen)) =>
+            {
+                self.parse_cast_expr(true)
+            }
             TokenKind::Keyword(Keyword::Extract) => self.parse_extract_expr(),
             TokenKind::Keyword(Keyword::Rollup) => {
                 self.advance();
