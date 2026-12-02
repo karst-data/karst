@@ -1848,3 +1848,140 @@ fn cli_docs_bigquery_transpile_and_lsp_workspace_symbol() {
         "expected @safe_div from macros/math.sql in {syms:?}"
     );
 }
+
+#[test]
+fn cli_validate_batch_migrate_and_lsp_code_action() {
+    let tmp = TempDir::new("karst_cli_e2e_phase4p");
+    let lh = fs::canonicalize(lakehouse_dir()).expect("canonical lakehouse path");
+    let lh_str = lh.to_str().unwrap();
+
+    // 1. `karst validate examples/lakehouse --json` passes with 0 errors
+    let out = run_karst(&["validate", lh_str, "--json"]);
+    assert!(
+        out.status.success(),
+        "validate lakehouse stderr: {}",
+        stderr_str(&out)
+    );
+    let val_ok = parse_json(&stdout_str(&out)).expect("validate ok JSON");
+    assert_eq!(val_ok.get("ok").and_then(JsonValue::as_bool), Some(true));
+    assert_eq!(
+        val_ok.get("models_checked").and_then(JsonValue::as_i64),
+        Some(3)
+    );
+    assert!(val_ok
+        .get("errors")
+        .and_then(JsonValue::as_array)
+        .is_some_and(<[_]>::is_empty));
+
+    // 2. `karst validate` on an invalid Iceberg model with LARGEINT exits 1 & emits JSON error
+    let bad_proj = tmp.path().join("bad_proj");
+    fs::create_dir_all(bad_proj.join("models")).unwrap();
+    fs::write(
+        bad_proj.join("karst.toml"),
+        "[project]\nname = \"bad_proj\"\ndefault_env = \"dev\"\n",
+    )
+    .unwrap();
+    fs::write(
+        bad_proj.join("models/bad_iceberg.sql"),
+        "MODEL (\n  name lakehouse.silver.bad_tbl,\n  kind FULL,\n  storage ICEBERG ()\n);\nSELECT CAST(1 AS LARGEINT) AS big_id;\n",
+    )
+    .unwrap();
+    let out = run_karst(&["validate", bad_proj.to_str().unwrap(), "--json"]);
+    assert!(
+        !out.status.success(),
+        "expected broken project validate to exit non-zero"
+    );
+    let val_bad = parse_json(&stdout_str(&out)).expect("validate failure JSON");
+    assert_eq!(val_bad.get("ok").and_then(JsonValue::as_bool), Some(false));
+    assert!(val_bad
+        .get("errors")
+        .and_then(JsonValue::as_array)
+        .is_some_and(|e| !e.is_empty()));
+
+    // 3. `karst migrate --from snowflake --out <dir> --json` transpiles nested directory
+    let in_dir = tmp.path().join("sf_in");
+    let out_dir = tmp.path().join("doris_out");
+    fs::create_dir_all(in_dir.join("sub")).unwrap();
+    fs::write(
+        in_dir.join("sub/a.sql"),
+        "SELECT IFF(x > 0, NVL(y, 0), ZEROIFNULL(z)) AS v FROM tbl_a;",
+    )
+    .unwrap();
+    fs::write(
+        in_dir.join("b.sql"),
+        "SELECT DATEADD(day, 3, ts) AS d, CAST(meta AS VARIANT) AS m FROM tbl_b;",
+    )
+    .unwrap();
+    let out = run_karst(&[
+        "migrate",
+        in_dir.to_str().unwrap(),
+        "--from",
+        "snowflake",
+        "--out",
+        out_dir.to_str().unwrap(),
+        "--json",
+    ]);
+    assert!(out.status.success(), "migrate stderr: {}", stderr_str(&out));
+    let mig_json = parse_json(&stdout_str(&out)).expect("migrate JSON");
+    assert_eq!(
+        mig_json.get("succeeded").and_then(JsonValue::as_i64),
+        Some(2)
+    );
+    assert_eq!(mig_json.get("failed").and_then(JsonValue::as_i64), Some(0));
+    let a_out = fs::read_to_string(out_dir.join("sub/a.sql")).expect("read sub/a.sql");
+    assert!(a_out.contains("IF("), "expected IF( in {a_out}");
+    assert!(a_out.contains("COALESCE("), "expected COALESCE( in {a_out}");
+    let b_out = fs::read_to_string(out_dir.join("b.sql")).expect("read b.sql");
+    assert!(b_out.contains("DATE_ADD("), "expected DATE_ADD( in {b_out}");
+    assert!(b_out.contains("AS JSON"), "expected AS JSON in {b_out}");
+
+    // 4. `karst lsp` `textDocument/codeAction` returns `Format SQL with Karst`
+    let mut child = Command::new(karst_bin())
+        .arg("lsp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn karst lsp");
+
+    {
+        let mut stdin = child.stdin.take().expect("piped stdin");
+        let stream = [
+            frame_lsp(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{}}}"#),
+            frame_lsp(r#"{"jsonrpc":"2.0","method":"initialized","params":{}}"#),
+            frame_lsp(r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///tmp/unfmt_4p.sql","languageId":"sql","version":1,"text":"select a,b from tbl;"}}}"#),
+            frame_lsp(r#"{"jsonrpc":"2.0","id":2,"method":"textDocument/codeAction","params":{"textDocument":{"uri":"file:///tmp/unfmt_4p.sql"},"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":20}},"context":{"diagnostics":[]}}}"#),
+            frame_lsp(r#"{"jsonrpc":"2.0","id":3,"method":"shutdown","params":null}"#),
+            frame_lsp(r#"{"jsonrpc":"2.0","method":"exit","params":null}"#),
+        ]
+        .concat();
+        stdin.write_all(stream.as_bytes()).expect("write lsp stdin");
+        stdin.flush().expect("flush lsp stdin");
+    }
+
+    let lsp_out = child.wait_with_output().expect("wait karst lsp");
+    assert!(
+        lsp_out.status.success(),
+        "karst lsp stderr: {}",
+        stderr_str(&lsp_out)
+    );
+    let mut reader = std::io::BufReader::new(std::io::Cursor::new(lsp_out.stdout));
+    let mut msgs = Vec::new();
+    while let Some(raw) = read_lsp_message(&mut reader).expect("read lsp msg") {
+        msgs.push(parse_json(&raw).expect("parse lsp json"));
+    }
+    let ca_resp = msgs
+        .iter()
+        .find(|m| m.get("id").and_then(JsonValue::as_i64) == Some(2))
+        .expect("codeAction response id=2");
+    let actions = ca_resp
+        .get("result")
+        .and_then(JsonValue::as_array)
+        .expect("codeAction array");
+    assert!(
+        actions.iter().any(|a| {
+            a.get("title").and_then(JsonValue::as_str) == Some("Format SQL with Karst")
+        }),
+        "expected Format SQL with Karst action in {actions:?}"
+    );
+}

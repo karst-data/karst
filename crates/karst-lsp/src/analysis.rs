@@ -10,10 +10,10 @@ use karst_core::{
     LoadedProject, MacroContext, ProjectLineage,
 };
 use karst_semantics::{extract_file_dependencies, CanonicalTableRef};
-use karst_syntax::ast::{FileItem, MacroDef, ModelKind, Query, Statement};
+use karst_syntax::ast::{FileItem, MacroDef, ModelKind, Query, SelectItem, SetExpr, Statement};
 use karst_syntax::lexer::tokenize;
-use karst_syntax::token::TokenKind;
-use karst_syntax::{format_sql, parse_file, Severity, Span};
+use karst_syntax::token::{TokenKind, TriviaStore};
+use karst_syntax::{format_file, format_sql, parse_file, Severity, Span};
 
 use crate::protocol::{
     full_document_range, json_arr, json_int, json_obj, json_str, lsp_pos_to_offset, path_to_uri,
@@ -1090,6 +1090,134 @@ pub fn workspace_symbols(
         }
     }
     out
+}
+
+fn query_has_wildcard(q: &Query) -> bool {
+    q.with.iter().any(|cte| query_has_wildcard(&cte.query)) || set_expr_has_wildcard(&q.body)
+}
+
+fn set_expr_has_wildcard(expr: &SetExpr) -> bool {
+    match expr {
+        SetExpr::Select(sel) => sel.projection.iter().any(|item| {
+            matches!(
+                item,
+                SelectItem::Wildcard | SelectItem::QualifiedWildcard(_)
+            )
+        }),
+        SetExpr::SetOp { left, right, .. } => {
+            set_expr_has_wildcard(left) || set_expr_has_wildcard(right)
+        }
+        SetExpr::Values(_) => false,
+    }
+}
+
+/// Suggest code actions such as expanding `SELECT *` to explicit columns and formatting.
+#[must_use]
+pub fn code_actions(
+    uri: &str,
+    source: &str,
+    workspace_root: Option<&Path>,
+    open_docs: &BTreeMap<String, String>,
+) -> Vec<JsonValue> {
+    let mut actions = Vec::new();
+    let parsed = parse_file(source);
+
+    let has_star_model = parsed.value.iter().any(|item| {
+        matches!(
+            item,
+            FileItem::Model(m) if m.query.as_ref().is_some_and(query_has_wildcard)
+        )
+    });
+
+    if has_star_model {
+        if let Some(root) = resolve_project_root(uri, workspace_root) {
+            if let Some(project) = load_project_with_overrides(&root, open_docs) {
+                if let Some(lineage) =
+                    compute_lineage_for_project(&project, &project.config.default_env)
+                {
+                    let mut edits = Vec::new();
+                    for item in &parsed.value {
+                        let FileItem::Model(m) = item else {
+                            continue;
+                        };
+                        let Some(ref orig_q) = m.query else {
+                            continue;
+                        };
+                        if !query_has_wildcard(orig_q) {
+                            continue;
+                        }
+                        let Some(cn) = CanonicalTableRef::resolve(
+                            &m.header.name,
+                            project.config.default_metalake.as_deref(),
+                            project.config.default_catalog.as_deref(),
+                            project.config.default_schema.as_deref(),
+                        ) else {
+                            continue;
+                        };
+                        let Some(mod_lin) = lineage.models.get(&cn) else {
+                            continue;
+                        };
+                        let Some(ref expanded_q) = mod_lin.expanded_query else {
+                            continue;
+                        };
+                        if query_has_wildcard(expanded_q) || mod_lin.columns.is_empty() {
+                            continue;
+                        }
+                        let formatted = format_file(
+                            &[FileItem::Statement(Statement::Query(Box::new(
+                                expanded_q.clone(),
+                            )))],
+                            &TriviaStore::default(),
+                        );
+                        let span_slice = source
+                            .get(orig_q.span.start as usize..orig_q.span.end as usize)
+                            .unwrap_or("");
+                        let replacement = if span_slice.trim_end().ends_with(';') {
+                            formatted.trim_end().to_string()
+                        } else {
+                            formatted
+                                .trim_end()
+                                .trim_end_matches(';')
+                                .trim_end()
+                                .to_string()
+                        };
+                        edits.push(json_obj(vec![
+                            ("range", span_to_lsp_range(source, orig_q.span)),
+                            ("newText", json_str(replacement)),
+                        ]));
+                    }
+                    if !edits.is_empty() {
+                        actions.push(json_obj(vec![
+                            ("title", json_str("Expand SELECT * to explicit columns")),
+                            ("kind", json_str("refactor.rewrite")),
+                            (
+                                "edit",
+                                json_obj(vec![("changes", json_obj(vec![(uri, json_arr(edits))]))]),
+                            ),
+                        ]));
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(fmt_edits) = format_document(source) {
+        if !fmt_edits.is_empty() {
+            actions.push(json_obj(vec![
+                ("title", json_str("Format SQL with Karst")),
+                ("kind", json_str("source.formatDocument")),
+                (
+                    "edit",
+                    json_obj(vec![(
+                        "changes",
+                        json_obj(vec![(uri, json_arr(fmt_edits))]),
+                    )]),
+                ),
+            ]));
+        }
+    }
+
+    actions
 }
 
 fn hover_markdown(md: &str) -> JsonValue {

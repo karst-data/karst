@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fmt::Write as _;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -16,9 +16,10 @@ use karst_catalog_gravitino::{
 };
 use karst_core::{
     build_dag, build_dry_run_plan, build_dry_run_plan_with_options, build_project_lineage,
-    expand_query, inject_virtual_model, load_project, render_catalog_toml, render_plan_sql,
-    trace_column_lineage, trace_downstream_column_lineage, validate_project,
-    ExternalMacroEvaluator, LineageHop, MacroContext, PlanOptions, PlanStep, PlannedModel,
+    expand_query, expand_query_with_plugins, inject_virtual_model, load_project,
+    render_catalog_toml, render_plan_sql, trace_column_lineage, trace_downstream_column_lineage,
+    validate_bound_output_types, validate_project, ExternalMacroEvaluator, LineageHop,
+    MacroContext, PlanOptions, PlanStep, PlannedModel,
 };
 use karst_dialects::{transpile_sql, SourceDialect};
 use karst_exec::{
@@ -119,6 +120,14 @@ fn main() {
             cmd_docs(Path::new(path), &args[2..]);
             return;
         }
+        "validate" => {
+            cmd_validate(Path::new(path), &args[2..]);
+            return;
+        }
+        "migrate" => {
+            cmd_migrate(Path::new(path), &args[2..]);
+            return;
+        }
         "plan" => {
             cmd_plan(Path::new(path), &args[2..]);
             return;
@@ -203,6 +212,8 @@ fn print_usage() {
            karst init    <project_dir>\n  \
            karst dag     <project_dir> [--select <sel>] [--dot | --json]\n  \
            karst docs    <project_dir> [--select <sel>] [--format <md|json>] [--out <file>]\n  \
+           karst validate <project_dir> [--env <env>] [--plugin <file.wasm>] [--json]\n  \
+           karst migrate  <input_dir> --from <spark|hive|postgres|trino|snowflake|bigquery|doris> [--out <dir> | --dry-run] [--json]\n  \
            karst plan    <project_dir> [--env <env>] [--state <db|postgres://...>] [--select <sel>] [--live-ddl-dir <dir>] [--start <ts>] [--end <ts>] [--cutoff <ts>] [--evict-hot-before <ts>] [--restate] [--plugin <file.wasm>] [--json]\n  \
            karst apply   <project_dir> [--env <env>] --state <db|postgres://...> [--select <sel>] [--live-ddl-dir <dir>] [--online-alter] [--start <ts>] [--end <ts>] [--cutoff <ts>] [--evict-hot-before <ts>] [--restate] [--ttl <secs>] [--gravitino <url>] --dry-run\n  \
            karst status  --state <db|postgres://...> [--env <env>]\n  \
@@ -1796,6 +1807,419 @@ fn cmd_docs(root: &Path, flags: &[String]) {
         println!("Wrote {format} catalog docs to {out}");
     } else {
         println!("{rendered}");
+    }
+}
+
+fn emit_validate_report(
+    project_name: &str,
+    env_name: &str,
+    models_checked: usize,
+    errors: &[String],
+    warnings: &[String],
+    json_output: bool,
+) {
+    let ok = errors.is_empty();
+    if json_output {
+        let mut obj = BTreeMap::new();
+        obj.insert("ok".to_string(), JsonValue::Bool(ok));
+        obj.insert(
+            "project".to_string(),
+            JsonValue::String(project_name.to_string()),
+        );
+        obj.insert("env".to_string(), JsonValue::String(env_name.to_string()));
+        obj.insert(
+            "models_checked".to_string(),
+            JsonValue::Int(i64::try_from(models_checked).unwrap_or(i64::MAX)),
+        );
+        obj.insert(
+            "errors".to_string(),
+            JsonValue::Array(errors.iter().cloned().map(JsonValue::String).collect()),
+        );
+        obj.insert(
+            "warnings".to_string(),
+            JsonValue::Array(warnings.iter().cloned().map(JsonValue::String).collect()),
+        );
+        println!("{}", JsonValue::Object(obj).to_json_string());
+    } else if ok {
+        println!(
+            "Validation OK: project `{project_name}` (env={env_name}, models={models_checked}, warnings={})",
+            warnings.len()
+        );
+        for w in warnings {
+            println!("  warning: {w}");
+        }
+    } else {
+        println!(
+            "Validation FAILED: project `{project_name}` (env={env_name}, errors={}, warnings={})",
+            errors.len(),
+            warnings.len()
+        );
+        for e in errors {
+            eprintln!("  error: {e}");
+        }
+        for w in warnings {
+            eprintln!("  warning: {w}");
+        }
+    }
+}
+
+fn cmd_validate(root: &Path, flags: &[String]) {
+    let mut env_override: Option<String> = None;
+    let mut plugin_paths: Vec<String> = Vec::new();
+    let mut json_output = false;
+
+    let mut i = 0;
+    while i < flags.len() {
+        match flags[i].as_str() {
+            "--env" => {
+                if let Some(v) = flags.get(i + 1) {
+                    env_override = Some(v.clone());
+                    i += 2;
+                } else {
+                    eprintln!("error: `--env` requires a value");
+                    process::exit(2);
+                }
+            }
+            "--plugin" => {
+                if let Some(v) = flags.get(i + 1) {
+                    plugin_paths.push(v.clone());
+                    i += 2;
+                } else {
+                    eprintln!("error: `--plugin` requires a file path");
+                    process::exit(2);
+                }
+            }
+            "--json" => {
+                json_output = true;
+                i += 1;
+            }
+            other => {
+                eprintln!("error: unknown flag `{other}`");
+                process::exit(2);
+            }
+        }
+    }
+
+    let mut project = match load_project(root) {
+        Ok(p) => p,
+        Err(errs) => {
+            let proj_label = root
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("project");
+            let env_label = env_override.as_deref().unwrap_or("dev");
+            emit_validate_report(proj_label, env_label, 0, &errs, &[], json_output);
+            process::exit(1);
+        }
+    };
+
+    let env_name = env_override.unwrap_or_else(|| project.config.default_env.clone());
+    let plugin_set = load_plugin_set(&plugin_paths, &mut project, &env_name);
+    let plugin_eval = plugin_set
+        .as_ref()
+        .map(|s| s as &dyn ExternalMacroEvaluator);
+
+    let mut errors: Vec<String> = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
+    let models_checked = project.models.len();
+
+    match build_dag(&project) {
+        Ok(dag) => {
+            let mut expanded_queries = BTreeMap::new();
+            for m in &project.models {
+                if let Some(q) = &m.def.query {
+                    let ctx =
+                        MacroContext::default_for_env(&env_name, &m.canonical_name.display_fqn());
+                    match expand_query_with_plugins(q, &project.macros, &ctx, plugin_eval) {
+                        Ok((eq, _, _)) => {
+                            expanded_queries.insert(m.canonical_name.clone(), eq);
+                        }
+                        Err(errs) => errors.extend(errs),
+                    }
+                }
+            }
+            let lineage = build_project_lineage(&project, &dag, &expanded_queries);
+            for (model_ref, mod_lin) in &lineage.models {
+                for w in &mod_lin.warnings {
+                    warnings.push(format!("{}: {w}", model_ref.display_fqn()));
+                }
+            }
+            errors.extend(validate_bound_output_types(&project, &lineage));
+        }
+        Err(errs) => errors.extend(errs),
+    }
+
+    errors.extend(validate_project(&project));
+
+    if let Some(set) = plugin_set {
+        let ctx = MacroContext::default_for_env(&env_name, "");
+        match build_dry_run_plan_with_options(
+            &project,
+            &env_name,
+            &ctx,
+            Some(&set),
+            &PlanOptions::default(),
+        ) {
+            Ok(plan) => match set.lint_all(&plan) {
+                Ok(diags) => {
+                    for d in diags {
+                        let sev = d.severity.to_ascii_uppercase();
+                        let model = d
+                            .model
+                            .as_deref()
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("<plan>");
+                        let msg = format!("[plugin:{sev}] {model}: {}", d.message);
+                        if sev == "ERROR" {
+                            errors.push(msg);
+                        } else {
+                            warnings.push(msg);
+                        }
+                    }
+                }
+                Err(e) => errors.push(format!("plugin lint error: {e}")),
+            },
+            Err(errs) => errors.extend(errs),
+        }
+    }
+
+    emit_validate_report(
+        &project.config.project_name,
+        &env_name,
+        models_checked,
+        &errors,
+        &warnings,
+        json_output,
+    );
+    if !errors.is_empty() {
+        process::exit(1);
+    }
+}
+
+fn collect_sql_files_recursive(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    paths.sort();
+    for p in paths {
+        if p.is_dir() {
+            collect_sql_files_recursive(&p, out);
+        } else if p.extension().is_some_and(|e| e == "sql") {
+            out.push(p);
+        }
+    }
+}
+
+fn cmd_migrate(input_dir: &Path, flags: &[String]) {
+    let mut from_dialect: Option<String> = None;
+    let mut out_dir: Option<PathBuf> = None;
+    let mut dry_run = false;
+    let mut json_output = false;
+
+    let mut i = 0;
+    while i < flags.len() {
+        match flags[i].as_str() {
+            "--from" => {
+                if let Some(v) = flags.get(i + 1) {
+                    from_dialect = Some(v.clone());
+                    i += 2;
+                } else {
+                    eprintln!("error: `--from` requires a dialect name");
+                    process::exit(2);
+                }
+            }
+            "--out" => {
+                if let Some(v) = flags.get(i + 1) {
+                    out_dir = Some(PathBuf::from(v));
+                    i += 2;
+                } else {
+                    eprintln!("error: `--out` requires a directory path");
+                    process::exit(2);
+                }
+            }
+            "--dry-run" => {
+                dry_run = true;
+                i += 1;
+            }
+            "--json" => {
+                json_output = true;
+                i += 1;
+            }
+            other => {
+                eprintln!("error: unknown flag `{other}`");
+                process::exit(2);
+            }
+        }
+    }
+
+    let Some(raw_dialect) = from_dialect else {
+        eprintln!("error: `migrate` requires `--from <dialect>`");
+        process::exit(2);
+    };
+    let dialect = SourceDialect::parse(&raw_dialect).unwrap_or_else(|e| {
+        eprintln!("error: {e}");
+        process::exit(2);
+    });
+    if !dry_run && out_dir.is_none() {
+        eprintln!("error: `migrate` requires `--out <dir>` or `--dry-run`");
+        process::exit(2);
+    }
+    if !input_dir.is_dir() {
+        eprintln!("error: `{}` is not a directory", input_dir.display());
+        process::exit(1);
+    }
+
+    let mut sql_files = Vec::new();
+    collect_sql_files_recursive(input_dir, &mut sql_files);
+
+    let mut succeeded: usize = 0;
+    let mut failed: usize = 0;
+    let mut file_objs = Vec::with_capacity(sql_files.len());
+    let mut human_lines = Vec::with_capacity(sql_files.len());
+
+    for file in &sql_files {
+        let rel = file.strip_prefix(input_dir).unwrap_or(file.as_path());
+        let rel_str = rel.to_string_lossy().to_string();
+        let src = match fs::read_to_string(file) {
+            Ok(s) => s,
+            Err(e) => {
+                failed += 1;
+                let msg = format!("read error: {e}");
+                human_lines.push(format!("  ERR  {rel_str}: {msg}"));
+                let mut fobj = BTreeMap::new();
+                fobj.insert("file".to_string(), JsonValue::String(rel_str));
+                fobj.insert("status".to_string(), JsonValue::String("error".to_string()));
+                fobj.insert("rewrites".to_string(), JsonValue::Int(0));
+                fobj.insert(
+                    "errors".to_string(),
+                    JsonValue::Array(vec![JsonValue::String(msg)]),
+                );
+                file_objs.push(JsonValue::Object(fobj));
+                continue;
+            }
+        };
+
+        match transpile_sql(&src, dialect) {
+            Ok(res) => {
+                if !dry_run {
+                    if let Some(ref base_out) = out_dir {
+                        let dest = base_out.join(rel);
+                        if let Some(parent) = dest.parent() {
+                            if let Err(e) = fs::create_dir_all(parent) {
+                                failed += 1;
+                                let msg = format!("mkdir error: {e}");
+                                human_lines.push(format!("  ERR  {rel_str}: {msg}"));
+                                let mut fobj = BTreeMap::new();
+                                fobj.insert("file".to_string(), JsonValue::String(rel_str));
+                                fobj.insert(
+                                    "status".to_string(),
+                                    JsonValue::String("error".to_string()),
+                                );
+                                fobj.insert("rewrites".to_string(), JsonValue::Int(0));
+                                fobj.insert(
+                                    "errors".to_string(),
+                                    JsonValue::Array(vec![JsonValue::String(msg)]),
+                                );
+                                file_objs.push(JsonValue::Object(fobj));
+                                continue;
+                            }
+                        }
+                        if let Err(e) = fs::write(&dest, &res.sql) {
+                            failed += 1;
+                            let msg = format!("write error: {e}");
+                            human_lines.push(format!("  ERR  {rel_str}: {msg}"));
+                            let mut fobj = BTreeMap::new();
+                            fobj.insert("file".to_string(), JsonValue::String(rel_str));
+                            fobj.insert(
+                                "status".to_string(),
+                                JsonValue::String("error".to_string()),
+                            );
+                            fobj.insert("rewrites".to_string(), JsonValue::Int(0));
+                            fobj.insert(
+                                "errors".to_string(),
+                                JsonValue::Array(vec![JsonValue::String(msg)]),
+                            );
+                            file_objs.push(JsonValue::Object(fobj));
+                            continue;
+                        }
+                    }
+                }
+                succeeded += 1;
+                human_lines.push(format!("  OK   {rel_str} ({} rewrite(s))", res.notes.len()));
+                let mut fobj = BTreeMap::new();
+                fobj.insert("file".to_string(), JsonValue::String(rel_str));
+                fobj.insert("status".to_string(), JsonValue::String("ok".to_string()));
+                fobj.insert(
+                    "rewrites".to_string(),
+                    JsonValue::Int(i64::try_from(res.notes.len()).unwrap_or(i64::MAX)),
+                );
+                fobj.insert(
+                    "notes".to_string(),
+                    JsonValue::Array(
+                        res.notes
+                            .into_iter()
+                            .map(|n| JsonValue::String(n.message))
+                            .collect(),
+                    ),
+                );
+                fobj.insert(
+                    "warnings".to_string(),
+                    JsonValue::Array(res.warnings.into_iter().map(JsonValue::String).collect()),
+                );
+                file_objs.push(JsonValue::Object(fobj));
+            }
+            Err(errs) => {
+                failed += 1;
+                human_lines.push(format!("  ERR  {rel_str}: {}", errs.join("; ")));
+                let mut fobj = BTreeMap::new();
+                fobj.insert("file".to_string(), JsonValue::String(rel_str));
+                fobj.insert("status".to_string(), JsonValue::String("error".to_string()));
+                fobj.insert("rewrites".to_string(), JsonValue::Int(0));
+                fobj.insert(
+                    "errors".to_string(),
+                    JsonValue::Array(errs.into_iter().map(JsonValue::String).collect()),
+                );
+                file_objs.push(JsonValue::Object(fobj));
+            }
+        }
+    }
+
+    if json_output {
+        let mut root_obj = BTreeMap::new();
+        root_obj.insert(
+            "dialect".to_string(),
+            JsonValue::String(dialect.as_str().to_string()),
+        );
+        root_obj.insert(
+            "total".to_string(),
+            JsonValue::Int(i64::try_from(sql_files.len()).unwrap_or(i64::MAX)),
+        );
+        root_obj.insert(
+            "succeeded".to_string(),
+            JsonValue::Int(i64::try_from(succeeded).unwrap_or(i64::MAX)),
+        );
+        root_obj.insert(
+            "failed".to_string(),
+            JsonValue::Int(i64::try_from(failed).unwrap_or(i64::MAX)),
+        );
+        root_obj.insert("dry_run".to_string(), JsonValue::Bool(dry_run));
+        root_obj.insert("files".to_string(), JsonValue::Array(file_objs));
+        println!("{}", JsonValue::Object(root_obj).to_json_string());
+    } else {
+        println!(
+            "Migrated {} file(s) from `{}`{}: {succeeded} ok, {failed} error(s)",
+            sql_files.len(),
+            dialect.as_str(),
+            if dry_run { " (dry-run)" } else { "" }
+        );
+        for line in human_lines {
+            println!("{line}");
+        }
+    }
+
+    if failed > 0 {
+        process::exit(1);
     }
 }
 

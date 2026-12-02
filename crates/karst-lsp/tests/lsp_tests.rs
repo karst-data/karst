@@ -539,3 +539,80 @@ fn lsp_workspace_symbol_searches_models_macros_and_audits() {
     assert!(filtered_names.contains(&"internal.gold.orders_daily_mv"));
     assert!(!filtered_names.contains(&"@safe_div"));
 }
+
+#[test]
+fn lsp_code_actions_offers_select_star_expansion_and_formatting() {
+    let root = fs::canonicalize(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/lakehouse"),
+    )
+    .unwrap();
+    let root_uri = path_to_uri(&root);
+
+    let tmp_uri = path_to_uri(&root.join("models/tmp_star_4p.sql"));
+    let star_src = "MODEL (\n  name lakehouse.gold.tmp_star_4p,\n  kind FULL\n);\nselect * from lakehouse.silver.orders;";
+
+    let mut srv = LspServer::new();
+    let init_out = srv.handle_message(&format!(
+        r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"rootUri":"{root_uri}","capabilities":{{}}}}}}"#
+    ));
+    let init_json = parse_json(&init_out[0]).unwrap();
+    assert_eq!(
+        init_json
+            .get("result")
+            .and_then(|r| r.get("capabilities"))
+            .and_then(|c| c.get("codeActionProvider"))
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+
+    srv.handle_message(&format!(
+        r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"{tmp_uri}","languageId":"sql","version":1,"text":{}}}}}}}"#,
+        JsonValue::String(star_src.to_string()).to_json_string()
+    ));
+
+    let ca_out = srv.handle_message(&format!(
+        r#"{{"jsonrpc":"2.0","id":50,"method":"textDocument/codeAction","params":{{"textDocument":{{"uri":"{tmp_uri}"}},"range":{{"start":{{"line":0,"character":0}},"end":{{"line":4,"character":39}}}},"context":{{"diagnostics":[]}}}}}}"#
+    ));
+    let ca_json = parse_json(&ca_out[0]).unwrap();
+    let actions = ca_json
+        .get("result")
+        .and_then(JsonValue::as_array)
+        .expect("codeAction array");
+
+    let expand_action = actions
+        .iter()
+        .find(|a| {
+            a.get("title").and_then(JsonValue::as_str)
+                == Some("Expand SELECT * to explicit columns")
+        })
+        .expect("Expand SELECT * code action");
+    let edits = expand_action
+        .get("edit")
+        .and_then(|e| e.get("changes"))
+        .and_then(|c| c.get(&tmp_uri))
+        .and_then(JsonValue::as_array)
+        .expect("expand text edits");
+    let new_text = edits[0]
+        .get("newText")
+        .and_then(JsonValue::as_str)
+        .expect("newText");
+    assert!(
+        new_text.contains("order_id"),
+        "missing order_id: {new_text}"
+    );
+    assert!(
+        new_text.contains("avg_item_price"),
+        "missing avg_item_price: {new_text}"
+    );
+    assert!(
+        !new_text.contains('*'),
+        "SELECT * should be fully expanded: {new_text}"
+    );
+
+    assert!(
+        actions.iter().any(|a| {
+            a.get("title").and_then(JsonValue::as_str) == Some("Format SQL with Karst")
+        }),
+        "missing Format SQL code action in {actions:?}"
+    );
+}
