@@ -20,8 +20,8 @@ pub use fingerprint::{
     strip_execution_only_hints, ModelFingerprints,
 };
 pub use lineage::{
-    build_project_lineage, trace_column_lineage, validate_bound_output_types, LineageHop,
-    ModelLineage, ProjectLineage,
+    build_project_lineage, trace_column_lineage, trace_downstream_column_lineage,
+    validate_bound_output_types, LineageHop, ModelLineage, ProjectLineage,
 };
 pub use loader::{inject_virtual_model, load_project, LoadedModel, LoadedProject};
 pub use macros::{

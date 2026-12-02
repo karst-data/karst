@@ -1082,3 +1082,44 @@ fn model_subgraph_selection_preserves_upstream_hashes_and_filters_steps() {
                 || b.model == "prod_ml.lakehouse.analytics.events"
     )));
 }
+
+#[test]
+fn downstream_column_lineage_traces_impact_from_bronze_to_gold_mv() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/lakehouse");
+    let project = load_project(&root).expect("lakehouse project loads");
+    let dag = build_dag(&project).expect("dag builds");
+    let mut expanded = BTreeMap::new();
+    for m in &project.models {
+        if let Some(q) = &m.def.query {
+            let ctx = MacroContext::default_for_env("prod", &m.canonical_name.display_fqn());
+            let (eq, _) = karst_core::expand_query(q, &project.macros, &ctx).expect("expand query");
+            expanded.insert(m.canonical_name.clone(), eq);
+        }
+    }
+    let lineage = build_project_lineage(&project, &dag, &expanded);
+    let bronze_ref = CanonicalTableRef {
+        metalake: Some("prod_ml".to_string()),
+        catalog: Some("lakehouse".to_string()),
+        schema: Some("bronze".to_string()),
+        table: "orders_raw".to_string(),
+    };
+    let hops = karst_core::trace_downstream_column_lineage(&lineage, &bronze_ref, "net_revenue");
+    assert!(
+        hops.iter().any(|h| {
+            h.from_table == bronze_ref
+                && h.from_column.eq_ignore_ascii_case("net_revenue")
+                && h.to_table.display_fqn() == "prod_ml.lakehouse.silver.orders"
+                && h.to_column.eq_ignore_ascii_case("avg_item_price")
+        }),
+        "missing silver hop in {hops:?}"
+    );
+    assert!(
+        hops.iter().any(|h| {
+            h.from_table.display_fqn() == "prod_ml.lakehouse.silver.orders"
+                && h.from_column.eq_ignore_ascii_case("avg_item_price")
+                && h.to_table.display_fqn() == "prod_ml.internal.gold.orders_daily_mv"
+                && h.to_column.eq_ignore_ascii_case("total_avg_price")
+        }),
+        "missing gold MV hop in {hops:?}"
+    );
+}

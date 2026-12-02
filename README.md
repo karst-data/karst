@@ -17,7 +17,7 @@ A pure-Rust (`edition = "2021"`, zero external crates.io dependencies) SQL compi
 | `karst-adapter-doris` | Apache Doris 4.x DDL/DML SQL rendering, `drift` detection against live DDL, and execution helpers |
 | `karst-exec` | `LocalExecutor` step runner, data quality audit execution, and CTE unit test runner |
 | `karst-wasm` | Pure-Rust WASM 1.0 interpreter, ABI v1 host bindings (`WasmPlugin`, `WasmPluginSet`), Tier-1 plan linting (`lint_plan`), and Tier-2 macro evaluation (`eval_macro`) |
-| `karst-lsp` | Pure-Rust Language Server Protocol server over stdio (diagnostics, formatting, hover, go-to-definition, completion) |
+| `karst-lsp` | Pure-Rust Language Server Protocol server over stdio (diagnostics, formatting, hover, go-to-definition, completion, documentSymbol, references) |
 | `karst-cli` | `karst` CLI binary exposing compilation, planning, execution, transpilation, LSP, and plugin subcommands |
 
 ### Temporal Orchestrator (`temporal/go/`)
@@ -47,7 +47,7 @@ cargo run -q -p karst-cli -- init my_project
 cargo run -q -p karst-cli -- dag examples/lakehouse [--select +orders_daily_mv] [--dot | --json]
 cargo run -q -p karst-cli -- plan examples/lakehouse [--state karst.db] [--select silver.orders+] [--live-ddl-dir ddls/] [--restate]
 cargo run -q -p karst-cli -- plan examples/lakehouse --plugin /path/to/plugin.wasm
-cargo run -q -p karst-cli -- lineage examples/lakehouse <model>.<column>
+cargo run -q -p karst-cli -- lineage examples/lakehouse <model>.<column> [--upstream | --downstream | --both] [--json]
 cargo run -q -p karst-cli -- render examples/lakehouse [--state karst.db] [--select <sel>] [--live-ddl-dir ddls/]
 
 # Execute, apply (with optional TTL, subgraph selection, online-alter, or restate), inspect, rollback, and GC
@@ -59,14 +59,16 @@ cargo run -q -p karst-cli -- rollback --state karst.db --env pr_42 --dry-run
 cargo run -q -p karst-cli -- expire-env --state karst.db --env pr_42
 cargo run -q -p karst-cli -- gc --state karst.db --keep-recent 3 --dry-run
 cargo run -q -p karst-cli -- test examples/lakehouse --render-only
+cargo run -q -p karst-cli -- audit examples/lakehouse [--model <name>] [--state karst.db] <--render-only | --dry-run | --doris-host <h>> [--json]
 
-# Catalog sync, drift (DDL file or live Doris), dialects, Temporal steps, and WASM plugins
+# Catalog sync, drift (DDL file or live Doris), Stream Load, dialects, Temporal steps, and WASM plugins
 cargo run -q -p karst-cli -- catalog-sync --gravitino <url> --metalake <ml> --catalog <cat> --schema <sch>
 cargo run -q -p karst-cli -- drift examples/lakehouse --model <name> <--live-ddl <sql_file> | --doris-host <h>>
+cargo run -q -p karst-cli -- stream-load data.csv --database <db> --table <tbl> --fe-host <h> [--dry-run]
 cargo run -q -p karst-cli -- transpile query.sql --from postgres --explain
 cargo run -q -p karst-cli -- plugin inspect /path/to/plugin.wasm
 cargo run -q -p karst-cli -- export-steps examples/lakehouse --env prod --state karst.db [--select <sel>] [--live-ddl-dir ddls/] --workflow-id env-apply-prod
-cargo run -q -p karst-cli -- exec-step --payload step.json --dry-run
+cargo run -q -p karst-cli -- exec-step --payload step.json [--project examples/lakehouse] --dry-run
 cargo run -q -p karst-cli -- cancel-step --connection-id 42 --dry-run
 cargo run -q -p karst-cli -- lsp
 ```

@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
 use std::path::Path;
@@ -10,25 +10,27 @@ use karst_adapter_doris::{
     AlterPollConfig, DorisMysqlConfig, DorisMysqlExecutor, DriftStatus, MockSqlExecutor,
     SqlExecutor, StreamLoadConfig, StreamLoadFormat,
 };
-use karst_catalog_gravitino::{GravitinoClient, HttpAuth, JsonValue, PromotionMetadata};
+use karst_catalog_gravitino::{
+    parse_json, GravitinoClient, HttpAuth, JsonValue, PromotionMetadata,
+};
 use karst_core::{
     build_dag, build_dry_run_plan, build_dry_run_plan_with_options, build_project_lineage,
     expand_query, inject_virtual_model, load_project, render_catalog_toml, render_plan_sql,
-    trace_column_lineage, validate_project, ExternalMacroEvaluator, MacroContext, PlanOptions,
-    PlannedModel,
+    trace_column_lineage, trace_downstream_column_lineage, validate_project,
+    ExternalMacroEvaluator, LineageHop, MacroContext, PlanOptions, PlanStep, PlannedModel,
 };
 use karst_dialects::{transpile_sql, SourceDialect};
 use karst_exec::{
-    cancel_temporal_step, execute_plan_locally, execute_temporal_step,
+    cancel_temporal_step, compile_audit_sql, execute_plan_locally, execute_temporal_step,
     extract_temporal_step_requests, load_project_tests, populate_online_alters_from_ddl_dir,
-    populate_online_alters_live, populate_state_plan_options, render_model_test_sql,
-    rollback_environment, run_model_test, EnvStrategyKind, ExecutionConfig, RollbackConfig,
-    StepStatus, TemporalStepRequest,
+    populate_online_alters_live, populate_state_plan_options, query_attribution_comment,
+    render_model_test_sql, rollback_environment, run_audit, run_model_test, EnvStrategyKind,
+    ExecutionConfig, RollbackConfig, StepStatus, TemporalStepRequest,
 };
 use karst_semantics::{
     classify_hint, classify_model_diff, extract_file_dependencies, parse_data_type,
-    validate_type_for_storage, ColumnMeta, DataType, HintClass, ModelSnapshotSummary,
-    StorageTarget,
+    validate_type_for_storage, CanonicalTableRef, CatalogProvider, ColumnMeta, DataType, HintClass,
+    ModelSnapshotSummary, StorageTarget,
 };
 use karst_state::{format_utc_timestamp, open_state_store, EnvBindingRecord};
 use karst_syntax::ast::{
@@ -123,6 +125,10 @@ fn main() {
             cmd_test(Path::new(path), &args[2..]);
             return;
         }
+        "audit" => {
+            cmd_audit(Path::new(path), &args[2..]);
+            return;
+        }
         "export-steps" => {
             cmd_export_steps(Path::new(path), &args[2..]);
             return;
@@ -133,7 +139,7 @@ fn main() {
                 print_usage();
                 process::exit(2);
             };
-            cmd_lineage(Path::new(path), target);
+            cmd_lineage(Path::new(path), target, &args[3..]);
             return;
         }
         "render" => {
@@ -193,13 +199,14 @@ fn print_usage() {
            karst history --state <db|postgres://...> [--env <env>] [--limit <n>]\n  \
            karst rollback --state <db|postgres://...> [--env <env>] [--to-plan <id>] [--strategy <doris_view|iceberg_wap>] [--dry-run | --doris-host <h> ...]\n  \
            karst expire-env --state <db|postgres://...> --env <env> [--ttl <secs>]\n  \
-           karst lineage      <project_dir> <model>.<column>\n  \
+           karst lineage      <project_dir> <model>.<column> [--upstream | --downstream | --both] [--json]\n  \
            karst render       <project_dir> [--env <env>] [--state <db|postgres://...>] [--select <sel>] [--live-ddl-dir <dir>] [--start <ts>] [--end <ts>] [--cutoff <ts>] [--restate]\n  \
            karst catalog-sync <--gravitino <url> --metalake <ml> --catalog <cat> --schema <sch> | --doris-host <h> --schema <sch>> [--out <catalog.toml>]\n  \
            karst drift        <project_dir> --model <name> <--live-ddl <sql_file> | --doris-host <h> ...>\n  \
            karst test         <project_dir> [--test <name>] [--render-only | --doris-host <h> ...]\n  \
+           karst audit        <project_dir> [--model <name>] [--env <env>] [--state <db|postgres://...>] [--json] <--render-only | --dry-run | --doris-host <h> ...>\n  \
            karst export-steps <project_dir> [--env <env>] [--state <db|postgres://...>] [--select <sel>] [--live-ddl-dir <dir>] [--start <ts>] [--end <ts>] [--restate] [--evict-hot-before <ts>] [--plugin <file.wasm>] [--workflow-id <id>] [--cutoff <ts>] [--task-queue <q>]\n  \
-           karst exec-step    --payload <json_file> [--project <dir>] [--state <db|postgres://...>] [--dry-run | --doris-host <h> ...]
+           karst exec-step    --payload <json_file> [--project <dir>] [--state <db|postgres://...>] [--dry-run | --doris-host <h> ...]\n  \
            karst stream-load  <file> --database <db> --table <tbl> [--format <csv|json>] [--separator <sep>] [--columns <c1,c2>] [--label <lbl>] [--fe-host <h>] [--fe-port <8030>] [--dry-run]\n  \
            karst gc           --state <db|postgres://...> [--keep-recent <n>] [--dry-run | --doris-host <h> ...]\n  \
            karst cancel-step  --connection-id <id> [--dry-run | --doris-host <h> ...]\n  \
@@ -902,11 +909,65 @@ fn cmd_render(root: &Path, flags: &[String]) {
     }
 }
 
-fn cmd_lineage(root: &Path, target: &str) {
+fn hop_to_json(hop: &LineageHop) -> JsonValue {
+    let mut map = BTreeMap::new();
+    map.insert(
+        "from_table".to_string(),
+        JsonValue::String(hop.from_table.display_fqn()),
+    );
+    map.insert(
+        "from_column".to_string(),
+        JsonValue::String(hop.from_column.clone()),
+    );
+    map.insert(
+        "to_table".to_string(),
+        JsonValue::String(hop.to_table.display_fqn()),
+    );
+    map.insert(
+        "to_column".to_string(),
+        JsonValue::String(hop.to_column.clone()),
+    );
+    map.insert(
+        "transform".to_string(),
+        JsonValue::String(hop.transform.as_str().to_string()),
+    );
+    map.insert(
+        "data_type".to_string(),
+        match &hop.data_type {
+            Some(dt) => JsonValue::String(dt.display_sql()),
+            None => JsonValue::Null,
+        },
+    );
+    JsonValue::Object(map)
+}
+
+fn cmd_lineage(root: &Path, target: &str, flags: &[String]) {
     let Some((raw_model, col_name)) = target.rsplit_once('.') else {
         eprintln!("error: expected `<model>.<column>`, got `{target}`");
         process::exit(2);
     };
+
+    let mut want_upstream = false;
+    let mut want_downstream = false;
+    let mut json_output = false;
+    for flag in flags {
+        match flag.as_str() {
+            "--upstream" => want_upstream = true,
+            "--downstream" => want_downstream = true,
+            "--both" => {
+                want_upstream = true;
+                want_downstream = true;
+            }
+            "--json" => json_output = true,
+            other => {
+                eprintln!("error: unknown flag `{other}`");
+                process::exit(2);
+            }
+        }
+    }
+    if !want_upstream && !want_downstream {
+        want_upstream = true;
+    }
 
     let project = match load_project(root) {
         Ok(p) => p,
@@ -951,68 +1012,163 @@ fn cmd_lineage(root: &Path, target: &str) {
 
     let lineage = build_project_lineage(&project, &dag, &expanded_queries);
     let needle = raw_model.to_ascii_lowercase();
-    let matches: Vec<_> = lineage
+    let matches_suffix = |k: &CanonicalTableRef| {
+        let fqn = k.display_fqn();
+        fqn == needle || fqn.ends_with(&format!(".{needle}"))
+    };
+
+    let mut matches: Vec<CanonicalTableRef> = lineage
         .models
         .keys()
-        .filter(|k| {
-            let fqn = k.display_fqn();
-            fqn == needle || fqn.ends_with(&format!(".{needle}"))
-        })
+        .filter(|k| matches_suffix(k))
+        .cloned()
         .collect();
+    if matches.is_empty() {
+        let mut ext_candidates: BTreeSet<CanonicalTableRef> =
+            project.catalog.tables.keys().cloned().collect();
+        for m in lineage.models.values() {
+            for c in &m.columns {
+                for o in &c.origins {
+                    ext_candidates.insert(o.table.clone());
+                }
+            }
+        }
+        matches = ext_candidates
+            .into_iter()
+            .filter(|k| matches_suffix(k))
+            .collect();
+    }
 
     let model_ref = match matches.as_slice() {
-        [single] => (*single).clone(),
+        [single] => single.clone(),
         [] => {
-            eprintln!("error: model `{raw_model}` not found in project");
+            eprintln!("error: model or table `{raw_model}` not found in project");
             process::exit(1);
         }
         many => {
-            let names: Vec<_> = many.iter().map(|m| m.display_fqn()).collect();
+            let names: Vec<_> = many.iter().map(CanonicalTableRef::display_fqn).collect();
             eprintln!(
-                "error: model `{raw_model}` is ambiguous: {}",
+                "error: model or table `{raw_model}` is ambiguous: {}",
                 names.join(", ")
             );
             process::exit(1);
         }
     };
 
-    let model_lin = &lineage.models[&model_ref];
-    let Some(bound_col) = model_lin
-        .columns
-        .iter()
-        .find(|c| c.name.eq_ignore_ascii_case(col_name))
-    else {
-        eprintln!(
-            "error: column `{col_name}` not found on `{}`",
-            model_ref.display_fqn()
-        );
-        process::exit(1);
+    let (resolved_col, ty_str, transform_str) =
+        if let Some(model_lin) = lineage.models.get(&model_ref) {
+            let Some(bound_col) = model_lin
+                .columns
+                .iter()
+                .find(|c| c.name.eq_ignore_ascii_case(col_name))
+            else {
+                eprintln!(
+                    "error: column `{col_name}` not found on `{}`",
+                    model_ref.display_fqn()
+                );
+                process::exit(1);
+            };
+            let ty = bound_col
+                .data_type
+                .as_ref()
+                .map_or_else(|| "UNKNOWN".to_string(), |d| d.display_sql());
+            (
+                bound_col.name.clone(),
+                ty,
+                bound_col.transform.as_str().to_string(),
+            )
+        } else if let Some(tmeta) = lineage.catalog.get_table(&model_ref) {
+            let Some(col_meta) = tmeta
+                .columns
+                .iter()
+                .find(|c| c.name.eq_ignore_ascii_case(col_name))
+            else {
+                eprintln!(
+                    "error: column `{col_name}` not found on catalog table `{}`",
+                    model_ref.display_fqn()
+                );
+                process::exit(1);
+            };
+            (
+                col_meta.name.clone(),
+                col_meta.data_type.display_sql(),
+                "external".to_string(),
+            )
+        } else {
+            (
+                col_name.to_string(),
+                "UNKNOWN".to_string(),
+                "external".to_string(),
+            )
+        };
+
+    let upstream_hops = if want_upstream {
+        trace_column_lineage(&lineage, &model_ref, col_name)
+    } else {
+        Vec::new()
+    };
+    let downstream_hops = if want_downstream {
+        trace_downstream_column_lineage(&lineage, &model_ref, col_name)
+    } else {
+        Vec::new()
     };
 
-    let ty_str = bound_col
-        .data_type
-        .as_ref()
-        .map_or_else(|| "UNKNOWN".to_string(), |d| d.display_sql());
-    println!(
-        "Lineage for {}.{} ({ty_str}, {}):",
-        model_ref.display_fqn(),
-        bound_col.name,
-        bound_col.transform.as_str()
-    );
+    if json_output {
+        let mut root_obj = BTreeMap::new();
+        root_obj.insert(
+            "table".to_string(),
+            JsonValue::String(model_ref.display_fqn()),
+        );
+        root_obj.insert("column".to_string(), JsonValue::String(resolved_col));
+        root_obj.insert("data_type".to_string(), JsonValue::String(ty_str));
+        root_obj.insert(
+            "upstream".to_string(),
+            JsonValue::Array(upstream_hops.iter().map(hop_to_json).collect()),
+        );
+        root_obj.insert(
+            "downstream".to_string(),
+            JsonValue::Array(downstream_hops.iter().map(hop_to_json).collect()),
+        );
+        println!("{}", JsonValue::Object(root_obj).to_json_string());
+        return;
+    }
 
-    let hops = trace_column_lineage(&lineage, &model_ref, col_name);
-    if hops.is_empty() {
-        println!("  (no upstream column origins)");
-    } else {
-        for hop in hops {
-            println!(
-                "  {}.{}  --[{}]-->  {}.{}",
-                hop.from_table.display_fqn(),
-                hop.from_column,
-                hop.transform.as_str(),
-                hop.to_table.display_fqn(),
-                hop.to_column
-            );
+    println!(
+        "Lineage for {}.{} ({ty_str}, {transform_str}):",
+        model_ref.display_fqn(),
+        resolved_col,
+    );
+    if want_upstream {
+        if upstream_hops.is_empty() {
+            println!("  (no upstream column origins)");
+        } else {
+            for hop in &upstream_hops {
+                println!(
+                    "  {}.{}  --[{}]-->  {}.{}",
+                    hop.from_table.display_fqn(),
+                    hop.from_column,
+                    hop.transform.as_str(),
+                    hop.to_table.display_fqn(),
+                    hop.to_column
+                );
+            }
+        }
+    }
+    if want_downstream {
+        println!("Downstream impact:");
+        if downstream_hops.is_empty() {
+            println!("  (no downstream column consumers)");
+        } else {
+            for hop in &downstream_hops {
+                println!(
+                    "  {}.{}  --[{}]-->  {}.{}",
+                    hop.from_table.display_fqn(),
+                    hop.from_column,
+                    hop.transform.as_str(),
+                    hop.to_table.display_fqn(),
+                    hop.to_column
+                );
+            }
         }
     }
 }
@@ -1907,6 +2063,292 @@ fn cmd_test(root: &Path, flags: &[String]) {
         selected.len() - failures,
         failures
     );
+    if failures > 0 {
+        process::exit(1);
+    }
+}
+
+fn first_physical_table_fqn(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with('[') {
+        if let Ok(JsonValue::Array(items)) = parse_json(trimmed) {
+            for item in items {
+                let tbl = item
+                    .get("table_fqn")
+                    .or_else(|| item.get("table_ref"))
+                    .and_then(JsonValue::as_str);
+                if let Some(t) = tbl.map(str::trim).filter(|s| !s.is_empty()) {
+                    return Some(t.to_string());
+                }
+            }
+        }
+        return None;
+    }
+    for entry in trimmed.split(',') {
+        let entry = entry.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        let mut parts = entry.splitn(3, ':');
+        let _tier = parts.next();
+        let _kind = parts.next();
+        let fqn = parts.next().unwrap_or(entry).trim();
+        if !fqn.is_empty() {
+            return Some(fqn.to_string());
+        }
+    }
+    None
+}
+
+fn cmd_audit(root: &Path, flags: &[String]) {
+    let project = match load_project(root) {
+        Ok(p) => p,
+        Err(errs) => {
+            for e in errs {
+                eprintln!("{e}");
+            }
+            process::exit(1);
+        }
+    };
+
+    let mut model_filter: Option<String> = None;
+    let mut env_name = project.config.default_env.clone();
+    let mut state_path: Option<String> = None;
+    let mut render_only = false;
+    let mut dry_run = false;
+    let mut json_output = false;
+    let mut doris = DorisCliOpts::default();
+
+    let mut i = 0;
+    while i < flags.len() {
+        let flag = flags[i].as_str();
+        if let Some(consumed) = doris.try_consume(flag, &flags[i..]) {
+            i += consumed;
+            continue;
+        }
+        match flag {
+            "--model" => {
+                if let Some(v) = flags.get(i + 1) {
+                    model_filter = Some(v.clone());
+                    i += 2;
+                } else {
+                    eprintln!("error: `--model` requires a value");
+                    process::exit(2);
+                }
+            }
+            "--env" => {
+                if let Some(v) = flags.get(i + 1) {
+                    env_name = v.clone();
+                    i += 2;
+                } else {
+                    eprintln!("error: `--env` requires a value");
+                    process::exit(2);
+                }
+            }
+            "--state" => {
+                if let Some(v) = flags.get(i + 1) {
+                    state_path = Some(v.clone());
+                    i += 2;
+                } else {
+                    eprintln!("error: `--state` requires a value");
+                    process::exit(2);
+                }
+            }
+            "--render-only" => {
+                render_only = true;
+                i += 1;
+            }
+            "--dry-run" => {
+                dry_run = true;
+                i += 1;
+            }
+            "--json" => {
+                json_output = true;
+                i += 1;
+            }
+            other => {
+                eprintln!("error: unknown flag `{other}`");
+                process::exit(2);
+            }
+        }
+    }
+
+    if !render_only && !dry_run && doris.host.is_none() {
+        eprintln!("error: `audit` requires `--render-only`, `--dry-run`, or `--doris-host <host>`");
+        process::exit(2);
+    }
+
+    let ctx = MacroContext::default_for_env(&env_name, "");
+    let plan = build_dry_run_plan(&project, &env_name, &ctx).unwrap_or_else(|errs| {
+        for e in errs {
+            eprintln!("plan error: {e}");
+        }
+        process::exit(1);
+    });
+
+    let mut state_target_by_model: BTreeMap<String, String> = BTreeMap::new();
+    if let Some(db_path) = state_path {
+        let store = open_state_store(&db_path).unwrap_or_else(|e| {
+            eprintln!("state error: {e}");
+            process::exit(1);
+        });
+        if let Ok(bindings) = store.get_environment_bindings(&env_name) {
+            for b in bindings {
+                if let Ok(Some(snap)) = store.get_snapshot(&b.snapshot_id) {
+                    if let Some(fqn) = first_physical_table_fqn(&snap.physical_targets_json) {
+                        state_target_by_model.insert(b.model_name, fqn);
+                    }
+                }
+            }
+        }
+    }
+
+    let planned_target_by_model: BTreeMap<&str, &str> = plan
+        .models
+        .iter()
+        .filter_map(|pm| {
+            pm.physical_targets
+                .first()
+                .map(|pt| (pm.name.as_str(), pt.table_fqn.as_str()))
+        })
+        .collect();
+
+    let needle_lc = model_filter.as_deref().map(str::to_ascii_lowercase);
+    let audits: Vec<(&str, &str, &str)> = plan
+        .steps
+        .iter()
+        .filter_map(|step| match step {
+            PlanStep::RunAudit {
+                step_id,
+                model,
+                audit_expr,
+                ..
+            } => {
+                if let Some(ref needle) = needle_lc {
+                    let m_lc = model.to_ascii_lowercase();
+                    if m_lc != *needle && !m_lc.ends_with(&format!(".{needle}")) {
+                        return None;
+                    }
+                }
+                Some((step_id.as_str(), model.as_str(), audit_expr.as_str()))
+            }
+            _ => None,
+        })
+        .collect();
+
+    if audits.is_empty() {
+        if json_output {
+            println!("[]");
+        } else {
+            println!("No matching audits found in plan for `{env_name}`.");
+        }
+        return;
+    }
+
+    if render_only {
+        let mut json_rows = Vec::with_capacity(audits.len());
+        for (_, model, audit_expr) in &audits {
+            let target_table = state_target_by_model
+                .get(*model)
+                .map(String::as_str)
+                .or_else(|| planned_target_by_model.get(model).copied())
+                .unwrap_or(*model);
+            let sql =
+                compile_audit_sql(target_table, audit_expr, &project.audits).unwrap_or_else(|e| {
+                    eprintln!("audit compile error (`{model}` / `{audit_expr}`): {e}");
+                    process::exit(1);
+                });
+            if json_output {
+                let mut obj = BTreeMap::new();
+                obj.insert("model".to_string(), JsonValue::String((*model).to_string()));
+                obj.insert(
+                    "target_table".to_string(),
+                    JsonValue::String(target_table.to_string()),
+                );
+                obj.insert(
+                    "audit".to_string(),
+                    JsonValue::String((*audit_expr).to_string()),
+                );
+                obj.insert("sql".to_string(), JsonValue::String(sql));
+                obj.insert(
+                    "status".to_string(),
+                    JsonValue::String("rendered".to_string()),
+                );
+                json_rows.push(JsonValue::Object(obj));
+            } else {
+                println!("-- AUDIT: {model} :: {audit_expr} (target: {target_table})\n{sql}\n");
+            }
+        }
+        if json_output {
+            println!("{}", JsonValue::Array(json_rows).to_json_string());
+        }
+        return;
+    }
+
+    let mut exec = open_executor(dry_run, &doris);
+    let mut failures = 0usize;
+    let mut json_rows = Vec::with_capacity(audits.len());
+    for (step_id, model, audit_expr) in &audits {
+        let target_table = state_target_by_model
+            .get(*model)
+            .map(String::as_str)
+            .or_else(|| planned_target_by_model.get(model).copied())
+            .unwrap_or(*model);
+        let comment = query_attribution_comment(&plan.plan_id, model, step_id, None);
+        let outcome = run_audit(
+            exec.as_mut(),
+            target_table,
+            audit_expr,
+            &project.audits,
+            &comment,
+        )
+        .unwrap_or_else(|e| {
+            eprintln!("audit execution error (`{model}` / `{audit_expr}`): {e}");
+            process::exit(1);
+        });
+        if !outcome.passed {
+            failures += 1;
+        }
+        if json_output {
+            let mut obj = BTreeMap::new();
+            obj.insert("model".to_string(), JsonValue::String((*model).to_string()));
+            obj.insert(
+                "target_table".to_string(),
+                JsonValue::String(target_table.to_string()),
+            );
+            obj.insert(
+                "audit".to_string(),
+                JsonValue::String((*audit_expr).to_string()),
+            );
+            obj.insert("sql".to_string(), JsonValue::String(outcome.sql));
+            obj.insert("passed".to_string(), JsonValue::Bool(outcome.passed));
+            obj.insert(
+                "failing_rows".to_string(),
+                JsonValue::Int(i64::try_from(outcome.failing_rows).unwrap_or(i64::MAX)),
+            );
+            json_rows.push(JsonValue::Object(obj));
+        } else if outcome.passed {
+            println!("PASS {model} :: {audit_expr} (target: {target_table})");
+        } else {
+            eprintln!(
+                "FAIL {model} :: {audit_expr} (target: {target_table}): {} violating row(s)",
+                outcome.failing_rows
+            );
+        }
+    }
+    if json_output {
+        println!("{}", JsonValue::Array(json_rows).to_json_string());
+    } else {
+        println!(
+            "{} audit(s) run: {} passed, {} failed",
+            audits.len(),
+            audits.len() - failures,
+            failures
+        );
+    }
     if failures > 0 {
         process::exit(1);
     }

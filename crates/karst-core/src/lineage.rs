@@ -181,6 +181,44 @@ pub fn trace_column_lineage(
     hops
 }
 
+/// Trace column-level impact forward from `(table, column)` through all downstream models.
+#[must_use]
+pub fn trace_downstream_column_lineage(
+    lineage: &ProjectLineage,
+    table: &CanonicalTableRef,
+    column: &str,
+) -> Vec<LineageHop> {
+    let mut hops = Vec::new();
+    let mut visited: BTreeSet<(CanonicalTableRef, String)> = BTreeSet::new();
+    let mut queue: VecDeque<(CanonicalTableRef, String)> = VecDeque::new();
+    queue.push_back((table.clone(), column.to_ascii_lowercase()));
+
+    while let Some((cur_table, cur_col)) = queue.pop_front() {
+        if !visited.insert((cur_table.clone(), cur_col.clone())) {
+            continue;
+        }
+        for (target_table, model_lin) in &lineage.models {
+            for col_info in &model_lin.columns {
+                for origin in &col_info.origins {
+                    if origin.table == cur_table && origin.column.eq_ignore_ascii_case(&cur_col) {
+                        hops.push(LineageHop {
+                            from_table: cur_table.clone(),
+                            from_column: origin.column.clone(),
+                            to_table: target_table.clone(),
+                            to_column: col_info.name.clone(),
+                            transform: col_info.transform,
+                            data_type: col_info.data_type.clone(),
+                        });
+                        queue.push_back((target_table.clone(), col_info.name.to_ascii_lowercase()));
+                    }
+                }
+            }
+        }
+    }
+
+    hops
+}
+
 /// Validate every bound output column's inferred `DataType` against its target `StorageTarget`.
 #[must_use]
 pub fn validate_bound_output_types(

@@ -9,8 +9,10 @@ use karst_core::{
     build_dag, build_project_lineage, expand_query, load_project, validate_project, LoadedModel,
     LoadedProject, MacroContext, ProjectLineage,
 };
-use karst_semantics::CanonicalTableRef;
+use karst_semantics::{extract_file_dependencies, CanonicalTableRef};
 use karst_syntax::ast::{FileItem, MacroDef, ModelKind, Query, Statement};
+use karst_syntax::lexer::tokenize;
+use karst_syntax::token::TokenKind;
 use karst_syntax::{format_sql, parse_file, Severity, Span};
 
 use crate::protocol::{
@@ -371,6 +373,163 @@ pub fn goto_definition(
         &matched.source,
         matched.def.header.name.span,
     ))
+}
+
+fn canonical_uri_key(uri: &str) -> String {
+    uri_to_path(uri).map_or_else(|| uri.to_string(), |p| path_to_uri(&p))
+}
+
+fn collect_dir_sql_files(dir: &Path, out: &mut BTreeMap<String, String>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    paths.sort();
+    for path in paths {
+        if path.is_dir() {
+            collect_dir_sql_files(&path, out);
+        } else if path.extension().is_some_and(|e| e == "sql") {
+            if let Ok(src) = fs::read_to_string(&path) {
+                out.insert(path_to_uri(&path), src);
+            }
+        }
+    }
+}
+
+fn collect_workspace_sql_files(
+    uri: &str,
+    source: &str,
+    workspace_root: Option<&Path>,
+    open_docs: &BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
+    let mut files = BTreeMap::new();
+    if let Some(root) = resolve_project_root(uri, workspace_root) {
+        if let Ok(project) = load_project(&root) {
+            for rel in [
+                &project.config.models_dir,
+                &project.config.macros_dir,
+                &project.config.audits_dir,
+            ] {
+                collect_dir_sql_files(&root.join(rel), &mut files);
+            }
+        }
+    }
+    for (open_uri, open_src) in open_docs {
+        files.insert(canonical_uri_key(open_uri), open_src.clone());
+    }
+    files.insert(canonical_uri_key(uri), source.to_string());
+    files
+}
+
+/// Find workspace-wide references to a macro (`@name` or `MACRO name`) or a model (`TableRef`).
+#[must_use]
+pub fn find_references(
+    uri: &str,
+    source: &str,
+    line: u32,
+    character: u32,
+    include_declaration: bool,
+    workspace_root: Option<&Path>,
+    open_docs: &BTreeMap<String, String>,
+) -> Vec<JsonValue> {
+    let word = extract_word_at(source, line, character);
+    if word.is_empty() {
+        return Vec::new();
+    }
+
+    let mut macro_target: Option<String> = word.strip_prefix('@').map(str::to_string);
+    if macro_target.is_none() {
+        let offset = lsp_pos_to_offset(source, line, character);
+        for item in parse_file(source).value {
+            if let FileItem::Macro(def) = item {
+                let start = def.name.span.start as usize;
+                let end = def.name.span.end as usize;
+                if (offset >= start && offset <= end) || def.name.value.eq_ignore_ascii_case(&word)
+                {
+                    macro_target = Some(def.name.value);
+                    break;
+                }
+            }
+        }
+    }
+
+    let files = collect_workspace_sql_files(uri, source, workspace_root, open_docs);
+    let mut seen: BTreeSet<(String, u32, u32)> = BTreeSet::new();
+    let mut out = Vec::new();
+
+    if let Some(macro_name) = macro_target {
+        for (file_uri, file_src) in &files {
+            if include_declaration {
+                for item in parse_file(file_src).value {
+                    if let FileItem::Macro(def) = item {
+                        if def.name.value.eq_ignore_ascii_case(&macro_name)
+                            && seen.insert((
+                                file_uri.clone(),
+                                def.name.span.start,
+                                def.name.span.end,
+                            ))
+                        {
+                            out.push(location_json(file_uri, file_src, def.name.span));
+                        }
+                    }
+                }
+            }
+            for tok in tokenize(file_src).tokens {
+                if let TokenKind::MacroIdent(name) = tok.kind {
+                    if name.eq_ignore_ascii_case(&macro_name)
+                        && seen.insert((file_uri.clone(), tok.span.start, tok.span.end))
+                    {
+                        out.push(location_json(file_uri, file_src, tok.span));
+                    }
+                }
+            }
+        }
+        return out;
+    }
+
+    let Some(root) = resolve_project_root(uri, workspace_root) else {
+        return out;
+    };
+    let Some(project) = load_project_with_overrides(&root, open_docs) else {
+        return out;
+    };
+    let Some(target) = match_project_model(&project, &word) else {
+        return out;
+    };
+
+    let def_ml = project.config.default_metalake.as_deref();
+    let def_cat = project.config.default_catalog.as_deref();
+    let def_sch = project.config.default_schema.as_deref();
+
+    for (file_uri, file_src) in &files {
+        let parsed = parse_file(file_src);
+        if include_declaration {
+            for item in &parsed.value {
+                if let FileItem::Model(m) = item {
+                    if CanonicalTableRef::resolve(&m.header.name, def_ml, def_cat, def_sch).as_ref()
+                        == Some(&target.canonical_name)
+                        && seen.insert((
+                            file_uri.clone(),
+                            m.header.name.span.start,
+                            m.header.name.span.end,
+                        ))
+                    {
+                        out.push(location_json(file_uri, file_src, m.header.name.span));
+                    }
+                }
+            }
+        }
+        for tref in extract_file_dependencies(&parsed.value) {
+            if CanonicalTableRef::resolve(&tref, def_ml, def_cat, def_sch).as_ref()
+                == Some(&target.canonical_name)
+                && seen.insert((file_uri.clone(), tref.span.start, tref.span.end))
+            {
+                out.push(location_json(file_uri, file_src, tref.span));
+            }
+        }
+    }
+
+    out
 }
 
 #[must_use]

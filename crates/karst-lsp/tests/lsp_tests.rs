@@ -281,3 +281,91 @@ SELECT id, rev FROM deduped;
         "missing CTE child symbol: {child_names:?}"
     );
 }
+
+#[test]
+fn lsp_references_finds_macro_and_model_usages_across_project() {
+    let root = fs::canonicalize(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/lakehouse"),
+    )
+    .unwrap();
+    let root_uri = path_to_uri(&root);
+
+    let silver_path = root.join("models/silver_orders.sql");
+    let silver_uri = path_to_uri(&silver_path);
+    let silver_src = fs::read_to_string(&silver_path).unwrap();
+
+    let math_path = root.join("macros/math.sql");
+    let math_uri = path_to_uri(&math_path);
+    let math_src = fs::read_to_string(&math_path).unwrap();
+
+    let mut srv = LspServer::new();
+    let init_out = srv.handle_message(&format!(
+        r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"rootUri":"{root_uri}","capabilities":{{}}}}}}"#
+    ));
+    let init_json = parse_json(&init_out[0]).unwrap();
+    assert_eq!(
+        init_json
+            .get("result")
+            .and_then(|r| r.get("capabilities"))
+            .and_then(|c| c.get("referencesProvider"))
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+
+    srv.handle_message(&format!(
+        r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"{silver_uri}","languageId":"sql","version":1,"text":{}}}}}}}"#,
+        JsonValue::String(silver_src).to_json_string()
+    ));
+    srv.handle_message(&format!(
+        r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"{math_uri}","languageId":"sql","version":1,"text":{}}}}}}}"#,
+        JsonValue::String(math_src).to_json_string()
+    ));
+
+    // 1. Macro references from `MACRO safe_div` declaration (line 1, col 8) including declaration
+    let macro_refs_out = srv.handle_message(&format!(
+        r#"{{"jsonrpc":"2.0","id":20,"method":"textDocument/references","params":{{"textDocument":{{"uri":"{math_uri}"}},"position":{{"line":1,"character":8}},"context":{{"includeDeclaration":true}}}}}}"#
+    ));
+    let macro_refs_json = parse_json(&macro_refs_out[0]).unwrap();
+    let macro_uris: Vec<&str> = macro_refs_json
+        .get("result")
+        .and_then(JsonValue::as_array)
+        .expect("macro references array")
+        .iter()
+        .filter_map(|loc| loc.get("uri").and_then(JsonValue::as_str))
+        .collect();
+    assert!(
+        macro_uris.iter().any(|u| u.ends_with("macros/math.sql")),
+        "missing macro declaration URI in {macro_uris:?}"
+    );
+    assert!(
+        macro_uris
+            .iter()
+            .any(|u| u.ends_with("models/silver_orders.sql")),
+        "missing macro call site URI in {macro_uris:?}"
+    );
+
+    // 2. Model references from `name lakehouse.silver.orders` (line 2, col 10) excluding declaration
+    let model_refs_out = srv.handle_message(&format!(
+        r#"{{"jsonrpc":"2.0","id":21,"method":"textDocument/references","params":{{"textDocument":{{"uri":"{silver_uri}"}},"position":{{"line":2,"character":10}},"context":{{"includeDeclaration":false}}}}}}"#
+    ));
+    let model_refs_json = parse_json(&model_refs_out[0]).unwrap();
+    let model_uris: Vec<&str> = model_refs_json
+        .get("result")
+        .and_then(JsonValue::as_array)
+        .expect("model references array")
+        .iter()
+        .filter_map(|loc| loc.get("uri").and_then(JsonValue::as_str))
+        .collect();
+    assert!(
+        model_uris
+            .iter()
+            .any(|u| u.ends_with("models/gold_orders_mv.sql")),
+        "missing gold MV consumer URI in {model_uris:?}"
+    );
+    assert!(
+        !model_uris
+            .iter()
+            .any(|u| u.ends_with("models/silver_orders.sql")),
+        "declaration should be excluded when includeDeclaration=false: {model_uris:?}"
+    );
+}

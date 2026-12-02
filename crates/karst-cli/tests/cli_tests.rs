@@ -1346,3 +1346,165 @@ SELECT order_id, avg_item_price FROM cleaned;
         "expected CTE `cleaned` child symbol in {syms:?}"
     );
 }
+
+#[test]
+fn cli_downstream_lineage_standalone_audit_and_lsp_references() {
+    let lh = fs::canonicalize(lakehouse_dir()).expect("canonical lakehouse path");
+    let lh_str = lh.to_str().unwrap();
+
+    // 1. Downstream column lineage JSON from bronze catalog source
+    let out = run_karst(&[
+        "lineage",
+        lh_str,
+        "lakehouse.bronze.orders_raw.net_revenue",
+        "--downstream",
+        "--json",
+    ]);
+    assert!(
+        out.status.success(),
+        "lineage --downstream --json stderr: {}",
+        stderr_str(&out)
+    );
+    let lin_json = parse_json(&stdout_str(&out)).expect("lineage JSON");
+    let downstream = lin_json
+        .get("downstream")
+        .and_then(JsonValue::as_array)
+        .expect("downstream array");
+    assert!(
+        downstream.iter().any(|h| {
+            h.get("to_table").and_then(JsonValue::as_str) == Some("prod_ml.lakehouse.silver.orders")
+                && h.get("to_column").and_then(JsonValue::as_str) == Some("avg_item_price")
+        }),
+        "missing silver.orders hop: {downstream:?}"
+    );
+    assert!(
+        downstream.iter().any(|h| {
+            h.get("to_table").and_then(JsonValue::as_str)
+                == Some("prod_ml.internal.gold.orders_daily_mv")
+                && h.get("to_column").and_then(JsonValue::as_str) == Some("total_avg_price")
+        }),
+        "missing orders_daily_mv hop: {downstream:?}"
+    );
+
+    // 2. Standalone `karst audit --render-only --json` and `--dry-run --json`
+    let out = run_karst(&[
+        "audit",
+        lh_str,
+        "--model",
+        "silver.orders",
+        "--render-only",
+        "--json",
+    ]);
+    assert!(
+        out.status.success(),
+        "audit --render-only stderr: {}",
+        stderr_str(&out)
+    );
+    let render_json = parse_json(&stdout_str(&out)).expect("audit render JSON");
+    let rendered = render_json.as_array().expect("audit render array");
+    assert!(
+        rendered.iter().any(|r| {
+            r.get("audit").and_then(JsonValue::as_str) == Some("not_null(order_id)")
+                && r.get("sql")
+                    .and_then(JsonValue::as_str)
+                    .is_some_and(|s| s.contains("SELECT"))
+        }),
+        "missing not_null audit render: {rendered:?}"
+    );
+    assert!(
+        rendered.iter().any(|r| {
+            r.get("audit").and_then(JsonValue::as_str) == Some("unique_values(order_id)")
+                && r.get("sql")
+                    .and_then(JsonValue::as_str)
+                    .is_some_and(|s| s.contains("SELECT"))
+        }),
+        "missing unique_values audit render: {rendered:?}"
+    );
+
+    let out = run_karst(&[
+        "audit",
+        lh_str,
+        "--model",
+        "silver.orders",
+        "--dry-run",
+        "--json",
+    ]);
+    assert!(
+        out.status.success(),
+        "audit --dry-run stderr: {}",
+        stderr_str(&out)
+    );
+    let dry_json = parse_json(&stdout_str(&out)).expect("audit dry-run JSON");
+    let dry_rows = dry_json.as_array().expect("audit dry-run array");
+    assert!(!dry_rows.is_empty());
+    assert!(
+        dry_rows
+            .iter()
+            .all(|r| r.get("passed").and_then(JsonValue::as_bool) == Some(true)),
+        "expected all audits passed in dry-run: {dry_rows:?}"
+    );
+
+    // 3. `karst lsp` `textDocument/references` over stdio finds gold consumer
+    let root_uri = format!("file://{}", lh.display());
+    let silver_path = lh.join("models/silver_orders.sql");
+    let silver_uri = format!("file://{}", silver_path.display());
+    let silver_src = fs::read_to_string(&silver_path).unwrap();
+
+    let mut child = Command::new(karst_bin())
+        .arg("lsp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn karst lsp");
+
+    {
+        let mut stdin = child.stdin.take().expect("piped stdin");
+        let stream = [
+            frame_lsp(&format!(
+                r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"rootUri":"{root_uri}","capabilities":{{}}}}}}"#
+            )),
+            frame_lsp(r#"{"jsonrpc":"2.0","method":"initialized","params":{}}"#),
+            frame_lsp(&format!(
+                r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"{silver_uri}","languageId":"sql","version":1,"text":{}}}}}}}"#,
+                JsonValue::String(silver_src).to_json_string()
+            )),
+            frame_lsp(&format!(
+                r#"{{"jsonrpc":"2.0","id":2,"method":"textDocument/references","params":{{"textDocument":{{"uri":"{silver_uri}"}},"position":{{"line":2,"character":10}},"context":{{"includeDeclaration":false}}}}}}"#
+            )),
+            frame_lsp(r#"{"jsonrpc":"2.0","id":3,"method":"shutdown","params":null}"#),
+            frame_lsp(r#"{"jsonrpc":"2.0","method":"exit","params":null}"#),
+        ]
+        .concat();
+        stdin.write_all(stream.as_bytes()).expect("write lsp stdin");
+        stdin.flush().expect("flush lsp stdin");
+    }
+
+    let lsp_out = child.wait_with_output().expect("wait karst lsp");
+    assert!(
+        lsp_out.status.success(),
+        "karst lsp stderr: {}",
+        stderr_str(&lsp_out)
+    );
+    let mut reader = std::io::BufReader::new(std::io::Cursor::new(lsp_out.stdout));
+    let mut msgs = Vec::new();
+    while let Some(raw) = read_lsp_message(&mut reader).expect("read lsp msg") {
+        msgs.push(parse_json(&raw).expect("parse lsp json"));
+    }
+    let refs_resp = msgs
+        .iter()
+        .find(|m| m.get("id").and_then(JsonValue::as_i64) == Some(2))
+        .expect("references response id=2");
+    let locs = refs_resp
+        .get("result")
+        .and_then(JsonValue::as_array)
+        .expect("references array");
+    assert!(
+        locs.iter().any(|l| {
+            l.get("uri")
+                .and_then(JsonValue::as_str)
+                .is_some_and(|u| u.ends_with("models/gold_orders_mv.sql"))
+        }),
+        "expected gold_orders_mv.sql reference in {locs:?}"
+    );
+}

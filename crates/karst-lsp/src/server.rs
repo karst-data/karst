@@ -7,7 +7,8 @@ use std::path::PathBuf;
 use karst_catalog_gravitino::{parse_json, JsonValue};
 
 use crate::analysis::{
-    complete_at, compute_diagnostics, document_symbols, format_document, goto_definition, hover_at,
+    complete_at, compute_diagnostics, document_symbols, find_references, format_document,
+    goto_definition, hover_at,
 };
 use crate::protocol::{
     json_arr, json_bool, json_int, json_obj, json_str, jsonrpc_error, jsonrpc_notification,
@@ -78,6 +79,7 @@ impl LspServer {
                     ("textDocumentSync", json_int(1)),
                     ("hoverProvider", json_bool(true)),
                     ("definitionProvider", json_bool(true)),
+                    ("referencesProvider", json_bool(true)),
                     ("documentFormattingProvider", json_bool(true)),
                     ("documentSymbolProvider", json_bool(true)),
                     (
@@ -249,6 +251,35 @@ impl LspServer {
                     })
                     .unwrap_or(JsonValue::Null);
                 vec![jsonrpc_response(req_id, result)]
+            }
+            "textDocument/references" => {
+                let Some(req_id) = id else {
+                    return Vec::new();
+                };
+                let Some((uri, line, character)) = extract_text_pos(params) else {
+                    return vec![jsonrpc_response(req_id, json_arr(Vec::new()))];
+                };
+                let include_decl = params
+                    .and_then(|p| p.get("context"))
+                    .and_then(|c| c.get("includeDeclaration"))
+                    .and_then(JsonValue::as_bool)
+                    .unwrap_or(true);
+                let locs = self
+                    .open_docs
+                    .get(&uri)
+                    .map(|src| {
+                        find_references(
+                            &uri,
+                            src,
+                            line,
+                            character,
+                            include_decl,
+                            self.workspace_root.as_deref(),
+                            &self.open_docs,
+                        )
+                    })
+                    .unwrap_or_default();
+                vec![jsonrpc_response(req_id, json_arr(locs))]
             }
             "textDocument/completion" => {
                 let Some(req_id) = id else {
