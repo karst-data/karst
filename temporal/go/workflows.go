@@ -30,6 +30,7 @@ type TemporalStepRequest struct {
 	StartTS          *string `json:"start_ts,omitempty"`
 	EndTS            *string `json:"end_ts,omitempty"`
 	SnapshotID       *string `json:"snapshot_id,omitempty"`
+	PlanJSON         *string `json:"plan_json,omitempty"`
 }
 
 // EnvApplyInput configures a single-writer environment apply workflow.

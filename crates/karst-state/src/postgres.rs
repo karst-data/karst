@@ -130,7 +130,15 @@ impl StateStore for PostgresStateStore {
         let sql = format!(
             "INSERT INTO snapshots (snapshot_id, model_name, data_hash, physical_hash, meta_hash, storage_kind, physical_targets_json, schema_json, upstream_ids_json, created_at) \
              VALUES ({}, {}, {}, {}, {}, {}, {}, {}, {}, {}) \
-             ON CONFLICT (snapshot_id) DO NOTHING",
+             ON CONFLICT (snapshot_id) DO UPDATE SET \
+               model_name = CASE WHEN EXCLUDED.model_name != '' THEN EXCLUDED.model_name ELSE snapshots.model_name END, \
+               data_hash = CASE WHEN EXCLUDED.data_hash != '' THEN EXCLUDED.data_hash ELSE snapshots.data_hash END, \
+               physical_hash = CASE WHEN EXCLUDED.physical_hash != '' THEN EXCLUDED.physical_hash ELSE snapshots.physical_hash END, \
+               meta_hash = CASE WHEN EXCLUDED.meta_hash != '' THEN EXCLUDED.meta_hash ELSE snapshots.meta_hash END, \
+               storage_kind = CASE WHEN EXCLUDED.storage_kind != '' THEN EXCLUDED.storage_kind ELSE snapshots.storage_kind END, \
+               physical_targets_json = CASE WHEN EXCLUDED.physical_targets_json != '' THEN EXCLUDED.physical_targets_json ELSE snapshots.physical_targets_json END, \
+               schema_json = CASE WHEN EXCLUDED.schema_json != '' THEN EXCLUDED.schema_json ELSE snapshots.schema_json END, \
+               upstream_ids_json = CASE WHEN EXCLUDED.upstream_ids_json != '' THEN EXCLUDED.upstream_ids_json ELSE snapshots.upstream_ids_json END",
             pg_quote_str(&snap.snapshot_id),
             pg_quote_str(&snap.model_name),
             pg_quote_str(&snap.data_hash),

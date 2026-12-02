@@ -436,3 +436,42 @@ fn list_environments_plan_history_and_expire_environment_for_gc() {
         .collect();
     assert!(after.contains(&"s_b1".to_string()));
 }
+
+#[test]
+fn put_snapshot_enriches_stub_without_breaking_interval_fks() {
+    let store = SqliteStateStore::open_in_memory().unwrap();
+    let stub = SnapshotRecord {
+        snapshot_id: "snap_stub".to_string(),
+        model_name: "lakehouse.silver.orders".to_string(),
+        data_hash: String::new(),
+        physical_hash: String::new(),
+        meta_hash: String::new(),
+        storage_kind: "iceberg".to_string(),
+        physical_targets_json: String::new(),
+        schema_json: String::new(),
+        upstream_ids_json: String::new(),
+        created_at: 100,
+    };
+    store.put_snapshot(&stub).unwrap();
+
+    let iv = TimeInterval::new(1000, 2000).unwrap();
+    store
+        .record_intervals("snap_stub", "primary", &[iv], "plan_1", 101)
+        .unwrap();
+
+    // Upsert full snapshot in place (empty fields preserve existing; non-empty enrich)
+    let full = make_snapshot("snap_stub", "lakehouse.silver.orders", 200);
+    store.put_snapshot(&full).unwrap();
+
+    let got = store.get_snapshot("snap_stub").unwrap().unwrap();
+    assert_eq!(got.data_hash, "d_snap_stub");
+    assert_eq!(got.schema_json, "id|BIGINT|false");
+    assert_eq!(got.created_at, 100);
+    assert_eq!(
+        store
+            .get_intervals("snap_stub", "primary")
+            .unwrap()
+            .ranges(),
+        &[iv]
+    );
+}

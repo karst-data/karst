@@ -2315,6 +2315,7 @@ fn cmd_gc(flags: &[String]) {
         start_ts: None,
         end_ts: None,
         snapshot_id: None,
+        plan_json: None,
     };
 
     let mut exec = open_executor(dry_run, &doris);

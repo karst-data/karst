@@ -137,3 +137,68 @@ func CancelStepActivity(ctx context.Context, connectionID uint32, dryRun bool) e
 	}
 	return nil
 }
+
+// ExportStepsInput configures dynamic plan compilation via `karst export-steps` inside a Temporal activity.
+type ExportStepsInput struct {
+	ProjectDir string `json:"project_dir"`
+	Env        string `json:"env,omitempty"`
+	StatePath  string `json:"state_path,omitempty"`
+	WorkflowID string `json:"workflow_id,omitempty"`
+	Select     string `json:"select,omitempty"`
+	StartTS    string `json:"start_ts,omitempty"`
+	EndTS      string `json:"end_ts,omitempty"`
+	LiveDDLDir string `json:"live_ddl_dir,omitempty"`
+	Restate    bool   `json:"restate,omitempty"`
+	TaskQueue  string `json:"task_queue,omitempty"`
+}
+
+// ExportStepsActivity runs `karst export-steps` and unmarshals the resulting DAG step payloads.
+func ExportStepsActivity(ctx context.Context, input ExportStepsInput) ([]TemporalStepRequest, error) {
+	karstBin := os.Getenv("KARST_BIN")
+	if karstBin == "" {
+		karstBin = "karst"
+	}
+
+	args := []string{"export-steps", input.ProjectDir}
+	if input.Env != "" {
+		args = append(args, "--env", input.Env)
+	}
+	if input.StatePath != "" {
+		args = append(args, "--state", input.StatePath)
+	}
+	if input.WorkflowID != "" {
+		args = append(args, "--workflow-id", input.WorkflowID)
+	}
+	if input.Select != "" {
+		args = append(args, "--select", input.Select)
+	}
+	if input.StartTS != "" {
+		args = append(args, "--start", input.StartTS)
+	}
+	if input.EndTS != "" {
+		args = append(args, "--end", input.EndTS)
+	}
+	if input.LiveDDLDir != "" {
+		args = append(args, "--live-ddl-dir", input.LiveDDLDir)
+	}
+	if input.Restate {
+		args = append(args, "--restate")
+	}
+	if input.TaskQueue != "" {
+		args = append(args, "--task-queue", input.TaskQueue)
+	}
+
+	cmd := exec.CommandContext(ctx, karstBin, args...)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return nil, fmt.Errorf("karst export-steps failed (%w): %s", err, stderr.String())
+	}
+
+	var steps []TemporalStepRequest
+	if err := json.Unmarshal(stdout.Bytes(), &steps); err != nil {
+		return nil, fmt.Errorf("decode export-steps JSON: %w", err)
+	}
+	return steps, nil
+}

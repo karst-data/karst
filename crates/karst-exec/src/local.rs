@@ -1040,7 +1040,7 @@ pub fn rollback_environment(
     })
 }
 
-fn derive_virtual_view_name_from_fqn(env: &str, model_fqn: &str) -> String {
+pub(crate) fn derive_virtual_view_name_from_fqn(env: &str, model_fqn: &str) -> String {
     let parts: Vec<&str> = model_fqn.split('.').collect();
     match parts.as_slice() {
         [_, cat, sch, tbl] | [cat, sch, tbl] => format!("{cat}.{env}_{sch}.{tbl}"),

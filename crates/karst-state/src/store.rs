@@ -183,9 +183,18 @@ impl SqliteStateStore {
 impl StateStore for SqliteStateStore {
     fn put_snapshot(&self, snap: &SnapshotRecord) -> Result<(), StateError> {
         let mut stmt = self.conn.prepare(
-            "INSERT OR IGNORE INTO snapshots \
+            "INSERT INTO snapshots \
              (snapshot_id, model_name, data_hash, physical_hash, meta_hash, storage_kind, physical_targets_json, schema_json, upstream_ids_json, created_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) \
+             ON CONFLICT(snapshot_id) DO UPDATE SET \
+               model_name = CASE WHEN excluded.model_name != '' THEN excluded.model_name ELSE snapshots.model_name END, \
+               data_hash = CASE WHEN excluded.data_hash != '' THEN excluded.data_hash ELSE snapshots.data_hash END, \
+               physical_hash = CASE WHEN excluded.physical_hash != '' THEN excluded.physical_hash ELSE snapshots.physical_hash END, \
+               meta_hash = CASE WHEN excluded.meta_hash != '' THEN excluded.meta_hash ELSE snapshots.meta_hash END, \
+               storage_kind = CASE WHEN excluded.storage_kind != '' THEN excluded.storage_kind ELSE snapshots.storage_kind END, \
+               physical_targets_json = CASE WHEN excluded.physical_targets_json != '' THEN excluded.physical_targets_json ELSE snapshots.physical_targets_json END, \
+               schema_json = CASE WHEN excluded.schema_json != '' THEN excluded.schema_json ELSE snapshots.schema_json END, \
+               upstream_ids_json = CASE WHEN excluded.upstream_ids_json != '' THEN excluded.upstream_ids_json ELSE snapshots.upstream_ids_json END",
         )?;
         stmt.bind_text(1, &snap.snapshot_id)?;
         stmt.bind_text(2, &snap.model_name)?;

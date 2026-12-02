@@ -1046,3 +1046,92 @@ FROM lakehouse.bronze.orders_raw;
     assert!(out.status.success(), "apply stderr: {}", stderr_str(&out));
     assert!(stdout_str(&out).contains("env_epoch=1"));
 }
+
+#[test]
+fn cli_temporal_export_steps_to_exec_step_full_workflow_promotes_state() {
+    let tmp = TempDir::new("karst_cli_e2e_temporal_full");
+    let state_db = tmp.path().join("fresh.db");
+    let db = state_db.to_str().unwrap();
+    let lh = lakehouse_dir();
+    let lh_str = lh.to_str().unwrap();
+
+    // 1. Export all Temporal steps for `prod` against a fresh state store
+    let out = run_karst(&[
+        "export-steps",
+        lh_str,
+        "--env",
+        "prod",
+        "--state",
+        db,
+        "--workflow-id",
+        "wf-cli-e2e",
+        "--cutoff",
+        "2026-10-31 00:00:00",
+    ]);
+    assert!(
+        out.status.success(),
+        "export-steps stderr: {}",
+        stderr_str(&out)
+    );
+    let raw_steps = stdout_str(&out);
+    let step_lines: Vec<String> = raw_steps
+        .lines()
+        .map(str::trim)
+        .filter(|l| l.starts_with('{'))
+        .map(|l| l.trim_end_matches(',').to_string())
+        .collect();
+    assert!(!step_lines.is_empty());
+
+    // 2. Execute every exported step via `karst exec-step --state <fresh.db> --dry-run`
+    for (idx, line) in step_lines.iter().enumerate() {
+        let step_file = tmp.path().join(format!("step_{idx}.json"));
+        fs::write(&step_file, line).unwrap();
+        let out = run_karst(&[
+            "exec-step",
+            "--payload",
+            step_file.to_str().unwrap(),
+            "--state",
+            db,
+            "--dry-run",
+        ]);
+        assert!(
+            out.status.success(),
+            "exec-step #{idx} failed: stdout={} stderr={}",
+            stdout_str(&out),
+            stderr_str(&out)
+        );
+        let resp = parse_json(&stdout_str(&out)).expect("exec-step JSON response");
+        assert_eq!(resp.get("status").and_then(JsonValue::as_str), Some("ok"));
+    }
+
+    // 3. `status` confirms epoch=1 and all 3 models promoted
+    let out = run_karst(&["status", "--state", db, "--env", "prod"]);
+    assert!(out.status.success(), "status stderr: {}", stderr_str(&out));
+    let status_txt = stdout_str(&out);
+    assert!(
+        status_txt.contains("Environment `prod` (epoch=1"),
+        "unexpected status:\n{status_txt}"
+    );
+    assert!(status_txt.contains("silver.orders"));
+    assert!(status_txt.contains("orders_daily_mv"));
+    assert!(status_txt.contains("analytics.events"));
+
+    // 4. `history` shows the applied plan
+    let out = run_karst(&["history", "--state", db, "--env", "prod"]);
+    assert!(out.status.success(), "history stderr: {}", stderr_str(&out));
+    assert!(stdout_str(&out).contains("status=applied"));
+
+    // 5. Subsequent `plan --state` classifies every model as `no_change`
+    let out = run_karst(&["plan", lh_str, "--env", "prod", "--state", db]);
+    assert!(out.status.success(), "plan stderr: {}", stderr_str(&out));
+    let plan_txt = stdout_str(&out);
+    assert!(plan_txt.contains("State Diff vs `prod`"));
+    let no_change_count = plan_txt
+        .lines()
+        .filter(|l| l.contains("=> no_change"))
+        .count();
+    assert_eq!(
+        no_change_count, 3,
+        "expected all 3 models no_change:\n{plan_txt}"
+    );
+}

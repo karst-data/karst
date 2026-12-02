@@ -8,11 +8,14 @@ use karst_catalog_gravitino::{parse_json, JsonValue};
 use karst_core::{
     render_plan_sql, ExecutionPlan, LoadedProject, PlanStep, PlannedModel, WriteSemantics,
 };
-use karst_state::{parse_utc_timestamp, StateStore, TimeInterval};
+use karst_state::{
+    parse_utc_timestamp, EnvBindingRecord, PlanRecord, SnapshotRecord, StateError, StateStore,
+    TimeInterval,
+};
 use karst_syntax::ast::AuditDef;
 
 use crate::audit::run_audit;
-use crate::local::query_attribution_comment;
+use crate::local::{derive_virtual_view_name_from_fqn, query_attribution_comment};
 
 #[must_use]
 pub fn task_queue_for_step(base_queue: &str, compute_group: Option<&str>) -> String {
@@ -48,6 +51,7 @@ pub struct TemporalStepRequest {
     pub start_ts: Option<String>,
     pub end_ts: Option<String>,
     pub snapshot_id: Option<String>,
+    pub plan_json: Option<String>,
 }
 
 impl TemporalStepRequest {
@@ -106,6 +110,9 @@ impl TemporalStepRequest {
         map.insert("start_ts".to_string(), opt_str_json(&self.start_ts));
         map.insert("end_ts".to_string(), opt_str_json(&self.end_ts));
         map.insert("snapshot_id".to_string(), opt_str_json(&self.snapshot_id));
+        if let Some(ref pj) = self.plan_json {
+            map.insert("plan_json".to_string(), JsonValue::String(pj.clone()));
+        }
         JsonValue::Object(map).to_json_string()
     }
 
@@ -145,6 +152,7 @@ impl TemporalStepRequest {
             start_ts: opt_str("start_ts"),
             end_ts: opt_str("end_ts"),
             snapshot_id: opt_str("snapshot_id"),
+            plan_json: opt_str("plan_json"),
         })
     }
 }
@@ -252,6 +260,7 @@ pub fn extract_temporal_step_requests(
                     start_ts: None,
                     end_ts: None,
                     snapshot_id: pm.map(|p| p.fingerprints.snapshot_id.clone()),
+                    plan_json: None,
                 });
             }
             PlanStep::AlterPhysicalTable {
@@ -281,6 +290,7 @@ pub fn extract_temporal_step_requests(
                     start_ts: None,
                     end_ts: None,
                     snapshot_id: pm.map(|p| p.fingerprints.snapshot_id.clone()),
+                    plan_json: None,
                 });
             }
             PlanStep::RunFullRefresh(s) => {
@@ -309,6 +319,7 @@ pub fn extract_temporal_step_requests(
                     start_ts: None,
                     end_ts: None,
                     snapshot_id: pm.map(|p| p.fingerprints.snapshot_id.clone()),
+                    plan_json: None,
                 });
             }
             PlanStep::RunIntervalBatch(s) => {
@@ -337,6 +348,7 @@ pub fn extract_temporal_step_requests(
                     start_ts: Some(s.start_ts.clone()),
                     end_ts: Some(s.end_ts.clone()),
                     snapshot_id: pm.map(|p| p.fingerprints.snapshot_id.clone()),
+                    plan_json: None,
                 });
             }
             PlanStep::OffloadHotToCold {
@@ -364,6 +376,7 @@ pub fn extract_temporal_step_requests(
                     start_ts: None,
                     end_ts: None,
                     snapshot_id: pm.map(|p| p.fingerprints.snapshot_id.clone()),
+                    plan_json: None,
                 });
             }
             PlanStep::RefreshMaterializedView {
@@ -391,6 +404,7 @@ pub fn extract_temporal_step_requests(
                     start_ts: None,
                     end_ts: None,
                     snapshot_id: pm.map(|p| p.fingerprints.snapshot_id.clone()),
+                    plan_json: None,
                 });
             }
             PlanStep::RunAudit {
@@ -421,6 +435,7 @@ pub fn extract_temporal_step_requests(
                     start_ts: None,
                     end_ts: None,
                     snapshot_id: pm.map(|p| p.fingerprints.snapshot_id.clone()),
+                    plan_json: None,
                 });
             }
             PlanStep::LoadSeed {
@@ -450,6 +465,7 @@ pub fn extract_temporal_step_requests(
                     start_ts: None,
                     end_ts: None,
                     snapshot_id: pm.map(|p| p.fingerprints.snapshot_id.clone()),
+                    plan_json: None,
                 });
             }
             PlanStep::PromoteEnvironment { env, .. } => {
@@ -469,10 +485,19 @@ pub fn extract_temporal_step_requests(
                     sql,
                     physical_table: None,
                     audit_expr: None,
-                    tier: None,
+                    tier: if plan.models.len() < project.models.len() {
+                        Some("partial".to_string())
+                    } else {
+                        None
+                    },
                     start_ts: None,
-                    end_ts: None,
+                    end_ts: if view_cutoff_ts.is_empty() {
+                        None
+                    } else {
+                        Some(view_cutoff_ts.to_string())
+                    },
                     snapshot_id: None,
+                    plan_json: Some(plan.to_json()),
                 });
             }
             PlanStep::EvictHotPartitions {
@@ -503,6 +528,7 @@ pub fn extract_temporal_step_requests(
                     start_ts: None,
                     end_ts: Some(before_ts.clone()),
                     snapshot_id: pm.map(|p| p.fingerprints.snapshot_id.clone()),
+                    plan_json: None,
                 });
             }
         }
@@ -707,6 +733,27 @@ pub fn execute_temporal_step(
     let attributed_sql = format!("{comment}\n{}", req.sql);
     match sql_exec.execute(&attributed_sql) {
         Ok(res) => {
+            if req.step_kind == "PromoteEnvironment" {
+                if let (Some(st), Some(pj)) = (state, req.plan_json.as_deref()) {
+                    if let Err(err) = promote_temporal_state(st, req, pj, now_ts) {
+                        let status = match err {
+                            StateError::EpochMismatch { .. }
+                            | StateError::WatermarkViolation(_) => "non_retryable",
+                            _ => "failed",
+                        };
+                        return TemporalStepResponse {
+                            step_id: req.step_id.clone(),
+                            status: status.to_string(),
+                            rows_affected: res.affected_rows,
+                            connection_id: res.connection_id.or(conn_id),
+                            task_queue: req.task_queue.clone(),
+                            audit_passed: None,
+                            error: Some(err.to_string()),
+                        };
+                    }
+                }
+            }
+
             if let (Some(st), Some(snap_id), Some(tier), Some(s_ts), Some(e_ts)) = (
                 state,
                 req.snapshot_id.as_deref(),
@@ -719,6 +766,25 @@ pub fn execute_temporal_step(
                         (parse_utc_timestamp(s_ts), parse_utc_timestamp(e_ts))
                     {
                         if let Some(iv) = TimeInterval::new(s_ep, e_ep) {
+                            if matches!(st.get_snapshot(snap_id), Ok(None)) {
+                                let targets_json = req
+                                    .physical_table
+                                    .as_deref()
+                                    .map(|tbl| format!("{tier}:doris_internal:{tbl}"))
+                                    .unwrap_or_default();
+                                let _ = st.put_snapshot(&SnapshotRecord {
+                                    snapshot_id: snap_id.to_string(),
+                                    model_name: req.model.clone(),
+                                    data_hash: String::new(),
+                                    physical_hash: String::new(),
+                                    meta_hash: String::new(),
+                                    storage_kind: "doris_internal".to_string(),
+                                    physical_targets_json: targets_json,
+                                    schema_json: String::new(),
+                                    upstream_ids_json: String::new(),
+                                    created_at: now_ts,
+                                });
+                            }
                             if let Err(err) =
                                 st.record_intervals(snap_id, tier, &[iv], &req.plan_id, now_ts)
                             {
@@ -761,6 +827,164 @@ pub fn execute_temporal_step(
             error: Some(e),
         },
     }
+}
+
+fn promote_temporal_state(
+    state: &dyn StateStore,
+    req: &TemporalStepRequest,
+    plan_json: &str,
+    now_ts: i64,
+) -> Result<i64, StateError> {
+    let plan_root = parse_json(plan_json)
+        .map_err(|e| StateError::Db(format!("corrupt Temporal plan_json: {e}")))?;
+    let models = plan_root
+        .get("models")
+        .and_then(JsonValue::as_array)
+        .ok_or_else(|| StateError::Db("Temporal plan_json missing `models` array".to_string()))?;
+
+    let cutoff_epoch = match req.end_ts.as_deref().filter(|s| !s.is_empty()) {
+        Some(ts) => Some(parse_utc_timestamp(ts).map_err(StateError::Db)?),
+        None => None,
+    };
+
+    state.record_plan(&PlanRecord {
+        plan_id: req.plan_id.clone(),
+        env_name: req.env_name.clone(),
+        base_env_epoch: req.expected_env_epoch,
+        status: "running".to_string(),
+        plan_json: plan_json.to_string(),
+        catalog_snapshot_json: "{}".to_string(),
+        temporal_workflow_id: Some(req.workflow_id.clone()),
+        created_at: now_ts,
+        completed_at: None,
+    })?;
+
+    let mut state_bindings = Vec::with_capacity(models.len());
+    let mut included_models = std::collections::BTreeSet::new();
+
+    for m in models {
+        let model_name = m
+            .get("name")
+            .and_then(JsonValue::as_str)
+            .ok_or_else(|| StateError::Db("planned model missing `name`".to_string()))?
+            .to_string();
+        let snapshot_id = m
+            .get("snapshot_id")
+            .and_then(JsonValue::as_str)
+            .ok_or_else(|| StateError::Db(format!("model `{model_name}` missing `snapshot_id`")))?
+            .to_string();
+        let data_hash = m
+            .get("data_hash")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("")
+            .to_string();
+        let physical_hash = m
+            .get("physical_hash")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("")
+            .to_string();
+        let meta_hash = m
+            .get("meta_hash")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("")
+            .to_string();
+
+        let targets = m
+            .get("physical_targets")
+            .and_then(JsonValue::as_array)
+            .unwrap_or(&[]);
+        let storage_kind = targets
+            .first()
+            .and_then(|t| t.get("storage_kind"))
+            .and_then(JsonValue::as_str)
+            .unwrap_or("view")
+            .to_string();
+        let has_cold = targets
+            .iter()
+            .any(|t| t.get("tier").and_then(JsonValue::as_str) == Some("cold"));
+        let targets_str = targets
+            .iter()
+            .filter_map(|t| {
+                let tier = t.get("tier").and_then(JsonValue::as_str)?;
+                let sk = t.get("storage_kind").and_then(JsonValue::as_str)?;
+                let fqn = t.get("table_fqn").and_then(JsonValue::as_str)?;
+                Some(format!("{tier}:{sk}:{fqn}"))
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+
+        let schema_tsv = m
+            .get("output_columns")
+            .and_then(JsonValue::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|c| {
+                        let cname = c.get("name").and_then(JsonValue::as_str)?;
+                        let ctype = c
+                            .get("data_type")
+                            .and_then(JsonValue::as_str)
+                            .unwrap_or("STRING");
+                        let nullable = c
+                            .get("nullable")
+                            .and_then(JsonValue::as_bool)
+                            .unwrap_or(true);
+                        Some(format!("{cname}|{ctype}|{nullable}"))
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+            .unwrap_or_default();
+
+        let upstream_ids_json = m
+            .get("upstream_models")
+            .and_then(JsonValue::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(JsonValue::as_str)
+                    .collect::<Vec<_>>()
+                    .join(",")
+            })
+            .unwrap_or_default();
+
+        state.put_snapshot(&SnapshotRecord {
+            snapshot_id: snapshot_id.clone(),
+            model_name: model_name.clone(),
+            data_hash,
+            physical_hash,
+            meta_hash,
+            storage_kind,
+            physical_targets_json: targets_str,
+            schema_json: schema_tsv,
+            upstream_ids_json,
+            created_at: now_ts,
+        })?;
+
+        included_models.insert(model_name.clone());
+        state_bindings.push(EnvBindingRecord {
+            env_name: req.env_name.clone(),
+            model_name: model_name.clone(),
+            snapshot_id,
+            virtual_ref: derive_virtual_view_name_from_fqn(&req.env_name, &model_name),
+            view_cutoff_ts: if has_cold { cutoff_epoch } else { None },
+        });
+    }
+
+    if req.tier.as_deref() == Some("partial") {
+        for prev in state.get_environment_bindings(&req.env_name)? {
+            if !included_models.contains(&prev.model_name) {
+                state_bindings.push(prev);
+            }
+        }
+    }
+
+    state.promote_environment(
+        &req.env_name,
+        req.expected_env_epoch,
+        &req.plan_id,
+        &state_bindings,
+        None,
+        now_ts,
+    )
 }
 
 /// Cancel a running Doris query upon Temporal activity cancellation.

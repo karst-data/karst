@@ -296,6 +296,7 @@ fn temporal_gc_sweep_drops_expired_unreferenced_snapshots() {
         start_ts: None,
         end_ts: None,
         snapshot_id: None,
+        plan_json: None,
     };
 
     let resp = execute_temporal_step(&req, &mut mock_sql, Some(&state), &[], 1_793_404_800);
@@ -934,4 +935,92 @@ FROM lakehouse.bronze.orders_raw;
     assert!(state2.get_environment("dev").unwrap().is_none());
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn temporal_export_and_exec_all_steps_promotes_fresh_state_store_end_to_end() {
+    let project = load_project(&lakehouse_root()).expect("lakehouse project loads");
+    let ctx = MacroContext::default_for_env("prod", "");
+    let plan = build_dry_run_plan(&project, "prod", &ctx).expect("plan builds");
+    let step_reqs = extract_temporal_step_requests(
+        &project,
+        &plan,
+        "wf-e2e-prod",
+        0,
+        "2026-10-31 00:00:00",
+        "karst-env-apply",
+        None,
+    );
+
+    let state = SqliteStateStore::open_in_memory().expect("in-memory sqlite");
+    let mut mock_sql = MockSqlExecutor::new();
+
+    for req in &step_reqs {
+        let wire = req.to_json();
+        let decoded =
+            TemporalStepRequest::from_json(&wire).expect("TemporalStepRequest JSON round-trip");
+        let resp = execute_temporal_step(
+            &decoded,
+            &mut mock_sql,
+            Some(&state),
+            &project.audits,
+            1_793_404_800,
+        );
+        assert_eq!(
+            resp.status, "ok",
+            "step `{}` ({}) failed: {:?}",
+            decoded.step_id, decoded.step_kind, resp.error
+        );
+    }
+
+    let env_rec = state
+        .get_environment("prod")
+        .unwrap()
+        .expect("prod environment created");
+    assert_eq!(env_rec.env_epoch, 1);
+    assert_eq!(
+        env_rec.active_plan_id.as_deref(),
+        Some(plan.plan_id.as_str())
+    );
+
+    let bindings = state.get_environment_bindings("prod").unwrap();
+    assert_eq!(bindings.len(), 3);
+    for b in &bindings {
+        let snap = state
+            .get_snapshot(&b.snapshot_id)
+            .unwrap()
+            .expect("full snapshot stored");
+        assert!(!snap.data_hash.is_empty());
+        assert!(!snap.schema_json.is_empty());
+    }
+
+    let plan_rec = state
+        .get_plan(&plan.plan_id)
+        .unwrap()
+        .expect("plan recorded");
+    assert_eq!(plan_rec.status, "applied");
+    assert_eq!(
+        plan_rec.temporal_workflow_id.as_deref(),
+        Some("wf-e2e-prod")
+    );
+
+    let silver_snap = &plan
+        .models
+        .iter()
+        .find(|m| m.name.ends_with("silver.orders"))
+        .unwrap()
+        .fingerprints
+        .snapshot_id;
+    let events_snap = &plan
+        .models
+        .iter()
+        .find(|m| m.name.ends_with("analytics.events"))
+        .unwrap()
+        .fingerprints
+        .snapshot_id;
+    assert!(!state
+        .get_intervals(silver_snap, "primary")
+        .unwrap()
+        .is_empty());
+    assert!(!state.get_intervals(events_snap, "hot").unwrap().is_empty());
 }
