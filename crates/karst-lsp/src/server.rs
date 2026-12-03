@@ -7,9 +7,10 @@ use std::path::PathBuf;
 use karst_catalog_gravitino::{parse_json, JsonValue};
 
 use crate::analysis::{
-    code_actions, code_lenses, complete_at, compute_diagnostics, document_highlights,
-    document_symbols, find_references, folding_ranges, format_document, goto_definition, hover_at,
-    inlay_hints, prepare_rename, rename_symbol, selection_ranges, semantic_tokens_full,
+    call_hierarchy_incoming_calls, call_hierarchy_outgoing_calls, code_actions, code_lenses,
+    complete_at, compute_diagnostics, document_highlights, document_symbols, find_references,
+    folding_ranges, format_document, goto_definition, hover_at, inlay_hints,
+    prepare_call_hierarchy, prepare_rename, rename_symbol, selection_ranges, semantic_tokens_full,
     signature_help, workspace_symbols, SEMANTIC_TOKEN_TYPES,
 };
 use crate::protocol::{
@@ -94,6 +95,7 @@ impl LspServer {
                     ("inlayHintProvider", json_bool(true)),
                     ("documentHighlightProvider", json_bool(true)),
                     ("selectionRangeProvider", json_bool(true)),
+                    ("callHierarchyProvider", json_bool(true)),
                     (
                         "codeLensProvider",
                         json_obj(vec![("resolveProvider", json_bool(false))]),
@@ -599,6 +601,61 @@ impl LspServer {
                     })
                     .unwrap_or_default();
                 vec![jsonrpc_response(req_id, json_arr(lenses))]
+            }
+            "textDocument/prepareCallHierarchy" => {
+                let Some(req_id) = id else {
+                    return Vec::new();
+                };
+                let Some((uri, line, character)) = extract_text_pos(params) else {
+                    return vec![jsonrpc_response(req_id, json_arr(Vec::new()))];
+                };
+                let items = self
+                    .open_docs
+                    .get(&uri)
+                    .map(|src| {
+                        prepare_call_hierarchy(
+                            &uri,
+                            src,
+                            line,
+                            character,
+                            self.workspace_root.as_deref(),
+                            &self.open_docs,
+                        )
+                    })
+                    .unwrap_or_default();
+                vec![jsonrpc_response(req_id, json_arr(items))]
+            }
+            "callHierarchy/incomingCalls" => {
+                let Some(req_id) = id else {
+                    return Vec::new();
+                };
+                let calls = params
+                    .and_then(|p| p.get("item"))
+                    .map(|item| {
+                        call_hierarchy_incoming_calls(
+                            item,
+                            self.workspace_root.as_deref(),
+                            &self.open_docs,
+                        )
+                    })
+                    .unwrap_or_default();
+                vec![jsonrpc_response(req_id, json_arr(calls))]
+            }
+            "callHierarchy/outgoingCalls" => {
+                let Some(req_id) = id else {
+                    return Vec::new();
+                };
+                let calls = params
+                    .and_then(|p| p.get("item"))
+                    .map(|item| {
+                        call_hierarchy_outgoing_calls(
+                            item,
+                            self.workspace_root.as_deref(),
+                            &self.open_docs,
+                        )
+                    })
+                    .unwrap_or_default();
+                vec![jsonrpc_response(req_id, json_arr(calls))]
             }
             other => id.map_or_else(Vec::new, |req_id| {
                 vec![jsonrpc_error(

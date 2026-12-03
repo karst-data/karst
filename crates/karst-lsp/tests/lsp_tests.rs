@@ -1120,3 +1120,141 @@ fn lsp_code_lens_annotates_models_macros_and_audits_with_reference_counts() {
     assert!(audit_title.starts_with("Audit"), "got {audit_title}");
     assert!(audit_title.contains("reference"), "got {audit_title}");
 }
+
+#[test]
+fn lsp_call_hierarchy_traces_model_and_macro_incoming_and_outgoing_calls() {
+    let root = fs::canonicalize(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/lakehouse"),
+    )
+    .unwrap();
+    let root_uri = path_to_uri(&root);
+
+    let silver_path = root.join("models/silver_orders.sql");
+    let silver_uri = path_to_uri(&silver_path);
+    let silver_src = fs::read_to_string(&silver_path).unwrap();
+
+    let math_path = root.join("macros/math.sql");
+    let math_uri = path_to_uri(&math_path);
+    let math_src = fs::read_to_string(&math_path).unwrap();
+
+    let mut srv = LspServer::new();
+    let init_out = srv.handle_message(&format!(
+        r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"rootUri":"{root_uri}","capabilities":{{}}}}}}"#
+    ));
+    let init_json = parse_json(&init_out[0]).expect("parse initialize");
+    assert_eq!(
+        init_json
+            .get("result")
+            .and_then(|r| r.get("capabilities"))
+            .and_then(|c| c.get("callHierarchyProvider"))
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+
+    srv.handle_message(&format!(
+        r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"{silver_uri}","languageId":"sql","version":1,"text":{}}}}}}}"#,
+        JsonValue::String(silver_src).to_json_string()
+    ));
+    srv.handle_message(&format!(
+        r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"{math_uri}","languageId":"sql","version":1,"text":{}}}}}}}"#,
+        JsonValue::String(math_src).to_json_string()
+    ));
+
+    // 1. Prepare call hierarchy on `lakehouse.silver.orders` (line 2, col 10)
+    let prep_model_out = srv.handle_message(&format!(
+        r#"{{"jsonrpc":"2.0","id":2,"method":"textDocument/prepareCallHierarchy","params":{{"textDocument":{{"uri":"{silver_uri}"}},"position":{{"line":2,"character":10}}}}}}"#
+    ));
+    let prep_model_json = parse_json(&prep_model_out[0]).unwrap();
+    let model_items = prep_model_json
+        .get("result")
+        .and_then(JsonValue::as_array)
+        .expect("prepareCallHierarchy items");
+    assert_eq!(model_items.len(), 1);
+    assert_eq!(
+        model_items[0].get("name").and_then(JsonValue::as_str),
+        Some("prod_ml.lakehouse.silver.orders")
+    );
+    assert_eq!(
+        model_items[0].get("kind").and_then(JsonValue::as_i64),
+        Some(5)
+    );
+
+    // 2. Incoming calls to `silver.orders` -> `gold.orders_daily_mv`
+    let item_str = model_items[0].to_json_string();
+    let inc_model_out = srv.handle_message(&format!(
+        r#"{{"jsonrpc":"2.0","id":3,"method":"callHierarchy/incomingCalls","params":{{"item":{item_str}}}}}"#
+    ));
+    let inc_model_json = parse_json(&inc_model_out[0]).unwrap();
+    let inc_calls = inc_model_json
+        .get("result")
+        .and_then(JsonValue::as_array)
+        .expect("incomingCalls array");
+    assert!(
+        inc_calls.iter().any(|c| {
+            c.get("from")
+                .and_then(|f| f.get("name"))
+                .and_then(JsonValue::as_str)
+                == Some("prod_ml.internal.gold.orders_daily_mv")
+                && c.get("fromRanges")
+                    .and_then(JsonValue::as_array)
+                    .is_some_and(|r| !r.is_empty())
+        }),
+        "expected gold.orders_daily_mv incoming call: {inc_calls:?}"
+    );
+
+    // 3. Outgoing calls from `silver.orders` -> includes macro `safe_div` (kind 12)
+    let out_model_out = srv.handle_message(&format!(
+        r#"{{"jsonrpc":"2.0","id":4,"method":"callHierarchy/outgoingCalls","params":{{"item":{item_str}}}}}"#
+    ));
+    let out_model_json = parse_json(&out_model_out[0]).unwrap();
+    let out_calls = out_model_json
+        .get("result")
+        .and_then(JsonValue::as_array)
+        .expect("outgoingCalls array");
+    assert!(
+        out_calls.iter().any(|c| {
+            c.get("to")
+                .and_then(|t| t.get("name"))
+                .and_then(JsonValue::as_str)
+                == Some("safe_div")
+                && c.get("to")
+                    .and_then(|t| t.get("kind"))
+                    .and_then(JsonValue::as_i64)
+                    == Some(12)
+        }),
+        "expected safe_div outgoing call: {out_calls:?}"
+    );
+
+    // 4. Prepare call hierarchy on `MACRO safe_div` (line 1, col 8) + incomingCalls
+    let prep_mac_out = srv.handle_message(&format!(
+        r#"{{"jsonrpc":"2.0","id":5,"method":"textDocument/prepareCallHierarchy","params":{{"textDocument":{{"uri":"{math_uri}"}},"position":{{"line":1,"character":8}}}}}}"#
+    ));
+    let prep_mac_json = parse_json(&prep_mac_out[0]).unwrap();
+    let mac_items = prep_mac_json
+        .get("result")
+        .and_then(JsonValue::as_array)
+        .expect("macro prepareCallHierarchy items");
+    assert_eq!(mac_items.len(), 1);
+    assert_eq!(
+        mac_items[0].get("name").and_then(JsonValue::as_str),
+        Some("safe_div")
+    );
+    let mac_item_str = mac_items[0].to_json_string();
+    let inc_mac_out = srv.handle_message(&format!(
+        r#"{{"jsonrpc":"2.0","id":6,"method":"callHierarchy/incomingCalls","params":{{"item":{mac_item_str}}}}}"#
+    ));
+    let inc_mac_json = parse_json(&inc_mac_out[0]).unwrap();
+    let inc_mac_calls = inc_mac_json
+        .get("result")
+        .and_then(JsonValue::as_array)
+        .expect("macro incomingCalls array");
+    assert!(
+        inc_mac_calls.iter().any(|c| {
+            c.get("from")
+                .and_then(|f| f.get("name"))
+                .and_then(JsonValue::as_str)
+                == Some("prod_ml.lakehouse.silver.orders")
+        }),
+        "expected silver.orders macro caller: {inc_mac_calls:?}"
+    );
+}

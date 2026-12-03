@@ -2934,3 +2934,228 @@ fn cli_oracle_transpile_ci_check_and_lsp_code_lens() {
     }
     assert!(found_lens, "expected id=2 codeLens response");
 }
+
+#[test]
+fn cli_databricks_transpile_impact_and_lsp_call_hierarchy() {
+    let tmp = TempDir::new("karst_cli_4w_e2e");
+
+    // 1. `karst transpile --from databricks --explain`
+    let dbx_path = tmp.path().join("dbx_query.sql");
+    fs::write(
+        &dbx_path,
+        "CREATE TABLE dbx_t (val LONG, payload VARIANT);\n\
+         SELECT TRY_DIVIDE(rev, val), CONTAINS(p, '/api'), DATE_TRUNC('DAY', ts), a || b FROM dbx_t;\n",
+    )
+    .unwrap();
+    let tr_out = run_karst(&[
+        "transpile",
+        dbx_path.to_str().unwrap(),
+        "--from",
+        "databricks",
+        "--explain",
+    ]);
+    assert!(
+        tr_out.status.success(),
+        "transpile --from databricks failed: {}",
+        stderr_str(&tr_out)
+    );
+    let tr_sql = stdout_str(&tr_out);
+    assert!(tr_sql.contains("val BIGINT"));
+    assert!(tr_sql.contains("payload JSON"));
+    assert!(tr_sql.contains("IF(val = 0 OR val IS NULL, NULL, rev / val)"));
+    assert!(tr_sql.contains("INSTR(p, '/api') > 0"));
+    assert!(tr_sql.contains("DATE_TRUNC(ts, 'day')"));
+    assert!(tr_sql.contains("CONCAT(a, b)"));
+
+    // 2. `karst impact examples/lakehouse --changed macros/math.sql --json`
+    let lh_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/lakehouse");
+    let imp_mac = run_karst(&[
+        "impact",
+        lh_dir.to_str().unwrap(),
+        "--changed",
+        "macros/math.sql",
+        "--json",
+    ]);
+    assert!(
+        imp_mac.status.success(),
+        "impact --changed macros/math.sql failed: {}",
+        stderr_str(&imp_mac)
+    );
+    let mac_json = parse_json(&stdout_str(&imp_mac)).expect("parse impact json");
+    let direct_mac: Vec<&str> = mac_json
+        .get("direct_models")
+        .and_then(JsonValue::as_array)
+        .expect("direct_models array")
+        .iter()
+        .filter_map(JsonValue::as_str)
+        .collect();
+    assert!(
+        direct_mac.contains(&"prod_ml.lakehouse.silver.orders"),
+        "expected silver.orders in direct_models: {direct_mac:?}"
+    );
+    let downstream_mac: Vec<&str> = mac_json
+        .get("downstream_models")
+        .and_then(JsonValue::as_array)
+        .expect("downstream_models array")
+        .iter()
+        .filter_map(JsonValue::as_str)
+        .collect();
+    assert!(
+        downstream_mac.contains(&"prod_ml.internal.gold.orders_daily_mv"),
+        "expected gold.orders_daily_mv in downstream_models: {downstream_mac:?}"
+    );
+    let sel_exprs: Vec<&str> = mac_json
+        .get("select_expressions")
+        .and_then(JsonValue::as_array)
+        .expect("select_expressions")
+        .iter()
+        .filter_map(JsonValue::as_str)
+        .collect();
+    assert!(sel_exprs.contains(&"prod_ml.lakehouse.silver.orders+"));
+    assert!(!mac_json
+        .get("impacted_audits")
+        .and_then(JsonValue::as_array)
+        .expect("impacted_audits")
+        .is_empty());
+    assert!(!mac_json
+        .get("impacted_tests")
+        .and_then(JsonValue::as_array)
+        .expect("impacted_tests")
+        .is_empty());
+
+    // 3. `karst impact examples/lakehouse --changed silver.orders --json`
+    let imp_mod = run_karst(&[
+        "impact",
+        lh_dir.to_str().unwrap(),
+        "--changed",
+        "silver.orders",
+        "--json",
+    ]);
+    assert!(
+        imp_mod.status.success(),
+        "impact --changed silver.orders failed: {}",
+        stderr_str(&imp_mod)
+    );
+    let mod_json = parse_json(&stdout_str(&imp_mod)).unwrap();
+    let all_mod: Vec<&str> = mod_json
+        .get("all_impacted_models")
+        .and_then(JsonValue::as_array)
+        .expect("all_impacted_models")
+        .iter()
+        .filter_map(JsonValue::as_str)
+        .collect();
+    assert!(all_mod.contains(&"prod_ml.lakehouse.silver.orders"));
+    assert!(all_mod.contains(&"prod_ml.internal.gold.orders_daily_mv"));
+
+    // 4. `karst lsp` `textDocument/prepareCallHierarchy` + `callHierarchy/incomingCalls`
+    let lh_canon = fs::canonicalize(&lh_dir).unwrap();
+    let root_uri = format!("file://{}", lh_canon.display());
+    let silver_path = lh_canon.join("models/silver_orders.sql");
+    let silver_uri = format!("file://{}", silver_path.display());
+    let silver_src = fs::read_to_string(&silver_path).unwrap();
+
+    // First send initialize + didOpen + prepareCallHierarchy to get the item
+    let prep_payload = format!(
+        "{}{}{}{}{}",
+        frame_lsp(&format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"rootUri":"{root_uri}","capabilities":{{}}}}}}"#
+        )),
+        frame_lsp(&format!(
+            r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"{silver_uri}","languageId":"sql","version":1,"text":{}}}}}}}"#,
+            JsonValue::String(silver_src).to_json_string()
+        )),
+        frame_lsp(&format!(
+            r#"{{"jsonrpc":"2.0","id":2,"method":"textDocument/prepareCallHierarchy","params":{{"textDocument":{{"uri":"{silver_uri}"}},"position":{{"line":2,"character":10}}}}}}"#
+        )),
+        frame_lsp(r#"{"jsonrpc":"2.0","id":3,"method":"shutdown","params":null}"#),
+        frame_lsp(r#"{"jsonrpc":"2.0","method":"exit","params":null}"#),
+    );
+    let mut child = Command::new(karst_bin())
+        .arg("lsp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn karst lsp");
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(prep_payload.as_bytes())
+        .expect("write prep lsp payload");
+    let prep_out = child.wait_with_output().expect("wait karst lsp");
+    assert!(
+        prep_out.status.success(),
+        "karst lsp prepareCallHierarchy failed: {}",
+        stderr_str(&prep_out)
+    );
+    let mut reader = std::io::BufReader::new(std::io::Cursor::new(prep_out.stdout));
+    let mut prep_item_json: Option<String> = None;
+    while let Some(msg) = read_lsp_message(&mut reader).expect("read lsp message") {
+        let json = parse_json(&msg).expect("parse lsp json");
+        if json.get("id").and_then(JsonValue::as_i64) == Some(2) {
+            let arr = json
+                .get("result")
+                .and_then(JsonValue::as_array)
+                .expect("prepareCallHierarchy array");
+            assert_eq!(arr.len(), 1);
+            prep_item_json = Some(arr[0].to_json_string());
+        }
+    }
+    let item_str = prep_item_json.expect("expected id=2 prepareCallHierarchy response");
+
+    let inc_payload = format!(
+        "{}{}{}{}{}",
+        frame_lsp(&format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"rootUri":"{root_uri}","capabilities":{{}}}}}}"#
+        )),
+        frame_lsp(&format!(
+            r#"{{"jsonrpc":"2.0","id":2,"method":"callHierarchy/incomingCalls","params":{{"item":{item_str}}}}}"#
+        )),
+        frame_lsp(r#"{"jsonrpc":"2.0","id":3,"method":"shutdown","params":null}"#),
+        frame_lsp(r#"{"jsonrpc":"2.0","method":"exit","params":null}"#),
+        ""
+    );
+    let mut child2 = Command::new(karst_bin())
+        .arg("lsp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn karst lsp 2");
+    child2
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(inc_payload.as_bytes())
+        .expect("write inc lsp payload");
+    let inc_out = child2.wait_with_output().expect("wait karst lsp 2");
+    assert!(
+        inc_out.status.success(),
+        "karst lsp incomingCalls failed: {}",
+        stderr_str(&inc_out)
+    );
+    let mut reader2 = std::io::BufReader::new(std::io::Cursor::new(inc_out.stdout));
+    let mut found_caller = false;
+    while let Some(msg) = read_lsp_message(&mut reader2).expect("read lsp message 2") {
+        let json = parse_json(&msg).expect("parse lsp json 2");
+        if json.get("id").and_then(JsonValue::as_i64) == Some(2) {
+            let arr = json
+                .get("result")
+                .and_then(JsonValue::as_array)
+                .expect("incomingCalls array");
+            if arr.iter().any(|c| {
+                c.get("from")
+                    .and_then(|f| f.get("name"))
+                    .and_then(JsonValue::as_str)
+                    == Some("prod_ml.internal.gold.orders_daily_mv")
+            }) {
+                found_caller = true;
+            }
+        }
+    }
+    assert!(
+        found_caller,
+        "expected prod_ml.internal.gold.orders_daily_mv in callHierarchy/incomingCalls"
+    );
+}

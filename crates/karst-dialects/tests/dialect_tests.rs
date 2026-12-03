@@ -405,6 +405,10 @@ fn all_dialects_transpile_output_formats_idempotently() {
             SourceDialect::Oracle,
             "SELECT NVL(a, 0), DECODE(s, 1, 'a', 'b'), TRUNC(ts, 'DAY') FROM t;",
         ),
+        (
+            SourceDialect::Databricks,
+            "SELECT TRY_DIVIDE(a, b), CONTAINS(p, 'x'), DATE_TRUNC('DAY', ts) FROM t;",
+        ),
     ];
 
     for (dialect, sql) in cases {
@@ -665,6 +669,85 @@ WHERE REGEXP_LIKE(code, '^[A-Z]+$');
     assert!(res.sql.contains("TRUNC(val, 2)"));
     assert!(res.sql.contains("CONCAT(first_name, ' ', last_name)"));
     assert!(res.sql.contains("code REGEXP '^[A-Z]+$'"));
+    assert!(!res.notes.is_empty());
+
+    assert_clean_doris_parse(&res.sql);
+}
+
+#[test]
+fn databricks_to_doris_rewrites_and_round_trips() {
+    assert_eq!(
+        SourceDialect::parse("databricks"),
+        Ok(SourceDialect::Databricks)
+    );
+    assert_eq!(SourceDialect::parse("dbx"), Ok(SourceDialect::Databricks));
+
+    let dbx_sql = r#"
+CREATE TABLE dbx_events (
+  b BYTE,
+  s SHORT,
+  i INTEGER,
+  l LONG,
+  ts TIMESTAMP_NTZ,
+  bin BINARY,
+  payload VARIANT
+);
+
+SELECT
+  TRY_DIVIDE(rev, qty) AS unit_rev,
+  NVL(a, 0) AS nvl_a,
+  IFNULL(b, 'x') AS ifnull_b,
+  NVL2(c, 1, 0) AS nvl2_c,
+  CONTAINS(path, '/v2') AS has_v2,
+  STARTSWITH(path, '/api') AS is_api,
+  ENDSWITH(path, '.json') AS is_json,
+  DATE_TRUNC('DAY', ts) AS day_bucket,
+  DATEADD(day, 7, ts) AS next_wk,
+  COLLECT_LIST(tag) AS tags,
+  COLLECT_SET(tag) AS uniq_tags,
+  GET_JSON_OBJECT(meta, '$.tier') AS tier,
+  TO_JSON(payload) AS payload_str,
+  SIZE(tags) AS tag_cnt,
+  SORT_ARRAY(tags) AS sorted_tags,
+  SPLIT(path, '/') AS parts,
+  TO_UNIX_TIMESTAMP(ts) AS epoch_s,
+  a || '_' || b AS ab
+FROM dbx_events
+WHERE REGEXP_LIKE(code, '^[A-Z]+$') AND path RLIKE '^/api';
+"#;
+
+    let res =
+        transpile_sql(dbx_sql, SourceDialect::Databricks).expect("databricks transpile succeeds");
+    assert!(res.sql.contains("b TINYINT"));
+    assert!(res.sql.contains("s SMALLINT"));
+    assert!(res.sql.contains("i INT"));
+    assert!(res.sql.contains("l BIGINT"));
+    assert!(res.sql.contains("ts DATETIME(6)"));
+    assert!(res.sql.contains("bin VARBINARY"));
+    assert!(res.sql.contains("payload JSON"));
+
+    assert!(res
+        .sql
+        .contains("IF(qty = 0 OR qty IS NULL, NULL, rev / qty)"));
+    assert!(res.sql.contains("COALESCE(a, 0)"));
+    assert!(res.sql.contains("COALESCE(b, 'x')"));
+    assert!(res.sql.contains("IF(c IS NOT NULL, 1, 0)"));
+    assert!(res.sql.contains("INSTR(path, '/v2') > 0"));
+    assert!(res.sql.contains("STARTS_WITH(path, '/api')"));
+    assert!(res.sql.contains("ENDS_WITH(path, '.json')"));
+    assert!(res.sql.contains("DATE_TRUNC(ts, 'day')"));
+    assert!(res.sql.contains("DATE_ADD(ts, INTERVAL 7 DAY)"));
+    assert!(res.sql.contains("ARRAY_AGG(tag)"));
+    assert!(res.sql.contains("ARRAY_AGG(DISTINCT tag)"));
+    assert!(res.sql.contains("JSON_EXTRACT_STRING(meta, '$.tier')"));
+    assert!(res.sql.contains("CAST(payload AS STRING)"));
+    assert!(res.sql.contains("ARRAY_SIZE(tags)"));
+    assert!(res.sql.contains("ARRAY_SORT(tags)"));
+    assert!(res.sql.contains("SPLIT_BY_REGEXP(path, '/')"));
+    assert!(res.sql.contains("UNIX_TIMESTAMP(ts)"));
+    assert!(res.sql.contains("CONCAT(a, '_', b)"));
+    assert!(res.sql.contains("code REGEXP '^[A-Z]+$'"));
+    assert!(res.sql.contains("path REGEXP '^/api'"));
     assert!(!res.notes.is_empty());
 
     assert_clean_doris_parse(&res.sql);

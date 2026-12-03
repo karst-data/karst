@@ -17,6 +17,7 @@ pub enum SourceDialect {
     Redshift,
     TSql,
     Oracle,
+    Databricks,
 }
 
 impl SourceDialect {
@@ -35,8 +36,9 @@ impl SourceDialect {
             "redshift" | "rs" => Ok(Self::Redshift),
             "tsql" | "mssql" | "sqlserver" => Ok(Self::TSql),
             "oracle" | "ora" | "plsql" => Ok(Self::Oracle),
+            "databricks" | "dbx" => Ok(Self::Databricks),
             other => Err(format!(
-                "unknown source dialect `{other}` (expected doris, spark, hive, postgres, trino, snowflake, bigquery, clickhouse, duckdb, mysql, redshift, tsql, or oracle)"
+                "unknown source dialect `{other}` (expected doris, spark, hive, postgres, trino, snowflake, bigquery, clickhouse, duckdb, mysql, redshift, tsql, oracle, or databricks)"
             )),
         }
     }
@@ -57,6 +59,7 @@ impl SourceDialect {
             Self::Redshift => "redshift",
             Self::TSql => "tsql",
             Self::Oracle => "oracle",
+            Self::Databricks => "databricks",
         }
     }
 }

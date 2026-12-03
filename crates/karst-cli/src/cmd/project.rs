@@ -1,7 +1,7 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::Write as _;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process;
 
 use karst_catalog_gravitino::JsonValue;
@@ -13,8 +13,10 @@ use karst_core::{
 };
 use karst_exec::{compile_audit_sql, load_project_tests, render_model_test_sql};
 use karst_semantics::{CanonicalTableRef, CatalogProvider};
-use karst_syntax::ast::{ModelKind, StorageSpec};
-use karst_syntax::{format_sql, Severity};
+use karst_syntax::ast::{Expr, FileItem, ModelKind, StorageSpec};
+use karst_syntax::lexer::tokenize;
+use karst_syntax::token::TokenKind;
+use karst_syntax::{format_sql, parse_file, Severity};
 
 use crate::common::*;
 
@@ -1821,5 +1823,379 @@ pub(crate) fn cmd_ci_check(root: &Path, flags: &[String]) {
 
     if !passed {
         process::exit(1);
+    }
+}
+
+fn canonical_path_lossy(path: &Path) -> PathBuf {
+    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn impact_audit_expr_matches(expr: &Expr, audit_name: &str) -> bool {
+    match expr {
+        Expr::Function { name, .. } => name
+            .parts
+            .last()
+            .is_some_and(|p| p.value.eq_ignore_ascii_case(audit_name)),
+        Expr::Ident(id) => id.value.eq_ignore_ascii_case(audit_name),
+        Expr::CompoundIdent(parts) => parts
+            .last()
+            .is_some_and(|p| p.value.eq_ignore_ascii_case(audit_name)),
+        _ => false,
+    }
+}
+
+fn model_matches_needle(m: &karst_core::LoadedModel, needle_lower: &str) -> bool {
+    let fqn_lower = m.canonical_name.display_fqn().to_ascii_lowercase();
+    let decl_lower = m.def.header.name.display_name().to_ascii_lowercase();
+    fqn_lower == needle_lower
+        || decl_lower == needle_lower
+        || fqn_lower.ends_with(&format!(".{needle_lower}"))
+}
+
+#[allow(clippy::too_many_lines)]
+pub(crate) fn cmd_impact(root: &Path, flags: &[String]) {
+    let mut changed_inputs: Vec<String> = Vec::new();
+    let mut env_override: Option<String> = None;
+    let mut json_output = false;
+
+    let mut i = 0;
+    while i < flags.len() {
+        match flags[i].as_str() {
+            "--changed" => {
+                if let Some(v) = flags.get(i + 1) {
+                    for part in v.split(',') {
+                        let trimmed = part.trim();
+                        if !trimmed.is_empty() {
+                            changed_inputs.push(trimmed.to_string());
+                        }
+                    }
+                    i += 2;
+                } else {
+                    eprintln!("error: `--changed` requires a file path or model name");
+                    process::exit(2);
+                }
+            }
+            "--env" => {
+                if let Some(v) = flags.get(i + 1) {
+                    env_override = Some(v.clone());
+                    i += 2;
+                } else {
+                    eprintln!("error: `--env` requires a value");
+                    process::exit(2);
+                }
+            }
+            "--json" => {
+                json_output = true;
+                i += 1;
+            }
+            other => {
+                eprintln!("error: unknown flag `{other}`");
+                process::exit(2);
+            }
+        }
+    }
+
+    if changed_inputs.is_empty() {
+        eprintln!("error: `impact` requires at least one `--changed <path_or_model>`");
+        process::exit(2);
+    }
+
+    let project = match load_project(root) {
+        Ok(p) => p,
+        Err(errs) => {
+            for e in errs {
+                eprintln!("{e}");
+            }
+            process::exit(1);
+        }
+    };
+    let env_name = env_override.unwrap_or_else(|| project.config.default_env.clone());
+    let dag = match build_dag(&project) {
+        Ok(d) => d,
+        Err(errs) => {
+            for e in errs {
+                eprintln!("dag error: {e}");
+            }
+            process::exit(1);
+        }
+    };
+
+    let mut direct_set: BTreeSet<CanonicalTableRef> = BTreeSet::new();
+    let mut reasons: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut record_direct = |cn: &CanonicalTableRef, reason: String| {
+        direct_set.insert(cn.clone());
+        let list = reasons.entry(cn.display_fqn()).or_default();
+        if !list.contains(&reason) {
+            list.push(reason);
+        }
+    };
+
+    for raw in &changed_inputs {
+        let cand_direct = Path::new(raw);
+        let cand_rel = root.join(raw);
+        let file_cand = if cand_direct.exists() {
+            Some(cand_direct.to_path_buf())
+        } else if cand_rel.exists() {
+            Some(cand_rel)
+        } else {
+            None
+        };
+
+        let mut recognized = false;
+        if let Some(ref fpath) = file_cand {
+            let canon_fpath = canonical_path_lossy(fpath);
+            for m in &project.models {
+                if canonical_path_lossy(&m.path) == canon_fpath {
+                    recognized = true;
+                    record_direct(&m.canonical_name, format!("model file `{raw}`"));
+                }
+                if matches!(m.def.header.kind, ModelKind::Seed) {
+                    if let Some((_, Expr::String(seed_rel))) = m
+                        .def
+                        .header
+                        .raw_props
+                        .iter()
+                        .find(|(k, _)| k.value.eq_ignore_ascii_case("path"))
+                    {
+                        if canonical_path_lossy(&root.join(seed_rel)) == canon_fpath {
+                            recognized = true;
+                            record_direct(&m.canonical_name, format!("seed file `{raw}`"));
+                        }
+                    }
+                }
+            }
+            if fpath.extension().is_some_and(|e| e == "sql") {
+                if let Ok(src) = fs::read_to_string(fpath) {
+                    for item in parse_file(&src).value {
+                        match item {
+                            FileItem::Macro(mac) => {
+                                recognized = true;
+                                let macro_name = &mac.name.value;
+                                for m in &project.models {
+                                    let uses_macro =
+                                        tokenize(&m.source).tokens.into_iter().any(|tok| match tok
+                                            .kind
+                                        {
+                                            TokenKind::MacroIdent(n) => {
+                                                n.eq_ignore_ascii_case(macro_name)
+                                            }
+                                            _ => false,
+                                        });
+                                    if uses_macro {
+                                        record_direct(
+                                            &m.canonical_name,
+                                            format!("macro `@{macro_name}` ({raw})"),
+                                        );
+                                    }
+                                }
+                            }
+                            FileItem::Audit(aud) => {
+                                recognized = true;
+                                let audit_name = &aud.name.value;
+                                for m in &project.models {
+                                    if m.def
+                                        .header
+                                        .audits
+                                        .iter()
+                                        .any(|e| impact_audit_expr_matches(e, audit_name))
+                                    {
+                                        record_direct(
+                                            &m.canonical_name,
+                                            format!("audit `{audit_name}` ({raw})"),
+                                        );
+                                    }
+                                }
+                            }
+                            FileItem::Model(_) | FileItem::Statement(_) | FileItem::Error(_) => {}
+                        }
+                    }
+                }
+            }
+        }
+
+        if !recognized {
+            let needle_lower = raw.to_ascii_lowercase();
+            let mut matched_model = false;
+            for m in &project.models {
+                if model_matches_needle(m, &needle_lower) {
+                    matched_model = true;
+                    record_direct(&m.canonical_name, format!("model `{raw}`"));
+                }
+            }
+            if !matched_model {
+                eprintln!(
+                    "error: `--changed` target `{raw}` did not match any model, macro, audit, or seed in `{}`",
+                    root.display()
+                );
+                process::exit(1);
+            }
+        }
+    }
+
+    let mut downstream_edges: BTreeMap<CanonicalTableRef, Vec<CanonicalTableRef>> = BTreeMap::new();
+    for (name, node) in &dag.nodes {
+        for up in &node.upstream_models {
+            downstream_edges
+                .entry(up.clone())
+                .or_default()
+                .push(name.clone());
+        }
+    }
+
+    let mut all_impacted: BTreeSet<CanonicalTableRef> = direct_set.clone();
+    let mut queue: VecDeque<CanonicalTableRef> = direct_set.iter().cloned().collect();
+    while let Some(cur) = queue.pop_front() {
+        if let Some(children) = downstream_edges.get(&cur) {
+            for child in children {
+                if all_impacted.insert(child.clone()) {
+                    queue.push_back(child.clone());
+                }
+            }
+        }
+    }
+
+    let direct_models: Vec<String> = dag
+        .topo_order
+        .iter()
+        .filter(|n| direct_set.contains(*n))
+        .map(CanonicalTableRef::display_fqn)
+        .collect();
+    let downstream_models: Vec<String> = dag
+        .topo_order
+        .iter()
+        .filter(|n| all_impacted.contains(*n) && !direct_set.contains(*n))
+        .map(CanonicalTableRef::display_fqn)
+        .collect();
+    let all_impacted_models: Vec<String> = dag
+        .topo_order
+        .iter()
+        .filter(|n| all_impacted.contains(*n))
+        .map(CanonicalTableRef::display_fqn)
+        .collect();
+    let select_expressions: Vec<String> =
+        direct_models.iter().map(|fqn| format!("{fqn}+")).collect();
+
+    let model_by_fqn: BTreeMap<String, &karst_core::LoadedModel> = project
+        .models
+        .iter()
+        .map(|m| (m.canonical_name.display_fqn(), m))
+        .collect();
+    let mut impacted_audits: Vec<String> = Vec::new();
+    for fqn in &all_impacted_models {
+        if let Some(m) = model_by_fqn.get(fqn) {
+            for a in &m.def.header.audits {
+                impacted_audits.push(format!("{fqn} :: {}", render_audit_expr(a)));
+            }
+        }
+    }
+
+    let impacted_set_lower: BTreeSet<String> = all_impacted_models
+        .iter()
+        .map(|s| s.to_ascii_lowercase())
+        .collect();
+    let mut impacted_tests: Vec<String> = Vec::new();
+    if let Ok(specs) = load_project_tests(root) {
+        for spec in specs {
+            let spec_lower = spec.model.to_ascii_lowercase();
+            let hits = impacted_set_lower
+                .iter()
+                .any(|fqn_lc| *fqn_lc == spec_lower || fqn_lc.ends_with(&format!(".{spec_lower}")));
+            if hits {
+                impacted_tests.push(spec.name);
+            }
+        }
+    }
+
+    if json_output {
+        let mut reasons_obj = BTreeMap::new();
+        for (k, vals) in reasons {
+            reasons_obj.insert(
+                k,
+                JsonValue::Array(vals.into_iter().map(JsonValue::String).collect()),
+            );
+        }
+        let mut root_obj = BTreeMap::new();
+        root_obj.insert(
+            "project".to_string(),
+            JsonValue::String(project.config.project_name),
+        );
+        root_obj.insert("env".to_string(), JsonValue::String(env_name));
+        root_obj.insert(
+            "changed".to_string(),
+            JsonValue::Array(changed_inputs.into_iter().map(JsonValue::String).collect()),
+        );
+        root_obj.insert(
+            "direct_models".to_string(),
+            JsonValue::Array(direct_models.into_iter().map(JsonValue::String).collect()),
+        );
+        root_obj.insert(
+            "downstream_models".to_string(),
+            JsonValue::Array(
+                downstream_models
+                    .into_iter()
+                    .map(JsonValue::String)
+                    .collect(),
+            ),
+        );
+        root_obj.insert(
+            "all_impacted_models".to_string(),
+            JsonValue::Array(
+                all_impacted_models
+                    .into_iter()
+                    .map(JsonValue::String)
+                    .collect(),
+            ),
+        );
+        root_obj.insert("reasons".to_string(), JsonValue::Object(reasons_obj));
+        root_obj.insert(
+            "impacted_audits".to_string(),
+            JsonValue::Array(impacted_audits.into_iter().map(JsonValue::String).collect()),
+        );
+        root_obj.insert(
+            "impacted_tests".to_string(),
+            JsonValue::Array(impacted_tests.into_iter().map(JsonValue::String).collect()),
+        );
+        root_obj.insert(
+            "select_expressions".to_string(),
+            JsonValue::Array(
+                select_expressions
+                    .into_iter()
+                    .map(JsonValue::String)
+                    .collect(),
+            ),
+        );
+        println!("{}", JsonValue::Object(root_obj).to_json_string());
+        return;
+    }
+
+    println!(
+        "Impact Analysis: project `{}` (env={env_name}, total_impacted={})",
+        project.config.project_name,
+        all_impacted_models.len()
+    );
+    println!("  Changed: {}", changed_inputs.join(", "));
+    println!("  Direct models ({}):", direct_models.len());
+    for fqn in &direct_models {
+        let rs = reasons.get(fqn).map(|v| v.join("; ")).unwrap_or_default();
+        println!("    - {fqn} [{rs}]");
+    }
+    println!("  Downstream models ({}):", downstream_models.len());
+    for fqn in &downstream_models {
+        println!("    - {fqn}");
+    }
+    if !impacted_audits.is_empty() {
+        println!("  Impacted audits ({}):", impacted_audits.len());
+        for a in &impacted_audits {
+            println!("    - {a}");
+        }
+    }
+    if !impacted_tests.is_empty() {
+        println!("  Impacted tests ({}):", impacted_tests.len());
+        for t in &impacted_tests {
+            println!("    - {t}");
+        }
+    }
+    if !select_expressions.is_empty() {
+        println!("  Suggested --select: {}", select_expressions.join(" "));
     }
 }

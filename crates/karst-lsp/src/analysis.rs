@@ -11,7 +11,7 @@ use karst_core::{
 };
 use karst_semantics::{extract_file_dependencies, CanonicalTableRef};
 use karst_syntax::ast::{
-    Expr, FileItem, MacroDef, ModelKind, Query, SelectItem, SetExpr, Statement,
+    Expr, FileItem, MacroDef, ModelDef, ModelKind, Query, SelectItem, SetExpr, Statement,
 };
 use karst_syntax::lexer::tokenize;
 use karst_syntax::token::{Keyword, TokenKind, TriviaKind, TriviaStore};
@@ -2183,6 +2183,497 @@ pub fn code_lenses(
             }
             FileItem::Statement(_) | FileItem::Error(_) => {}
         }
+    }
+
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn call_hierarchy_item_json(
+    name: &str,
+    kind: i64,
+    detail: &str,
+    uri: &str,
+    src: &str,
+    full_span: Span,
+    sel_span: Span,
+    entity_kind: &str,
+    canonical_key: &str,
+) -> JsonValue {
+    json_obj(vec![
+        ("name", json_str(name)),
+        ("kind", json_int(kind)),
+        ("detail", json_str(detail)),
+        ("uri", json_str(uri)),
+        ("range", span_to_lsp_range(src, full_span)),
+        ("selectionRange", span_to_lsp_range(src, sel_span)),
+        (
+            "data",
+            json_obj(vec![
+                ("entityKind", json_str(entity_kind)),
+                ("canonicalName", json_str(canonical_key)),
+            ]),
+        ),
+    ])
+}
+
+fn load_doc_text(uri: &str, open_docs: &BTreeMap<String, String>) -> String {
+    if let Some(s) = open_docs.get(uri) {
+        return s.clone();
+    }
+    uri_to_path(uri)
+        .and_then(|p| fs::read_to_string(p).ok())
+        .unwrap_or_default()
+}
+
+fn find_macro_def_in_files(
+    macro_name: &str,
+    files: &BTreeMap<String, String>,
+) -> Option<(String, String, MacroDef)> {
+    for (f_uri, f_src) in files {
+        for item in parse_file(f_src).value {
+            if let FileItem::Macro(def) = item {
+                if def.name.value.eq_ignore_ascii_case(macro_name) {
+                    return Some((f_uri.clone(), f_src.clone(), *def));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Prepare `textDocument/prepareCallHierarchy` item for a model or macro under the cursor.
+#[must_use]
+pub fn prepare_call_hierarchy(
+    uri: &str,
+    source: &str,
+    line: u32,
+    character: u32,
+    workspace_root: Option<&Path>,
+    open_docs: &BTreeMap<String, String>,
+) -> Vec<JsonValue> {
+    let word = extract_word_at(source, line, character);
+    if word.is_empty() {
+        return Vec::new();
+    }
+    let offset = lsp_pos_to_offset(source, line, character);
+
+    let mut macro_target: Option<String> = if word.starts_with('@') && !is_builtin_macro_name(&word)
+    {
+        Some(word.trim_start_matches('@').to_string())
+    } else {
+        None
+    };
+    if macro_target.is_none() {
+        for item in parse_file(source).value {
+            if let FileItem::Macro(def) = item {
+                if offset >= def.name.span.start as usize && offset <= def.name.span.end as usize {
+                    macro_target = Some(def.name.value);
+                    break;
+                }
+            }
+        }
+    }
+
+    let files = collect_workspace_sql_files(uri, source, workspace_root, open_docs);
+    if let Some(macro_name) = macro_target {
+        if let Some((def_uri, def_src, def)) = find_macro_def_in_files(&macro_name, &files) {
+            return vec![call_hierarchy_item_json(
+                &def.name.value,
+                12, // SymbolKind::Function
+                "Macro",
+                &def_uri,
+                &def_src,
+                def.span,
+                def.name.span,
+                "macro",
+                &def.name.value.to_ascii_lowercase(),
+            )];
+        }
+        return Vec::new();
+    }
+
+    let Some(root) = resolve_project_root(uri, workspace_root) else {
+        return Vec::new();
+    };
+    let Some(project) = load_project_with_overrides(&root, open_docs) else {
+        return Vec::new();
+    };
+    let Some(m) = match_project_model(&project, &word) else {
+        return Vec::new();
+    };
+
+    let fqn = m.canonical_name.display_fqn();
+    let detail = format!("Model ({})", model_kind_label(&m.def.header.kind));
+    let m_uri = path_to_uri(&m.path);
+    vec![call_hierarchy_item_json(
+        &fqn,
+        5, // SymbolKind::Class
+        &detail,
+        &m_uri,
+        &m.source,
+        m.def.span,
+        m.def.header.name.span,
+        "model",
+        &fqn,
+    )]
+}
+
+/// Resolve `callHierarchy/incomingCalls` for a prepared model or macro item.
+#[must_use]
+#[allow(clippy::too_many_lines)]
+pub fn call_hierarchy_incoming_calls(
+    item: &JsonValue,
+    workspace_root: Option<&Path>,
+    open_docs: &BTreeMap<String, String>,
+) -> Vec<JsonValue> {
+    let Some(item_uri) = item.get("uri").and_then(JsonValue::as_str) else {
+        return Vec::new();
+    };
+    let Some(data) = item.get("data") else {
+        return Vec::new();
+    };
+    let Some(entity_kind) = data.get("entityKind").and_then(JsonValue::as_str) else {
+        return Vec::new();
+    };
+    let Some(canon_name) = data.get("canonicalName").and_then(JsonValue::as_str) else {
+        return Vec::new();
+    };
+
+    let item_src = load_doc_text(item_uri, open_docs);
+    let files = collect_workspace_sql_files(item_uri, &item_src, workspace_root, open_docs);
+    let project = resolve_project_root(item_uri, workspace_root)
+        .and_then(|root| load_project_with_overrides(&root, open_docs));
+    let (def_ml, def_cat, def_sch) = project.as_ref().map_or((None, None, None), |p| {
+        (
+            p.config.default_metalake.as_deref(),
+            p.config.default_catalog.as_deref(),
+            p.config.default_schema.as_deref(),
+        )
+    });
+
+    let mut out = Vec::new();
+    match entity_kind {
+        "model" => {
+            for (file_uri, file_src) in &files {
+                for fitem in parse_file(file_src).value {
+                    if let FileItem::Model(m) = fitem {
+                        let Some(caller_cn) =
+                            CanonicalTableRef::resolve(&m.header.name, def_ml, def_cat, def_sch)
+                        else {
+                            continue;
+                        };
+                        let caller_fqn = caller_cn.display_fqn();
+                        if caller_fqn == canon_name {
+                            continue;
+                        }
+                        let mut from_ranges = Vec::new();
+                        let one = [FileItem::Model(m.clone())];
+                        for dep in extract_file_dependencies(&one) {
+                            if dep.span != m.header.name.span
+                                && CanonicalTableRef::resolve(&dep, def_ml, def_cat, def_sch)
+                                    .is_some_and(|c| c.display_fqn() == canon_name)
+                            {
+                                from_ranges.push(span_to_lsp_range(file_src, dep.span));
+                            }
+                        }
+                        if !from_ranges.is_empty() {
+                            let caller_item = call_hierarchy_item_json(
+                                &caller_fqn,
+                                5,
+                                &format!("Model ({})", model_kind_label(&m.header.kind)),
+                                file_uri,
+                                file_src,
+                                m.span,
+                                m.header.name.span,
+                                "model",
+                                &caller_fqn,
+                            );
+                            out.push(json_obj(vec![
+                                ("from", caller_item),
+                                ("fromRanges", json_arr(from_ranges)),
+                            ]));
+                        }
+                    }
+                }
+            }
+        }
+        "macro" => {
+            for (file_uri, file_src) in &files {
+                let toks = tokenize(file_src).tokens;
+                for fitem in parse_file(file_src).value {
+                    match fitem {
+                        FileItem::Model(m) => {
+                            let mut from_ranges = Vec::new();
+                            for tok in &toks {
+                                if tok.span.start >= m.span.start
+                                    && tok.span.end <= m.span.end
+                                    && matches!(
+                                        &tok.kind,
+                                        TokenKind::MacroIdent(n) if n.eq_ignore_ascii_case(canon_name)
+                                    )
+                                {
+                                    from_ranges.push(span_to_lsp_range(file_src, tok.span));
+                                }
+                            }
+                            if !from_ranges.is_empty() {
+                                let caller_fqn = CanonicalTableRef::resolve(
+                                    &m.header.name,
+                                    def_ml,
+                                    def_cat,
+                                    def_sch,
+                                )
+                                .map_or_else(|| m.header.name.display_name(), |c| c.display_fqn());
+                                let caller_item = call_hierarchy_item_json(
+                                    &caller_fqn,
+                                    5,
+                                    &format!("Model ({})", model_kind_label(&m.header.kind)),
+                                    file_uri,
+                                    file_src,
+                                    m.span,
+                                    m.header.name.span,
+                                    "model",
+                                    &caller_fqn,
+                                );
+                                out.push(json_obj(vec![
+                                    ("from", caller_item),
+                                    ("fromRanges", json_arr(from_ranges)),
+                                ]));
+                            }
+                        }
+                        FileItem::Macro(mac)
+                            if !mac.name.value.eq_ignore_ascii_case(canon_name) =>
+                        {
+                            let params_lc: BTreeSet<String> = mac
+                                .params
+                                .iter()
+                                .map(|p| p.value.to_ascii_lowercase())
+                                .collect();
+                            if params_lc.contains(&canon_name.to_ascii_lowercase()) {
+                                continue;
+                            }
+                            let mut from_ranges = Vec::new();
+                            for tok in &toks {
+                                if tok.span.start >= mac.span.start
+                                    && tok.span.end <= mac.span.end
+                                    && matches!(
+                                        &tok.kind,
+                                        TokenKind::MacroIdent(n) if n.eq_ignore_ascii_case(canon_name)
+                                    )
+                                {
+                                    from_ranges.push(span_to_lsp_range(file_src, tok.span));
+                                }
+                            }
+                            if !from_ranges.is_empty() {
+                                let caller_item = call_hierarchy_item_json(
+                                    &mac.name.value,
+                                    12,
+                                    "Macro",
+                                    file_uri,
+                                    file_src,
+                                    mac.span,
+                                    mac.name.span,
+                                    "macro",
+                                    &mac.name.value.to_ascii_lowercase(),
+                                );
+                                out.push(json_obj(vec![
+                                    ("from", caller_item),
+                                    ("fromRanges", json_arr(from_ranges)),
+                                ]));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+
+    out
+}
+
+/// Resolve `callHierarchy/outgoingCalls` for a prepared model or macro item.
+#[must_use]
+#[allow(clippy::too_many_lines)]
+pub fn call_hierarchy_outgoing_calls(
+    item: &JsonValue,
+    workspace_root: Option<&Path>,
+    open_docs: &BTreeMap<String, String>,
+) -> Vec<JsonValue> {
+    let Some(item_uri) = item.get("uri").and_then(JsonValue::as_str) else {
+        return Vec::new();
+    };
+    let Some(data) = item.get("data") else {
+        return Vec::new();
+    };
+    let Some(entity_kind) = data.get("entityKind").and_then(JsonValue::as_str) else {
+        return Vec::new();
+    };
+    let Some(canon_name) = data.get("canonicalName").and_then(JsonValue::as_str) else {
+        return Vec::new();
+    };
+
+    let item_src = load_doc_text(item_uri, open_docs);
+    let files = collect_workspace_sql_files(item_uri, &item_src, workspace_root, open_docs);
+    let project = resolve_project_root(item_uri, workspace_root)
+        .and_then(|root| load_project_with_overrides(&root, open_docs));
+    let (def_ml, def_cat, def_sch) = project.as_ref().map_or((None, None, None), |p| {
+        (
+            p.config.default_metalake.as_deref(),
+            p.config.default_catalog.as_deref(),
+            p.config.default_schema.as_deref(),
+        )
+    });
+
+    let mut model_defs: BTreeMap<String, (String, String, ModelDef)> = BTreeMap::new();
+    let mut macro_defs: BTreeMap<String, (String, String, MacroDef)> = BTreeMap::new();
+    for (file_uri, file_src) in &files {
+        for fitem in parse_file(file_src).value {
+            match fitem {
+                FileItem::Model(m) => {
+                    let fqn = CanonicalTableRef::resolve(&m.header.name, def_ml, def_cat, def_sch)
+                        .map_or_else(|| m.header.name.display_name(), |c| c.display_fqn());
+                    model_defs.insert(fqn, (file_uri.clone(), file_src.clone(), *m));
+                }
+                FileItem::Macro(mac) => {
+                    macro_defs.insert(
+                        mac.name.value.to_ascii_lowercase(),
+                        (file_uri.clone(), file_src.clone(), *mac),
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    match entity_kind {
+        "model" => {
+            let Some((_, m_src, m_def)) = model_defs.get(canon_name) else {
+                return out;
+            };
+            let mut dep_spans: BTreeMap<String, Vec<Span>> = BTreeMap::new();
+            let one = [FileItem::Model(Box::new(m_def.clone()))];
+            for dep in extract_file_dependencies(&one) {
+                if dep.span == m_def.header.name.span {
+                    continue;
+                }
+                if let Some(up_cn) = CanonicalTableRef::resolve(&dep, def_ml, def_cat, def_sch) {
+                    let up_fqn = up_cn.display_fqn();
+                    if up_fqn != canon_name && model_defs.contains_key(&up_fqn) {
+                        dep_spans.entry(up_fqn).or_default().push(dep.span);
+                    }
+                }
+            }
+            for (up_fqn, spans) in dep_spans {
+                if let Some((up_uri, up_src, up_def)) = model_defs.get(&up_fqn) {
+                    let to_item = call_hierarchy_item_json(
+                        &up_fqn,
+                        5,
+                        &format!("Model ({})", model_kind_label(&up_def.header.kind)),
+                        up_uri,
+                        up_src,
+                        up_def.span,
+                        up_def.header.name.span,
+                        "model",
+                        &up_fqn,
+                    );
+                    let ranges: Vec<JsonValue> = spans
+                        .into_iter()
+                        .map(|sp| span_to_lsp_range(m_src, sp))
+                        .collect();
+                    out.push(json_obj(vec![
+                        ("to", to_item),
+                        ("fromRanges", json_arr(ranges)),
+                    ]));
+                }
+            }
+
+            let mut mac_spans: BTreeMap<String, Vec<Span>> = BTreeMap::new();
+            for tok in tokenize(m_src).tokens {
+                if tok.span.start >= m_def.span.start && tok.span.end <= m_def.span.end {
+                    if let TokenKind::MacroIdent(n) = tok.kind {
+                        let lc = n.to_ascii_lowercase();
+                        if macro_defs.contains_key(&lc) {
+                            mac_spans.entry(lc).or_default().push(tok.span);
+                        }
+                    }
+                }
+            }
+            for (mac_lc, spans) in mac_spans {
+                if let Some((mac_uri, mac_src, mac_def)) = macro_defs.get(&mac_lc) {
+                    let to_item = call_hierarchy_item_json(
+                        &mac_def.name.value,
+                        12,
+                        "Macro",
+                        mac_uri,
+                        mac_src,
+                        mac_def.span,
+                        mac_def.name.span,
+                        "macro",
+                        &mac_lc,
+                    );
+                    let ranges: Vec<JsonValue> = spans
+                        .into_iter()
+                        .map(|sp| span_to_lsp_range(m_src, sp))
+                        .collect();
+                    out.push(json_obj(vec![
+                        ("to", to_item),
+                        ("fromRanges", json_arr(ranges)),
+                    ]));
+                }
+            }
+        }
+        "macro" => {
+            let Some((_, mac_src, mac_def)) = macro_defs.get(&canon_name.to_ascii_lowercase())
+            else {
+                return out;
+            };
+            let params_lc: BTreeSet<String> = mac_def
+                .params
+                .iter()
+                .map(|p| p.value.to_ascii_lowercase())
+                .collect();
+            let mut mac_spans: BTreeMap<String, Vec<Span>> = BTreeMap::new();
+            for tok in tokenize(mac_src).tokens {
+                if tok.span.start >= mac_def.span.start && tok.span.end <= mac_def.span.end {
+                    if let TokenKind::MacroIdent(n) = tok.kind {
+                        let lc = n.to_ascii_lowercase();
+                        if lc != canon_name.to_ascii_lowercase()
+                            && !params_lc.contains(&lc)
+                            && macro_defs.contains_key(&lc)
+                        {
+                            mac_spans.entry(lc).or_default().push(tok.span);
+                        }
+                    }
+                }
+            }
+            for (callee_lc, spans) in mac_spans {
+                if let Some((callee_uri, callee_src, callee_def)) = macro_defs.get(&callee_lc) {
+                    let to_item = call_hierarchy_item_json(
+                        &callee_def.name.value,
+                        12,
+                        "Macro",
+                        callee_uri,
+                        callee_src,
+                        callee_def.span,
+                        callee_def.name.span,
+                        "macro",
+                        &callee_lc,
+                    );
+                    let ranges: Vec<JsonValue> = spans
+                        .into_iter()
+                        .map(|sp| span_to_lsp_range(mac_src, sp))
+                        .collect();
+                    out.push(json_obj(vec![
+                        ("to", to_item),
+                        ("fromRanges", json_arr(ranges)),
+                    ]));
+                }
+            }
+        }
+        _ => {}
     }
 
     out

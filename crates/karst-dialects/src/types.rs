@@ -402,6 +402,16 @@ pub fn map_type_to_doris(raw: &str, source: SourceDialect) -> Option<String> {
             | "TIMESTAMP WITH LOCAL TIME ZONE" => Some("DATETIME(6)"),
             _ => None,
         },
+        SourceDialect::Databricks => match upper.as_str() {
+            "BYTE" => Some("TINYINT"),
+            "SHORT" => Some("SMALLINT"),
+            "INTEGER" => Some("INT"),
+            "LONG" => Some("BIGINT"),
+            "TIMESTAMP" | "TIMESTAMP_NTZ" => Some("DATETIME(6)"),
+            "BINARY" => Some("VARBINARY"),
+            "VARIANT" => Some("JSON"),
+            _ => None,
+        },
         SourceDialect::Doris => None,
     };
 

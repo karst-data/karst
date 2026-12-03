@@ -5,6 +5,7 @@ use karst_syntax::{format_file, parse_file, Severity};
 
 use crate::bigquery::BigQueryPass;
 use crate::clickhouse::ClickHousePass;
+use crate::databricks::DatabricksPass;
 use crate::dialect::{RewriteNote, RewritePass, SourceDialect, TranspileResult};
 use crate::duckdb::DuckDbPass;
 use crate::mysql::MySqlPass;
@@ -70,6 +71,10 @@ impl TranspilePipeline {
             }
             SourceDialect::Oracle => {
                 passes.push(Box::new(OraclePass));
+                passes.push(Box::new(TypeMappingPass { source }));
+            }
+            SourceDialect::Databricks => {
+                passes.push(Box::new(DatabricksPass));
                 passes.push(Box::new(TypeMappingPass { source }));
             }
         }
