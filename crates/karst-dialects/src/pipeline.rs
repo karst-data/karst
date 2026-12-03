@@ -15,6 +15,7 @@ use crate::redshift::RedshiftPass;
 use crate::snowflake::SnowflakePass;
 use crate::spark_hive::SparkHivePass;
 use crate::sqlite::SqlitePass;
+use crate::starrocks::StarRocksPass;
 use crate::trino::TrinoPass;
 use crate::tsql::TSqlPass;
 use crate::types::TypeMappingPass;
@@ -80,6 +81,10 @@ impl TranspilePipeline {
             }
             SourceDialect::Sqlite => {
                 passes.push(Box::new(SqlitePass));
+                passes.push(Box::new(TypeMappingPass { source }));
+            }
+            SourceDialect::StarRocks => {
+                passes.push(Box::new(StarRocksPass));
                 passes.push(Box::new(TypeMappingPass { source }));
             }
         }

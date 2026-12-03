@@ -258,6 +258,26 @@ pub fn map_type_to_doris(raw: &str, source: SourceDialect) -> Option<String> {
         }
     }
 
+    if source == SourceDialect::StarRocks {
+        if upper == "TINYINT(1)" {
+            return Some("BOOLEAN".to_string());
+        }
+        if upper.starts_with("VARBINARY(") && upper.ends_with(')') {
+            return Some("VARBINARY".to_string());
+        }
+        if upper.ends_with(')') {
+            if let Some((base, _)) = upper.split_once('(') {
+                match base.trim() {
+                    "BIGINT" => return Some("BIGINT".to_string()),
+                    "INT" | "INTEGER" => return Some("INT".to_string()),
+                    "SMALLINT" => return Some("SMALLINT".to_string()),
+                    "TINYINT" => return Some("TINYINT".to_string()),
+                    _ => {}
+                }
+            }
+        }
+    }
+
     if let Some(params) = upper
         .strip_prefix("NUMERIC(")
         .or_else(|| upper.strip_prefix("BIGNUMERIC("))
@@ -434,6 +454,12 @@ pub fn map_type_to_doris(raw: &str, source: SourceDialect) -> Option<String> {
             "BLOB" => Some("VARBINARY"),
             "NUMERIC" => Some("DECIMAL(38, 9)"),
             "DATETIME" | "TIMESTAMP" => Some("DATETIME(6)"),
+            _ => None,
+        },
+        SourceDialect::StarRocks => match upper.as_str() {
+            "BINARY" => Some("VARBINARY"),
+            "DATETIME" => Some("DATETIME(6)"),
+            "BOOL" => Some("BOOLEAN"),
             _ => None,
         },
         SourceDialect::Doris => None,

@@ -10,8 +10,8 @@ use crate::analysis::{
     call_hierarchy_incoming_calls, call_hierarchy_outgoing_calls, code_actions, code_lenses,
     complete_at, compute_diagnostics, document_highlights, document_links, document_symbols,
     find_references, folding_ranges, format_document, goto_definition, hover_at, inlay_hints,
-    prepare_call_hierarchy, prepare_rename, rename_symbol, selection_ranges, semantic_tokens_full,
-    signature_help, workspace_symbols, SEMANTIC_TOKEN_TYPES,
+    linked_editing_ranges, prepare_call_hierarchy, prepare_rename, rename_symbol, selection_ranges,
+    semantic_tokens_full, signature_help, workspace_symbols, SEMANTIC_TOKEN_TYPES,
 };
 use crate::protocol::{
     json_arr, json_bool, json_int, json_obj, json_str, jsonrpc_error, jsonrpc_notification,
@@ -96,6 +96,7 @@ impl LspServer {
                     ("documentHighlightProvider", json_bool(true)),
                     ("selectionRangeProvider", json_bool(true)),
                     ("callHierarchyProvider", json_bool(true)),
+                    ("linkedEditingRangeProvider", json_bool(true)),
                     (
                         "documentLinkProvider",
                         json_obj(vec![("resolveProvider", json_bool(false))]),
@@ -676,6 +677,20 @@ impl LspServer {
                     })
                     .unwrap_or_default();
                 vec![jsonrpc_response(req_id, json_arr(links))]
+            }
+            "textDocument/linkedEditingRange" => {
+                let Some(req_id) = id else {
+                    return Vec::new();
+                };
+                let Some((uri, line, character)) = extract_text_pos(params) else {
+                    return vec![jsonrpc_response(req_id, JsonValue::Null)];
+                };
+                let linked = self
+                    .open_docs
+                    .get(&uri)
+                    .and_then(|src| linked_editing_ranges(src, line, character))
+                    .unwrap_or(JsonValue::Null);
+                vec![jsonrpc_response(req_id, linked)]
             }
             other => id.map_or_else(Vec::new, |req_id| {
                 vec![jsonrpc_error(

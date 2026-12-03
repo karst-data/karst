@@ -12,6 +12,7 @@ use karst_core::{
 use karst_semantics::{extract_file_dependencies, CanonicalTableRef};
 use karst_syntax::ast::{
     Expr, FileItem, MacroDef, ModelDef, ModelKind, Query, SelectItem, SetExpr, Statement,
+    TableFactor,
 };
 use karst_syntax::lexer::tokenize;
 use karst_syntax::token::{Keyword, TokenKind, TriviaKind, TriviaStore};
@@ -2799,6 +2800,369 @@ pub fn document_links(
     }
 
     links
+}
+
+fn find_cte_name_at_offset_in_query(query: &Query, offset: u32) -> Option<String> {
+    let cte_names: BTreeSet<String> = query
+        .with
+        .iter()
+        .map(|c| c.name.value.to_ascii_lowercase())
+        .collect();
+    if cte_names.is_empty() {
+        return None;
+    }
+
+    for cte in &query.with {
+        if cte.name.span.start <= offset && offset <= cte.name.span.end {
+            return Some(cte.name.value.clone());
+        }
+        if let Some(found) = find_cte_name_at_offset_in_query(&cte.query, offset) {
+            return Some(found);
+        }
+        let mut refs = Vec::new();
+        collect_cte_refs_in_set_expr(&cte.query.body, &cte_names, &mut refs);
+        for (name, span) in refs {
+            if span.start <= offset && offset <= span.end {
+                return Some(name);
+            }
+        }
+    }
+
+    let mut refs = Vec::new();
+    collect_cte_refs_in_set_expr(&query.body, &cte_names, &mut refs);
+    for (name, span) in refs {
+        if span.start <= offset && offset <= span.end {
+            return Some(name);
+        }
+    }
+    None
+}
+
+fn collect_cte_refs_in_set_expr(
+    body: &SetExpr,
+    cte_names: &BTreeSet<String>,
+    out: &mut Vec<(String, Span)>,
+) {
+    match body {
+        SetExpr::Select(sel) => {
+            for twj in &sel.from {
+                collect_cte_refs_in_factor(&twj.relation, cte_names, out);
+                for j in &twj.joins {
+                    collect_cte_refs_in_factor(&j.relation, cte_names, out);
+                    if let Some(karst_syntax::ast::JoinConstraint::On(e)) = &j.constraint {
+                        collect_cte_refs_in_expr(e, cte_names, out);
+                    }
+                }
+            }
+            for item in &sel.projection {
+                if let SelectItem::Expr { expr, .. } = item {
+                    collect_cte_refs_in_expr(expr, cte_names, out);
+                }
+            }
+            if let Some(w) = &sel.where_clause {
+                collect_cte_refs_in_expr(w, cte_names, out);
+            }
+            if let Some(h) = &sel.having {
+                collect_cte_refs_in_expr(h, cte_names, out);
+            }
+            if let Some(q) = &sel.qualify {
+                collect_cte_refs_in_expr(q, cte_names, out);
+            }
+        }
+        SetExpr::SetOp { left, right, .. } => {
+            collect_cte_refs_in_set_expr(left, cte_names, out);
+            collect_cte_refs_in_set_expr(right, cte_names, out);
+        }
+        SetExpr::Values(_) => {}
+    }
+}
+
+fn collect_cte_refs_in_factor(
+    factor: &TableFactor,
+    cte_names: &BTreeSet<String>,
+    out: &mut Vec<(String, Span)>,
+) {
+    match factor {
+        TableFactor::Table { name, .. } => {
+            if name.parts.len() == 1 {
+                let id = &name.parts[0];
+                if cte_names.contains(&id.value.to_ascii_lowercase()) {
+                    out.push((id.value.clone(), id.span));
+                }
+            }
+        }
+        TableFactor::Derived { subquery, .. } => {
+            for cte in &subquery.with {
+                collect_cte_refs_in_set_expr(&cte.query.body, cte_names, out);
+            }
+            collect_cte_refs_in_set_expr(&subquery.body, cte_names, out);
+        }
+    }
+}
+
+fn collect_cte_refs_in_expr(
+    expr: &Expr,
+    cte_names: &BTreeSet<String>,
+    out: &mut Vec<(String, Span)>,
+) {
+    match expr {
+        Expr::UnaryOp { expr: inner, .. }
+        | Expr::IsNull { expr: inner, .. }
+        | Expr::Cast { expr: inner, .. }
+        | Expr::Extract { expr: inner, .. }
+        | Expr::Interval { value: inner, .. } => collect_cte_refs_in_expr(inner, cte_names, out),
+        Expr::BinaryOp { left, right, .. } => {
+            collect_cte_refs_in_expr(left, cte_names, out);
+            collect_cte_refs_in_expr(right, cte_names, out);
+        }
+        Expr::InList {
+            expr: inner, list, ..
+        } => {
+            collect_cte_refs_in_expr(inner, cte_names, out);
+            for e in list {
+                collect_cte_refs_in_expr(e, cte_names, out);
+            }
+        }
+        Expr::InSubquery {
+            expr: inner,
+            subquery,
+            ..
+        } => {
+            collect_cte_refs_in_expr(inner, cte_names, out);
+            collect_cte_refs_in_set_expr(&subquery.body, cte_names, out);
+        }
+        Expr::Between {
+            expr: inner,
+            low,
+            high,
+            ..
+        } => {
+            collect_cte_refs_in_expr(inner, cte_names, out);
+            collect_cte_refs_in_expr(low, cte_names, out);
+            collect_cte_refs_in_expr(high, cte_names, out);
+        }
+        Expr::Case {
+            operand,
+            when_then,
+            else_expr,
+        } => {
+            if let Some(op) = operand {
+                collect_cte_refs_in_expr(op, cte_names, out);
+            }
+            for (w, t) in when_then {
+                collect_cte_refs_in_expr(w, cte_names, out);
+                collect_cte_refs_in_expr(t, cte_names, out);
+            }
+            if let Some(el) = else_expr {
+                collect_cte_refs_in_expr(el, cte_names, out);
+            }
+        }
+        Expr::Function { args, .. } => {
+            for a in args {
+                collect_cte_refs_in_expr(a, cte_names, out);
+            }
+        }
+        Expr::Lambda { body, .. } => collect_cte_refs_in_expr(body, cte_names, out),
+        Expr::Subscript { expr: inner, index } => {
+            collect_cte_refs_in_expr(inner, cte_names, out);
+            collect_cte_refs_in_expr(index, cte_names, out);
+        }
+        Expr::ArrayLit(items) => {
+            for e in items {
+                collect_cte_refs_in_expr(e, cte_names, out);
+            }
+        }
+        Expr::Subquery(q) | Expr::Exists { subquery: q, .. } => {
+            collect_cte_refs_in_set_expr(&q.body, cte_names, out);
+        }
+        Expr::Rollup(es) | Expr::Cube(es) => {
+            for e in es {
+                collect_cte_refs_in_expr(e, cte_names, out);
+            }
+        }
+        Expr::GroupingSets(sets) => {
+            for s in sets {
+                for e in s {
+                    collect_cte_refs_in_expr(e, cte_names, out);
+                }
+            }
+        }
+        Expr::Ident(_)
+        | Expr::CompoundIdent(_)
+        | Expr::Number(_)
+        | Expr::String(_)
+        | Expr::Bool(_)
+        | Expr::Null
+        | Expr::MacroVar(_)
+        | Expr::MacroCall { .. }
+        | Expr::Error(_) => {}
+    }
+}
+
+fn collect_cte_spans_in_query(query: &Query, target_cte: &str, out: &mut Vec<Span>) {
+    let mut single_set = BTreeSet::new();
+    single_set.insert(target_cte.to_ascii_lowercase());
+
+    for cte in &query.with {
+        if cte.name.value.eq_ignore_ascii_case(target_cte) {
+            out.push(cte.name.span);
+        }
+        if let Some(sub_target) = query
+            .with
+            .iter()
+            .any(|c| c.name.value.eq_ignore_ascii_case(target_cte))
+            .then_some(target_cte)
+        {
+            let _ = sub_target;
+            let mut refs = Vec::new();
+            collect_cte_refs_in_set_expr(&cte.query.body, &single_set, &mut refs);
+            for (_, sp) in refs {
+                out.push(sp);
+            }
+        }
+        if cte.query.span.start <= cte.query.span.end {
+            collect_cte_spans_in_query(&cte.query, target_cte, out);
+        }
+    }
+
+    let mut refs = Vec::new();
+    collect_cte_refs_in_set_expr(&query.body, &single_set, &mut refs);
+    for (_, sp) in refs {
+        out.push(sp);
+    }
+}
+
+/// Compute `textDocument/linkedEditingRange` spans for macro parameters and local CTE names.
+#[must_use]
+pub fn linked_editing_ranges(source: &str, line: u32, character: u32) -> Option<JsonValue> {
+    let offset = lsp_pos_to_offset(source, line, character) as u32;
+    let parsed = parse_file(source);
+    let tokens = tokenize(source).tokens;
+
+    // 1. Macro parameter definitions & `@param` references inside the same `MACRO`
+    for item in &parsed.value {
+        if let FileItem::Macro(mac) = item {
+            if offset < mac.span.start || offset > mac.span.end {
+                continue;
+            }
+            let mut param_name: Option<String> = None;
+            for p in &mac.params {
+                if p.span.start <= offset && offset <= p.span.end {
+                    param_name = Some(p.value.clone());
+                    break;
+                }
+            }
+            if param_name.is_none() {
+                for tok in &tokens {
+                    if tok.span.start >= mac.span.start
+                        && tok.span.end <= mac.span.end
+                        && tok.span.start <= offset
+                        && offset <= tok.span.end
+                    {
+                        if let TokenKind::MacroIdent(n) = &tok.kind {
+                            if mac.params.iter().any(|p| p.value.eq_ignore_ascii_case(n)) {
+                                param_name = Some(n.clone());
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(target) = param_name {
+                let mut spans = Vec::new();
+                for p in &mac.params {
+                    if p.value.eq_ignore_ascii_case(&target) {
+                        spans.push(p.span);
+                    }
+                }
+                for tok in &tokens {
+                    if tok.span.start >= mac.span.start && tok.span.end <= mac.span.end {
+                        if let TokenKind::MacroIdent(n) = &tok.kind {
+                            if n.eq_ignore_ascii_case(&target) {
+                                spans.push(Span::new(tok.span.start + 1, tok.span.end));
+                            }
+                        }
+                    }
+                }
+                spans.sort_by_key(|s| (s.start, s.end));
+                spans.dedup();
+                if spans.len() >= 2 {
+                    let ranges = spans
+                        .into_iter()
+                        .map(|sp| span_to_lsp_range(source, sp))
+                        .collect();
+                    return Some(json_obj(vec![
+                        ("ranges", json_arr(ranges)),
+                        ("wordPattern", json_str("[A-Za-z_][A-Za-z0-9_]*")),
+                    ]));
+                }
+            }
+        }
+    }
+
+    // 2. Local CTE names within a single query
+    let check_query = |q: &Query| -> Option<JsonValue> {
+        let cte_name = find_cte_name_at_offset_in_query(q, offset)?;
+        let mut spans = Vec::new();
+        collect_cte_spans_in_query(q, &cte_name, &mut spans);
+        spans.sort_by_key(|s| (s.start, s.end));
+        spans.dedup();
+        if spans.len() >= 2 {
+            let ranges = spans
+                .into_iter()
+                .map(|sp| span_to_lsp_range(source, sp))
+                .collect();
+            Some(json_obj(vec![
+                ("ranges", json_arr(ranges)),
+                ("wordPattern", json_str("[A-Za-z_][A-Za-z0-9_]*")),
+            ]))
+        } else {
+            None
+        }
+    };
+
+    for item in &parsed.value {
+        match item {
+            FileItem::Model(m) => {
+                if let Some(q) = &m.query {
+                    if let Some(res) = check_query(q) {
+                        return Some(res);
+                    }
+                }
+            }
+            FileItem::Audit(a) => {
+                if let Some(res) = check_query(&a.query) {
+                    return Some(res);
+                }
+            }
+            FileItem::Statement(stmt) => match stmt {
+                Statement::Query(q) => {
+                    if let Some(res) = check_query(q) {
+                        return Some(res);
+                    }
+                }
+                Statement::CreateView(cv) => {
+                    if let Some(res) = check_query(&cv.query) {
+                        return Some(res);
+                    }
+                }
+                Statement::CreateMaterializedView(cmv) => {
+                    if let Some(res) = check_query(&cmv.query) {
+                        return Some(res);
+                    }
+                }
+                Statement::Insert(ins) => {
+                    if let Some(res) = check_query(&ins.source) {
+                        return Some(res);
+                    }
+                }
+                _ => {}
+            },
+            FileItem::Macro(_) | FileItem::Error(_) => {}
+        }
+    }
+
+    None
 }
 
 fn hover_markdown(md: &str) -> JsonValue {

@@ -2508,3 +2508,294 @@ pub(crate) fn cmd_lint(target: &Path, flags: &[String]) {
         process::exit(1);
     }
 }
+
+fn stats_model_kind_label(kind: &ModelKind) -> &'static str {
+    match kind {
+        ModelKind::View => "VIEW",
+        ModelKind::Full => "FULL",
+        ModelKind::IncrementalByTimeRange { .. } => "INCREMENTAL_BY_TIME_RANGE",
+        ModelKind::IncrementalByUniqueKey { .. } => "INCREMENTAL_BY_UNIQUE_KEY",
+        ModelKind::MaterializedView { .. } => "MATERIALIZED_VIEW",
+        ModelKind::ScdType2 { .. } => "SCD_TYPE_2",
+        ModelKind::Seed => "SEED",
+        ModelKind::External => "EXTERNAL",
+    }
+}
+
+fn stats_storage_label(storage: Option<&StorageSpec>) -> &'static str {
+    match storage {
+        Some(StorageSpec::Doris(_)) => "DORIS",
+        Some(StorageSpec::Iceberg(_)) => "ICEBERG",
+        Some(StorageSpec::HybridTiered(_)) => "HYBRID_TIERED",
+        None => "VIRTUAL",
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+pub(crate) fn cmd_stats(root: &Path, flags: &[String]) {
+    let mut env_override: Option<String> = None;
+    let mut json_output = false;
+
+    let mut i = 0;
+    while i < flags.len() {
+        match flags[i].as_str() {
+            "--env" => {
+                if let Some(v) = flags.get(i + 1) {
+                    env_override = Some(v.clone());
+                    i += 2;
+                } else {
+                    eprintln!("error: `--env` requires a value");
+                    process::exit(2);
+                }
+            }
+            "--json" => {
+                json_output = true;
+                i += 1;
+            }
+            other => {
+                eprintln!("error: unknown flag `{other}`");
+                process::exit(2);
+            }
+        }
+    }
+
+    let project = match load_project(root) {
+        Ok(p) => p,
+        Err(errs) => {
+            for e in errs {
+                eprintln!("{e}");
+            }
+            process::exit(1);
+        }
+    };
+    let env_name = env_override.unwrap_or_else(|| project.config.default_env.clone());
+    let dag = match build_dag(&project) {
+        Ok(d) => d,
+        Err(errs) => {
+            for e in errs {
+                eprintln!("dag error: {e}");
+            }
+            process::exit(1);
+        }
+    };
+
+    // File & SQL line counts across models, macros, audits
+    let mut sql_paths = Vec::new();
+    for rel in [
+        &project.config.models_dir,
+        &project.config.macros_dir,
+        &project.config.audits_dir,
+    ] {
+        let dir = root.join(rel);
+        if dir.exists() {
+            collect_sql_files_recursive(&dir, &mut sql_paths);
+        }
+    }
+    sql_paths.sort();
+    sql_paths.dedup();
+    let sql_files = sql_paths.len();
+    let mut sql_lines = 0usize;
+    for p in &sql_paths {
+        if let Ok(src) = fs::read_to_string(p) {
+            sql_lines += src.lines().count();
+        }
+    }
+
+    let mut by_kind: BTreeMap<String, usize> = BTreeMap::new();
+    let mut by_storage: BTreeMap<String, usize> = BTreeMap::new();
+    let mut models_with_audits = 0usize;
+    for m in &project.models {
+        *by_kind
+            .entry(stats_model_kind_label(&m.def.header.kind).to_string())
+            .or_default() += 1;
+        *by_storage
+            .entry(stats_storage_label(m.def.header.storage.as_ref()).to_string())
+            .or_default() += 1;
+        if !m.def.header.audits.is_empty() {
+            models_with_audits += 1;
+        }
+    }
+
+    let model_count = dag.topo_order.len();
+    let mut edge_count = 0usize;
+    let mut ext_sources: BTreeSet<String> = BTreeSet::new();
+    let mut root_models = 0usize;
+    let mut parents_with_children: BTreeSet<CanonicalTableRef> = BTreeSet::new();
+    let mut depths: BTreeMap<CanonicalTableRef, usize> = BTreeMap::new();
+    let mut max_depth = 0usize;
+
+    for name in &dag.topo_order {
+        let node = &dag.nodes[name];
+        edge_count += node.upstream_models.len();
+        if node.upstream_models.is_empty() {
+            root_models += 1;
+        }
+        for ext in &node.external_sources {
+            ext_sources.insert(ext.display_fqn());
+        }
+        let mut d = 1usize;
+        for up in &node.upstream_models {
+            parents_with_children.insert(up.clone());
+            if let Some(&ud) = depths.get(up) {
+                if ud + 1 > d {
+                    d = ud + 1;
+                }
+            }
+        }
+        depths.insert(name.clone(), d);
+        if d > max_depth {
+            max_depth = d;
+        }
+    }
+    let leaf_models = dag
+        .topo_order
+        .iter()
+        .filter(|n| !parents_with_children.contains(*n))
+        .count();
+    let external_source_count = ext_sources.len();
+
+    let macro_count = project.macros.iter().count();
+    let custom_audit_count = project.audits.len();
+    let audit_coverage_pct = (models_with_audits * 100)
+        .checked_div(model_count)
+        .unwrap_or(100);
+
+    let test_specs = load_project_tests(root).unwrap_or_default();
+    let unit_test_count = test_specs.len();
+    let mut tested_models: BTreeSet<String> = BTreeSet::new();
+    for spec in &test_specs {
+        let spec_lc = spec.model.to_ascii_lowercase();
+        for m in &project.models {
+            if model_matches_needle(m, &spec_lc) {
+                tested_models.insert(m.canonical_name.display_fqn());
+            }
+        }
+    }
+    let models_with_tests = tested_models.len();
+    let test_coverage_pct = (models_with_tests * 100)
+        .checked_div(model_count)
+        .unwrap_or(100);
+
+    if json_output {
+        let map_to_json = |m: &BTreeMap<String, usize>| {
+            let mut obj = BTreeMap::new();
+            for (k, v) in m {
+                obj.insert(
+                    k.clone(),
+                    JsonValue::Int(i64::try_from(*v).unwrap_or(i64::MAX)),
+                );
+            }
+            JsonValue::Object(obj)
+        };
+
+        let mut dag_obj = BTreeMap::new();
+        dag_obj.insert(
+            "edges".to_string(),
+            JsonValue::Int(i64::try_from(edge_count).unwrap_or(i64::MAX)),
+        );
+        dag_obj.insert(
+            "roots".to_string(),
+            JsonValue::Int(i64::try_from(root_models).unwrap_or(i64::MAX)),
+        );
+        dag_obj.insert(
+            "leaves".to_string(),
+            JsonValue::Int(i64::try_from(leaf_models).unwrap_or(i64::MAX)),
+        );
+        dag_obj.insert(
+            "max_depth".to_string(),
+            JsonValue::Int(i64::try_from(max_depth).unwrap_or(i64::MAX)),
+        );
+
+        let mut cov_obj = BTreeMap::new();
+        cov_obj.insert(
+            "models_with_audits".to_string(),
+            JsonValue::Int(i64::try_from(models_with_audits).unwrap_or(i64::MAX)),
+        );
+        cov_obj.insert(
+            "audit_coverage_pct".to_string(),
+            JsonValue::Int(i64::try_from(audit_coverage_pct).unwrap_or(i64::MAX)),
+        );
+        cov_obj.insert(
+            "models_with_tests".to_string(),
+            JsonValue::Int(i64::try_from(models_with_tests).unwrap_or(i64::MAX)),
+        );
+        cov_obj.insert(
+            "test_coverage_pct".to_string(),
+            JsonValue::Int(i64::try_from(test_coverage_pct).unwrap_or(i64::MAX)),
+        );
+
+        let mut root_obj = BTreeMap::new();
+        root_obj.insert(
+            "project".to_string(),
+            JsonValue::String(project.config.project_name),
+        );
+        root_obj.insert("env".to_string(), JsonValue::String(env_name));
+        root_obj.insert(
+            "sql_files".to_string(),
+            JsonValue::Int(i64::try_from(sql_files).unwrap_or(i64::MAX)),
+        );
+        root_obj.insert(
+            "sql_lines".to_string(),
+            JsonValue::Int(i64::try_from(sql_lines).unwrap_or(i64::MAX)),
+        );
+        root_obj.insert(
+            "model_count".to_string(),
+            JsonValue::Int(i64::try_from(model_count).unwrap_or(i64::MAX)),
+        );
+        root_obj.insert(
+            "macro_count".to_string(),
+            JsonValue::Int(i64::try_from(macro_count).unwrap_or(i64::MAX)),
+        );
+        root_obj.insert(
+            "custom_audit_count".to_string(),
+            JsonValue::Int(i64::try_from(custom_audit_count).unwrap_or(i64::MAX)),
+        );
+        root_obj.insert(
+            "unit_test_count".to_string(),
+            JsonValue::Int(i64::try_from(unit_test_count).unwrap_or(i64::MAX)),
+        );
+        root_obj.insert(
+            "external_source_count".to_string(),
+            JsonValue::Int(i64::try_from(external_source_count).unwrap_or(i64::MAX)),
+        );
+        root_obj.insert("by_kind".to_string(), map_to_json(&by_kind));
+        root_obj.insert("by_storage".to_string(), map_to_json(&by_storage));
+        root_obj.insert("dag".to_string(), JsonValue::Object(dag_obj));
+        root_obj.insert("coverage".to_string(), JsonValue::Object(cov_obj));
+        println!("{}", JsonValue::Object(root_obj).to_json_string());
+        return;
+    }
+
+    println!(
+        "Project Stats: `{}` (env={env_name})",
+        project.config.project_name
+    );
+    println!("  SQL files: {sql_files} ({sql_lines} lines)");
+    println!(
+        "  Entities:  models={model_count}, macros={macro_count}, custom_audits={custom_audit_count}, unit_tests={unit_test_count}, external_sources={external_source_count}"
+    );
+    let kind_parts: Vec<String> = by_kind.iter().map(|(k, v)| format!("{k}={v}")).collect();
+    println!(
+        "  Kinds:     {}",
+        if kind_parts.is_empty() {
+            "(none)".to_string()
+        } else {
+            kind_parts.join(", ")
+        }
+    );
+    let stor_parts: Vec<String> = by_storage.iter().map(|(k, v)| format!("{k}={v}")).collect();
+    println!(
+        "  Storage:   {}",
+        if stor_parts.is_empty() {
+            "(none)".to_string()
+        } else {
+            stor_parts.join(", ")
+        }
+    );
+    println!(
+        "  DAG:       edges={edge_count}, roots={root_models}, leaves={leaf_models}, max_depth={max_depth}"
+    );
+    println!(
+        "  Coverage:  audits={models_with_audits}/{model_count} ({audit_coverage_pct}%), tests={models_with_tests}/{model_count} ({test_coverage_pct}%)"
+    );
+}

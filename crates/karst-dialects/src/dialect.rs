@@ -19,6 +19,7 @@ pub enum SourceDialect {
     Oracle,
     Databricks,
     Sqlite,
+    StarRocks,
 }
 
 impl SourceDialect {
@@ -39,8 +40,9 @@ impl SourceDialect {
             "oracle" | "ora" | "plsql" => Ok(Self::Oracle),
             "databricks" | "dbx" => Ok(Self::Databricks),
             "sqlite" | "sqlite3" => Ok(Self::Sqlite),
+            "starrocks" | "sr" => Ok(Self::StarRocks),
             other => Err(format!(
-                "unknown source dialect `{other}` (expected doris, spark, hive, postgres, trino, snowflake, bigquery, clickhouse, duckdb, mysql, redshift, tsql, oracle, databricks, or sqlite)"
+                "unknown source dialect `{other}` (expected doris, spark, hive, postgres, trino, snowflake, bigquery, clickhouse, duckdb, mysql, redshift, tsql, oracle, databricks, sqlite, or starrocks)"
             )),
         }
     }
@@ -63,6 +65,7 @@ impl SourceDialect {
             Self::Oracle => "oracle",
             Self::Databricks => "databricks",
             Self::Sqlite => "sqlite",
+            Self::StarRocks => "starrocks",
         }
     }
 }

@@ -1382,3 +1382,90 @@ fn lsp_document_links_resolve_models_macros_and_seed_files() {
     );
     let _ = fs::remove_dir_all(&seed_tmp);
 }
+
+#[test]
+fn lsp_linked_editing_range_links_macro_params_and_local_ctes() {
+    let root = fs::canonicalize(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/lakehouse"),
+    )
+    .unwrap();
+    let math_path = root.join("macros/math.sql");
+    let math_uri = path_to_uri(&math_path);
+    let math_src = fs::read_to_string(&math_path).unwrap();
+
+    let silver_path = root.join("models/silver_orders.sql");
+    let silver_uri = path_to_uri(&silver_path);
+    let silver_src = fs::read_to_string(&silver_path).unwrap();
+
+    let mut srv = LspServer::new();
+    let init_out = srv.handle_message(
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{}}}"#,
+    );
+    let init_json = parse_json(&init_out[0]).expect("parse initialize");
+    assert_eq!(
+        init_json
+            .get("result")
+            .and_then(|r| r.get("capabilities"))
+            .and_then(|c| c.get("linkedEditingRangeProvider"))
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+
+    srv.handle_message(&format!(
+        r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"{math_uri}","languageId":"sql","version":1,"text":{}}}}}}}"#,
+        JsonValue::String(math_src.clone()).to_json_string()
+    ));
+    srv.handle_message(&format!(
+        r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"{silver_uri}","languageId":"sql","version":1,"text":{}}}}}}}"#,
+        JsonValue::String(silver_src.clone()).to_json_string()
+    ));
+
+    // 1. Macro parameter `den` in `MACRO safe_div(num, den)` (line 1, on `den`) -> 3 ranges (decl + 2x @den without `@`)
+    let math_line1 = math_src.lines().nth(1).unwrap();
+    let col_den = math_line1.find("den").unwrap() + 1;
+    let mac_out = srv.handle_message(&format!(
+        r#"{{"jsonrpc":"2.0","id":2,"method":"textDocument/linkedEditingRange","params":{{"textDocument":{{"uri":"{math_uri}"}},"position":{{"line":1,"character":{col_den}}}}}}}"#
+    ));
+    let mac_json = parse_json(&mac_out[0]).unwrap();
+    let mac_res = mac_json
+        .get("result")
+        .expect("macro linkedEditingRange result");
+    let mac_ranges = mac_res
+        .get("ranges")
+        .and_then(JsonValue::as_array)
+        .expect("macro ranges array");
+    assert_eq!(
+        mac_ranges.len(),
+        4,
+        "expected 4 ranges for `den`: {mac_ranges:?}"
+    );
+    assert_eq!(
+        mac_res.get("wordPattern").and_then(JsonValue::as_str),
+        Some("[A-Za-z_][A-Za-z0-9_]*")
+    );
+
+    // 2. Local CTE `deduped` in `silver_orders.sql` (line 20, `WITH deduped AS (`) -> 2 ranges
+    let dedup_line = silver_src.lines().nth(20).unwrap();
+    let col_dedup = dedup_line.find("deduped").unwrap() + 1;
+    let cte_out = srv.handle_message(&format!(
+        r#"{{"jsonrpc":"2.0","id":3,"method":"textDocument/linkedEditingRange","params":{{"textDocument":{{"uri":"{silver_uri}"}},"position":{{"line":20,"character":{col_dedup}}}}}}}"#
+    ));
+    let cte_json = parse_json(&cte_out[0]).unwrap();
+    let cte_ranges = cte_json
+        .get("result")
+        .and_then(|r| r.get("ranges"))
+        .and_then(JsonValue::as_array)
+        .expect("CTE ranges array");
+    assert_eq!(
+        cte_ranges.len(),
+        2,
+        "expected 2 ranges for `deduped`: {cte_ranges:?}"
+    );
+
+    // 3. Regular SQL keyword (`SELECT` on line 31) -> null
+    let kw_out = srv.handle_message(&format!(
+        r#"{{"jsonrpc":"2.0","id":4,"method":"textDocument/linkedEditingRange","params":{{"textDocument":{{"uri":"{silver_uri}"}},"position":{{"line":31,"character":2}}}}}}"#
+    ));
+    let kw_json = parse_json(&kw_out[0]).unwrap();
+    assert_eq!(kw_json.get("result"), Some(&JsonValue::Null));
+}

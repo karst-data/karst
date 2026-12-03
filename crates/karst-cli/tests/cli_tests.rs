@@ -3309,3 +3309,130 @@ fn cli_sqlite_transpile_lint_and_lsp_document_link() {
         "expected documentLink targeting models/silver_orders.sql"
     );
 }
+
+#[test]
+fn cli_starrocks_transpile_stats_and_lsp_linked_editing() {
+    let tmp = TempDir::new("karst_cli_4y_e2e");
+
+    // 1. `karst transpile --from starrocks --explain`
+    let sr_path = tmp.path().join("sr_query.sql");
+    fs::write(
+        &sr_path,
+        "CREATE TABLE sr_t (id BIGINT(20), ok TINYINT(1));\n\
+         SELECT ARRAY_LENGTH(tags), PARSE_JSON(raw), GET_JSON_STRING(meta, '$.k'), DATE_TRUNC('DAY', ts), DAYS_ADD(ts, 3), a || b FROM sr_t;\n",
+    )
+    .unwrap();
+    let tr_out = run_karst(&[
+        "transpile",
+        sr_path.to_str().unwrap(),
+        "--from",
+        "starrocks",
+        "--explain",
+    ]);
+    assert!(
+        tr_out.status.success(),
+        "transpile --from starrocks failed: {}",
+        stderr_str(&tr_out)
+    );
+    let tr_sql = stdout_str(&tr_out);
+    assert!(tr_sql.contains("id BIGINT"));
+    assert!(tr_sql.contains("ok BOOLEAN"));
+    assert!(tr_sql.contains("ARRAY_SIZE(tags)"));
+    assert!(tr_sql.contains("JSON_PARSE(raw)"));
+    assert!(tr_sql.contains("JSON_EXTRACT_STRING(meta, '$.k')"));
+    assert!(tr_sql.contains("DATE_TRUNC(ts, 'day')"));
+    assert!(tr_sql.contains("DATE_ADD(ts, INTERVAL 3 DAY)"));
+    assert!(tr_sql.contains("CONCAT(a, b)"));
+
+    // 2. `karst stats examples/lakehouse --json`
+    let lh_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/lakehouse");
+    let stats_out = run_karst(&["stats", lh_dir.to_str().unwrap(), "--json"]);
+    assert!(
+        stats_out.status.success(),
+        "stats examples/lakehouse failed: stdout={} stderr={}",
+        stdout_str(&stats_out),
+        stderr_str(&stats_out)
+    );
+    let stats_json = parse_json(&stdout_str(&stats_out)).expect("parse stats json");
+    assert_eq!(
+        stats_json.get("model_count").and_then(JsonValue::as_i64),
+        Some(3)
+    );
+    assert_eq!(
+        stats_json.get("macro_count").and_then(JsonValue::as_i64),
+        Some(1)
+    );
+    assert_eq!(
+        stats_json
+            .get("custom_audit_count")
+            .and_then(JsonValue::as_i64),
+        Some(1)
+    );
+    let dag = stats_json.get("dag").expect("stats dag");
+    assert_eq!(dag.get("edges").and_then(JsonValue::as_i64), Some(1));
+    assert_eq!(dag.get("max_depth").and_then(JsonValue::as_i64), Some(2));
+    let cov = stats_json.get("coverage").expect("stats coverage");
+    assert_eq!(
+        cov.get("models_with_audits").and_then(JsonValue::as_i64),
+        Some(1)
+    );
+
+    // 3. `karst lsp` `textDocument/linkedEditingRange` on `examples/lakehouse/macros/math.sql`
+    let lh_canon = fs::canonicalize(&lh_dir).unwrap();
+    let root_uri = format!("file://{}", lh_canon.display());
+    let math_path = lh_canon.join("macros/math.sql");
+    let math_uri = format!("file://{}", math_path.display());
+    let math_src = fs::read_to_string(&math_path).unwrap();
+    let math_line1 = math_src.lines().nth(1).unwrap();
+    let col_den = math_line1.find("den").unwrap() + 1;
+
+    let lsp_payload = format!(
+        "{}{}{}{}{}",
+        frame_lsp(&format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"rootUri":"{root_uri}","capabilities":{{}}}}}}"#
+        )),
+        frame_lsp(&format!(
+            r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"{math_uri}","languageId":"sql","version":1,"text":{}}}}}}}"#,
+            JsonValue::String(math_src).to_json_string()
+        )),
+        frame_lsp(&format!(
+            r#"{{"jsonrpc":"2.0","id":2,"method":"textDocument/linkedEditingRange","params":{{"textDocument":{{"uri":"{math_uri}"}},"position":{{"line":1,"character":{col_den}}}}}}}"#
+        )),
+        frame_lsp(r#"{"jsonrpc":"2.0","id":3,"method":"shutdown","params":null}"#),
+        frame_lsp(r#"{"jsonrpc":"2.0","method":"exit","params":null}"#),
+    );
+    let mut child = Command::new(karst_bin())
+        .arg("lsp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn karst lsp");
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(lsp_payload.as_bytes())
+        .expect("write lsp payload");
+    let lsp_out = child.wait_with_output().expect("wait karst lsp");
+    assert!(
+        lsp_out.status.success(),
+        "karst lsp failed: {}",
+        stderr_str(&lsp_out)
+    );
+    let mut reader = std::io::BufReader::new(std::io::Cursor::new(lsp_out.stdout));
+    let mut found_linked = false;
+    while let Some(msg) = read_lsp_message(&mut reader).expect("read lsp message") {
+        let json = parse_json(&msg).expect("parse lsp json");
+        if json.get("id").and_then(JsonValue::as_i64) == Some(2) {
+            let ranges = json
+                .get("result")
+                .and_then(|r| r.get("ranges"))
+                .and_then(JsonValue::as_array)
+                .expect("linkedEditingRange ranges");
+            assert_eq!(ranges.len(), 4, "expected 4 ranges for den: {ranges:?}");
+            found_linked = true;
+        }
+    }
+    assert!(found_linked, "expected id=2 linkedEditingRange response");
+}

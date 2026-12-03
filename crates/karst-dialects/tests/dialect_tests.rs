@@ -413,6 +413,10 @@ fn all_dialects_transpile_output_formats_idempotently() {
             SourceDialect::Sqlite,
             "SELECT IFNULL(a, 0), TOTAL(amt), STRFTIME('%Y-%m-%d', ts) FROM t;",
         ),
+        (
+            SourceDialect::StarRocks,
+            "SELECT ARRAY_LENGTH(tags), PARSE_JSON(raw), DAYS_ADD(ts, 2) FROM t;",
+        ),
     ];
 
     for (dialect, sql) in cases {
@@ -808,6 +812,70 @@ FROM sqlite_events;
     assert!(res.sql.contains("JSON_EXTRACT_STRING(meta, '$.tier')"));
     assert!(res.sql.contains("FORMAT('%s:%d', name, id)"));
     assert!(res.sql.contains("CONCAT(name, '_', code)"));
+    assert!(!res.notes.is_empty());
+
+    assert_clean_doris_parse(&res.sql);
+}
+
+#[test]
+fn starrocks_to_doris_rewrites_and_round_trips() {
+    assert_eq!(
+        SourceDialect::parse("starrocks"),
+        Ok(SourceDialect::StarRocks)
+    );
+    assert_eq!(SourceDialect::parse("sr"), Ok(SourceDialect::StarRocks));
+
+    let sr_sql = r#"
+CREATE TABLE sr_events (
+  id BIGINT(20) NOT NULL,
+  is_ok TINYINT(1),
+  raw_bin VARBINARY(64),
+  ts DATETIME,
+  payload JSON
+);
+
+SELECT
+  ARRAY_LENGTH(tags) AS tag_cnt,
+  PARSE_JSON(raw) AS parsed,
+  GET_JSON_STRING(meta, '$.plan') AS plan_tier,
+  GET_JSON_INT(meta, '$.cnt') AS cnt_val,
+  GET_JSON_DOUBLE(meta, '$.score') AS score_val,
+  GET_JSON_BOOL(meta, '$.active') AS active_flag,
+  JSON_QUERY(meta, '$.nested') AS nested_json,
+  DATE_TRUNC('DAY', ts) AS day_bucket,
+  DAYS_ADD(ts, 7) AS plus_7d,
+  DAYS_SUB(ts, 1) AS minus_1d,
+  IFNULL(code, 'NA') AS safe_code,
+  TO_DATE(ts) AS d,
+  TO_DATETIME(ts_str) AS dt,
+  CURRENT_TIMESTAMP() AS cur_ts,
+  a || ':' || b AS ab
+FROM sr_events;
+"#;
+
+    let res =
+        transpile_sql(sr_sql, SourceDialect::StarRocks).expect("starrocks transpile succeeds");
+    assert!(res.sql.contains("id BIGINT"));
+    assert!(res.sql.contains("is_ok BOOLEAN"));
+    assert!(res.sql.contains("raw_bin VARBINARY"));
+    assert!(res.sql.contains("ts DATETIME(6)"));
+    assert!(res.sql.contains("payload JSON"));
+
+    assert!(res.sql.contains("ARRAY_SIZE(tags)"));
+    assert!(res.sql.contains("JSON_PARSE(raw)"));
+    assert!(res.sql.contains("JSON_EXTRACT_STRING(meta, '$.plan')"));
+    assert!(res.sql.contains("JSON_EXTRACT_INT(meta, '$.cnt')"));
+    assert!(res.sql.contains("JSON_EXTRACT_DOUBLE(meta, '$.score')"));
+    assert!(res.sql.contains("JSON_EXTRACT_BOOL(meta, '$.active')"));
+    assert!(res.sql.contains("JSON_EXTRACT(meta, '$.nested')"));
+    assert!(res.sql.contains("DATE_TRUNC(ts, 'day')"));
+    assert!(res.sql.contains("DATE_ADD(ts, INTERVAL 7 DAY)"));
+    assert!(res.sql.contains("DATE_SUB(ts, INTERVAL 1 DAY)"));
+    assert!(res.sql.contains("COALESCE(code, 'NA')"));
+    assert!(res.sql.contains("CAST(ts AS DATE)"));
+    assert!(res.sql.contains("CAST(ts_str AS DATETIME(6))"));
+    assert!(res.sql.contains("NOW()"));
+    assert!(res.sql.contains("CONCAT(a, ':', b)"));
     assert!(!res.notes.is_empty());
 
     assert_clean_doris_parse(&res.sql);
