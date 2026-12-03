@@ -787,3 +787,94 @@ fn lsp_signature_help_resolves_project_macros_builtins_and_doris_functions() {
         Some("DATE_TRUNC(datetime, unit)")
     );
 }
+
+#[test]
+fn lsp_folding_ranges_and_inlay_hints_cover_models_comments_and_macros() {
+    let root = fs::canonicalize(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/lakehouse"),
+    )
+    .unwrap();
+    let root_uri = path_to_uri(&root);
+    let doc_uri = path_to_uri(&root.join("models/fold_inlay_4s.sql"));
+    let src = "\
+-- comment line 1
+-- comment line 2
+MODEL (
+  name lakehouse.gold.fold_inlay_4s,
+  kind VIEW
+);
+SELECT
+  @safe_div(revenue, qty) AS avg_rev,
+  @if(@env = 'prod', 1, 0) AS is_prod
+FROM t;";
+
+    let mut srv = LspServer::new();
+    let init_out = srv.handle_message(&format!(
+        r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"rootUri":"{root_uri}","capabilities":{{}}}}}}"#
+    ));
+    let init_json = parse_json(&init_out[0]).expect("parse initialize");
+    let caps = init_json
+        .get("result")
+        .and_then(|r| r.get("capabilities"))
+        .expect("capabilities object");
+    assert_eq!(
+        caps.get("foldingRangeProvider")
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        caps.get("inlayHintProvider").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+
+    srv.handle_message(&format!(
+        r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"{doc_uri}","languageId":"sql","version":1,"text":{}}}}}}}"#,
+        JsonValue::String(src.to_string()).to_json_string()
+    ));
+
+    let fold_out = srv.handle_message(&format!(
+        r#"{{"jsonrpc":"2.0","id":2,"method":"textDocument/foldingRange","params":{{"textDocument":{{"uri":"{doc_uri}"}}}}}}"#
+    ));
+    let fold_json = parse_json(&fold_out[0]).unwrap();
+    let folds = fold_json
+        .get("result")
+        .and_then(JsonValue::as_array)
+        .expect("foldingRange array");
+    assert!(
+        folds.iter().any(|f| {
+            f.get("startLine").and_then(JsonValue::as_i64) == Some(0)
+                && f.get("endLine").and_then(JsonValue::as_i64) == Some(1)
+                && f.get("kind").and_then(JsonValue::as_str) == Some("comment")
+        }),
+        "expected comment fold 0..1 in {folds:?}"
+    );
+    assert!(
+        folds.iter().any(|f| {
+            f.get("startLine").and_then(JsonValue::as_i64) == Some(2)
+                && f.get("endLine").and_then(JsonValue::as_i64).unwrap_or(0) >= 5
+        }),
+        "expected MODEL fold starting at line 2 in {folds:?}"
+    );
+
+    let hint_out = srv.handle_message(&format!(
+        r#"{{"jsonrpc":"2.0","id":3,"method":"textDocument/inlayHint","params":{{"textDocument":{{"uri":"{doc_uri}"}},"range":{{"start":{{"line":0,"character":0}},"end":{{"line":20,"character":0}}}}}}}}"#
+    ));
+    let hint_json = parse_json(&hint_out[0]).unwrap();
+    let hints = hint_json
+        .get("result")
+        .and_then(JsonValue::as_array)
+        .expect("inlayHint array");
+    let labels: Vec<&str> = hints
+        .iter()
+        .filter_map(|h| h.get("label").and_then(JsonValue::as_str))
+        .collect();
+    for expected in ["num:", "den:", "cond:", "then_expr:", "else_expr:"] {
+        assert!(
+            labels.contains(&expected),
+            "expected inlay hint `{expected}` in {labels:?}"
+        );
+    }
+    assert!(hints
+        .iter()
+        .all(|h| h.get("kind").and_then(JsonValue::as_i64) == Some(2)));
+}

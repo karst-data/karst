@@ -12,11 +12,11 @@ use karst_core::{
 use karst_semantics::{extract_file_dependencies, CanonicalTableRef};
 use karst_syntax::ast::{FileItem, MacroDef, ModelKind, Query, SelectItem, SetExpr, Statement};
 use karst_syntax::lexer::tokenize;
-use karst_syntax::token::{TokenKind, TriviaStore};
+use karst_syntax::token::{TokenKind, TriviaKind, TriviaStore};
 use karst_syntax::{format_file, format_sql, parse_file, Severity, Span};
 
 use crate::protocol::{
-    full_document_range, json_arr, json_int, json_obj, json_str, lsp_pos_to_offset,
+    full_document_range, json_arr, json_bool, json_int, json_obj, json_str, lsp_pos_to_offset,
     offset_to_lsp_pos, path_to_uri, span_to_lsp_range, uri_to_path,
 };
 
@@ -1521,6 +1521,238 @@ pub fn signature_help(
         ("activeSignature", json_int(0)),
         ("activeParameter", json_int(active as i64)),
     ]))
+}
+
+fn push_fold_span(
+    source: &str,
+    span: Span,
+    kind: Option<&'static str>,
+    seen: &mut BTreeMap<(u32, u32), Option<&'static str>>,
+) {
+    if span.start >= span.end {
+        return;
+    }
+    let (start_line, _) = offset_to_lsp_pos(source, span.start);
+    let end_off = span.end.saturating_sub(1).max(span.start);
+    let (end_line, _) = offset_to_lsp_pos(source, end_off);
+    if start_line < end_line {
+        seen.entry((start_line, end_line)).or_insert(kind);
+    }
+}
+
+fn collect_cte_folds(
+    source: &str,
+    query: &Query,
+    seen: &mut BTreeMap<(u32, u32), Option<&'static str>>,
+) {
+    for cte in &query.with {
+        push_fold_span(source, cte.query.span, None, seen);
+        collect_cte_folds(source, &cte.query, seen);
+    }
+}
+
+/// Compute foldable ranges for models, CTEs, macros, audits, DDL, and comment blocks.
+#[must_use]
+pub fn folding_ranges(source: &str) -> Vec<JsonValue> {
+    let mut seen: BTreeMap<(u32, u32), Option<&'static str>> = BTreeMap::new();
+    let parsed = parse_file(source);
+
+    for item in &parsed.value {
+        match item {
+            FileItem::Model(m) => {
+                push_fold_span(source, m.header.span, None, &mut seen);
+                push_fold_span(source, m.span, None, &mut seen);
+                if let Some(q) = &m.query {
+                    collect_cte_folds(source, q, &mut seen);
+                }
+            }
+            FileItem::Macro(mac) => {
+                push_fold_span(source, mac.span, None, &mut seen);
+            }
+            FileItem::Audit(aud) => {
+                push_fold_span(source, aud.span, None, &mut seen);
+                collect_cte_folds(source, &aud.query, &mut seen);
+            }
+            FileItem::Statement(stmt) => match stmt {
+                Statement::Query(q) => {
+                    push_fold_span(source, q.span, None, &mut seen);
+                    collect_cte_folds(source, q, &mut seen);
+                }
+                Statement::CreateTable(ct) => {
+                    push_fold_span(source, ct.span, None, &mut seen);
+                }
+                Statement::CreateView(cv) => {
+                    push_fold_span(source, cv.span, None, &mut seen);
+                    collect_cte_folds(source, &cv.query, &mut seen);
+                }
+                Statement::CreateMaterializedView(cmv) => {
+                    push_fold_span(source, cmv.span, None, &mut seen);
+                    collect_cte_folds(source, &cmv.query, &mut seen);
+                }
+                Statement::Insert(ins) => {
+                    push_fold_span(source, ins.span, None, &mut seen);
+                    collect_cte_folds(source, &ins.source, &mut seen);
+                }
+                _ => {}
+            },
+            FileItem::Error(_) => {}
+        }
+    }
+
+    let lex = tokenize(source);
+    let mut line_comment_lines: Vec<u32> = Vec::new();
+    for (_, list) in lex.trivia.iter() {
+        for tr in list {
+            match tr.kind {
+                TriviaKind::BlockComment => {
+                    push_fold_span(source, tr.span, Some("comment"), &mut seen);
+                }
+                TriviaKind::LineComment => {
+                    let (line, _) = offset_to_lsp_pos(source, tr.span.start);
+                    line_comment_lines.push(line);
+                }
+            }
+        }
+    }
+    line_comment_lines.sort_unstable();
+    line_comment_lines.dedup();
+    let mut idx = 0usize;
+    while idx < line_comment_lines.len() {
+        let run_start = line_comment_lines[idx];
+        let mut run_end = run_start;
+        while idx + 1 < line_comment_lines.len() && line_comment_lines[idx + 1] == run_end + 1 {
+            idx += 1;
+            run_end = line_comment_lines[idx];
+        }
+        if run_start < run_end {
+            seen.entry((run_start, run_end)).or_insert(Some("comment"));
+        }
+        idx += 1;
+    }
+
+    seen.into_iter()
+        .map(|((start_line, end_line), kind)| {
+            let mut entries = vec![
+                ("startLine", json_int(i64::from(start_line))),
+                ("endLine", json_int(i64::from(end_line))),
+            ];
+            if let Some(k) = kind {
+                entries.push(("kind", json_str(k)));
+            }
+            json_obj(entries)
+        })
+        .collect()
+}
+
+/// Emit parameter name inlay hints (`kind: 2`) on `@macro(...)` call arguments.
+#[must_use]
+pub fn inlay_hints(
+    uri: &str,
+    source: &str,
+    start_line: u32,
+    end_line: u32,
+    workspace_root: Option<&Path>,
+    open_docs: &BTreeMap<String, String>,
+) -> Vec<JsonValue> {
+    let lex = tokenize(source);
+    let tokens = &lex.tokens;
+    let mut loaded_project: Option<Option<LoadedProject>> = None;
+    let mut out = Vec::new();
+
+    for i in 0..tokens.len() {
+        let TokenKind::MacroIdent(macro_name) = &tokens[i].kind else {
+            continue;
+        };
+        if !matches!(tokens.get(i + 1).map(|t| &t.kind), Some(TokenKind::LParen)) {
+            continue;
+        }
+
+        let params: Option<Vec<String>> = match macro_name.to_ascii_lowercase().as_str() {
+            "if" => Some(vec![
+                "cond".to_string(),
+                "then_expr".to_string(),
+                "else_expr".to_string(),
+            ]),
+            "each" => Some(vec![
+                "items".to_string(),
+                "var".to_string(),
+                "expr".to_string(),
+            ]),
+            _ => find_local_macro(source, macro_name)
+                .map(|def| def.params.iter().map(|p| p.value.clone()).collect())
+                .or_else(|| {
+                    let project = loaded_project
+                        .get_or_insert_with(|| {
+                            resolve_project_root(uri, workspace_root)
+                                .and_then(|r| load_project_with_overrides(&r, open_docs))
+                        })
+                        .as_ref()?;
+                    let def = project.macros.get(macro_name)?;
+                    Some(def.params.iter().map(|p| p.value.clone()).collect())
+                }),
+        };
+        let Some(params) = params else {
+            continue;
+        };
+        if params.is_empty() {
+            continue;
+        }
+
+        let mut arg_starts: Vec<(usize, Span)> = Vec::new();
+        let mut depth = 1usize;
+        let mut arg_idx = 0usize;
+        let mut expect_arg_start = true;
+        for tok in &tokens[(i + 2)..] {
+            match tok.kind {
+                TokenKind::LParen => {
+                    if expect_arg_start && depth == 1 {
+                        arg_starts.push((arg_idx, tok.span));
+                        expect_arg_start = false;
+                    }
+                    depth += 1;
+                }
+                TokenKind::RParen => {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                TokenKind::Comma if depth == 1 => {
+                    arg_idx += 1;
+                    expect_arg_start = true;
+                }
+                TokenKind::Eof => break,
+                _ => {
+                    if depth == 1 && expect_arg_start {
+                        arg_starts.push((arg_idx, tok.span));
+                        expect_arg_start = false;
+                    }
+                }
+            }
+        }
+
+        for (idx, span) in arg_starts {
+            if let Some(param_name) = params.get(idx) {
+                let (line, col) = offset_to_lsp_pos(source, span.start);
+                if line >= start_line && line <= end_line {
+                    out.push(json_obj(vec![
+                        (
+                            "position",
+                            json_obj(vec![
+                                ("line", json_int(i64::from(line))),
+                                ("character", json_int(i64::from(col))),
+                            ]),
+                        ),
+                        ("label", json_str(format!("{param_name}:"))),
+                        ("kind", json_int(2)),
+                        ("paddingRight", json_bool(true)),
+                    ]));
+                }
+            }
+        }
+    }
+
+    out
 }
 
 fn hover_markdown(md: &str) -> JsonValue {

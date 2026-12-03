@@ -7,6 +7,7 @@ use crate::bigquery::BigQueryPass;
 use crate::clickhouse::ClickHousePass;
 use crate::dialect::{RewriteNote, RewritePass, SourceDialect, TranspileResult};
 use crate::duckdb::DuckDbPass;
+use crate::mysql::MySqlPass;
 use crate::postgres::PostgresPass;
 use crate::snowflake::SnowflakePass;
 use crate::spark_hive::SparkHivePass;
@@ -50,6 +51,10 @@ impl TranspilePipeline {
             }
             SourceDialect::DuckDb => {
                 passes.push(Box::new(DuckDbPass));
+                passes.push(Box::new(TypeMappingPass { source }));
+            }
+            SourceDialect::MySql => {
+                passes.push(Box::new(MySqlPass));
                 passes.push(Box::new(TypeMappingPass { source }));
             }
         }

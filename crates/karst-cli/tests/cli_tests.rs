@@ -2275,3 +2275,136 @@ fn cli_duckdb_transpile_inspect_and_lsp_signature_help() {
     }
     assert!(found_sig, "expected id=2 signatureHelp response");
 }
+
+#[test]
+fn cli_mysql_transpile_and_lsp_folding_inlay_hints() {
+    let dir = TempDir::new("phase4s");
+    let mysql_file = dir.path().join("mysql.sql");
+    fs::write(
+        &mysql_file,
+        "SELECT IFNULL(a, 0), ISNULL(deleted_at), JSON_UNQUOTE(JSON_EXTRACT(meta, '$.plan')), REGEXP_LIKE(p, '^/api'), CAST(x AS BIGINT UNSIGNED) FROM tbl;",
+    )
+    .expect("write mysql.sql");
+
+    let transpile_out = run_karst(&[
+        "transpile",
+        mysql_file.to_str().unwrap(),
+        "--from",
+        "mysql",
+        "--explain",
+    ]);
+    assert!(
+        transpile_out.status.success(),
+        "mysql transpile failed: {}",
+        stderr_str(&transpile_out)
+    );
+    let transpiled = stdout_str(&transpile_out);
+    assert!(
+        transpiled.contains("COALESCE")
+            && transpiled.contains("deleted_at IS NULL")
+            && transpiled.contains("JSON_EXTRACT_STRING")
+            && transpiled.contains("p REGEXP '^/api'")
+            && transpiled.contains("AS LARGEINT"),
+        "expected MySQL rewrites in:\n{transpiled}"
+    );
+    assert!(
+        stderr_str(&transpile_out).contains("mysql"),
+        "expected mysql provenance in:\n{}",
+        stderr_str(&transpile_out)
+    );
+
+    let root =
+        fs::canonicalize(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/lakehouse"))
+            .expect("canonicalize lakehouse");
+    let root_uri = format!("file://{}", root.display());
+    let doc_uri = format!("file://{}/models/cli_4s.sql", root.display());
+    let doc_src = "-- c1\n-- c2\nSELECT @safe_div(a, b) FROM t;";
+    let lsp_payload = format!(
+        "{}{}{}{}{}{}",
+        frame_lsp(&format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"rootUri":"{root_uri}","capabilities":{{}}}}}}"#
+        )),
+        frame_lsp(&format!(
+            r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"{doc_uri}","languageId":"sql","version":1,"text":{}}}}}}}"#,
+            JsonValue::String(doc_src.to_string()).to_json_string()
+        )),
+        frame_lsp(&format!(
+            r#"{{"jsonrpc":"2.0","id":2,"method":"textDocument/foldingRange","params":{{"textDocument":{{"uri":"{doc_uri}"}}}}}}"#
+        )),
+        frame_lsp(&format!(
+            r#"{{"jsonrpc":"2.0","id":3,"method":"textDocument/inlayHint","params":{{"textDocument":{{"uri":"{doc_uri}"}},"range":{{"start":{{"line":0,"character":0}},"end":{{"line":10,"character":0}}}}}}}}"#
+        )),
+        frame_lsp(r#"{"jsonrpc":"2.0","id":4,"method":"shutdown","params":null}"#),
+        frame_lsp(r#"{"jsonrpc":"2.0","method":"exit","params":null}"#),
+    );
+    let mut child = Command::new(karst_bin())
+        .arg("lsp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn karst lsp");
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(lsp_payload.as_bytes())
+        .expect("write lsp payload");
+    let lsp_out = child.wait_with_output().expect("wait karst lsp");
+    assert!(
+        lsp_out.status.success(),
+        "karst lsp failed: {}",
+        stderr_str(&lsp_out)
+    );
+    let mut reader = std::io::BufReader::new(std::io::Cursor::new(lsp_out.stdout));
+    let mut found_fold = false;
+    let mut found_inlay = false;
+    while let Some(msg) = read_lsp_message(&mut reader).expect("read lsp message") {
+        let json = parse_json(&msg).expect("parse lsp json");
+        match json.get("id").and_then(JsonValue::as_i64) {
+            Some(2) => {
+                let folds = json
+                    .get("result")
+                    .and_then(JsonValue::as_array)
+                    .expect("foldingRange array");
+                assert!(
+                    folds.iter().any(|f| {
+                        f.get("startLine").and_then(JsonValue::as_i64) == Some(0)
+                            && f.get("endLine").and_then(JsonValue::as_i64) == Some(1)
+                            && f.get("kind").and_then(JsonValue::as_str) == Some("comment")
+                    }),
+                    "expected comment fold in {folds:?}"
+                );
+                found_fold = true;
+            }
+            Some(3) => {
+                let hints = json
+                    .get("result")
+                    .and_then(JsonValue::as_array)
+                    .expect("inlayHint array");
+                let labels: Vec<&str> = hints
+                    .iter()
+                    .filter_map(|h| h.get("label").and_then(JsonValue::as_str))
+                    .collect();
+                assert!(
+                    labels.contains(&"num:") && labels.contains(&"den:"),
+                    "expected num:/den: hints in {labels:?}"
+                );
+                found_inlay = true;
+            }
+            _ => {}
+        }
+    }
+    assert!(found_fold, "expected id=2 foldingRange response");
+    assert!(found_inlay, "expected id=3 inlayHint response");
+
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    for rel in [
+        "editors/vscode/package.json",
+        "editors/vscode/language-configuration.json",
+        "editors/vscode/syntaxes/karst-sql.tmLanguage.json",
+    ] {
+        let raw = fs::read_to_string(repo_root.join(rel)).expect("read editor json");
+        parse_json(&raw).unwrap_or_else(|e| panic!("invalid JSON in {rel}: {e}"));
+    }
+}

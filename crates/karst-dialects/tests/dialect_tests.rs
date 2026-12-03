@@ -389,6 +389,10 @@ fn all_dialects_transpile_output_formats_idempotently() {
             SourceDialect::DuckDb,
             "SELECT STRING_AGG(tag, ','), DATE_DIFF('day', a, b), CAST(x AS HUGEINT) FROM t;",
         ),
+        (
+            SourceDialect::MySql,
+            "SELECT IFNULL(a, 0), JSON_UNQUOTE(JSON_EXTRACT(meta, '$.k')), LCASE(name) FROM t;",
+        ),
     ];
 
     for (dialect, sql) in cases {
@@ -403,4 +407,55 @@ fn all_dialects_transpile_output_formats_idempotently() {
             dialect.as_str()
         );
     }
+}
+
+#[test]
+fn mysql_to_doris_rewrites_and_round_trips() {
+    assert_eq!(SourceDialect::parse("mysql"), Ok(SourceDialect::MySql));
+
+    let mysql_sql = r#"
+CREATE TABLE mysql_events (
+  is_active TINYINT(1) NOT NULL,
+  user_id INT(11) NOT NULL,
+  big_id BIGINT UNSIGNED NOT NULL,
+  mid_val MEDIUMINT NULL,
+  payload LONGTEXT NULL,
+  status ENUM('open', 'closed') NOT NULL,
+  ts TIMESTAMP NOT NULL
+);
+
+SELECT
+  IFNULL(region, 'US') AS rgn,
+  ISNULL(deleted_at) AS not_deleted,
+  JSON_UNQUOTE(JSON_EXTRACT(meta, '$.plan')) AS plan_tier,
+  MID(path, 2, 4) AS prefix,
+  LCASE(email) AS lower_email,
+  UCASE(code) AS upper_code,
+  CURDATE() AS d,
+  SYSDATE() AS dt
+FROM mysql_events
+WHERE REGEXP_LIKE(path, '^/api');
+"#;
+
+    let res = transpile_sql(mysql_sql, SourceDialect::MySql).expect("mysql transpile succeeds");
+    assert!(res.sql.contains("is_active BOOLEAN"));
+    assert!(res.sql.contains("user_id INT"));
+    assert!(res.sql.contains("big_id LARGEINT"));
+    assert!(res.sql.contains("mid_val INT"));
+    assert!(res.sql.contains("payload STRING"));
+    assert!(res.sql.contains("status STRING"));
+    assert!(res.sql.contains("ts DATETIME(6)"));
+
+    assert!(res.sql.contains("COALESCE(region, 'US')"));
+    assert!(res.sql.contains("deleted_at IS NULL"));
+    assert!(res.sql.contains("JSON_EXTRACT_STRING(meta, '$.plan')"));
+    assert!(res.sql.contains("SUBSTR(path, 2, 4)"));
+    assert!(res.sql.contains("LOWER(email)"));
+    assert!(res.sql.contains("UPPER(code)"));
+    assert!(res.sql.contains("CURRENT_DATE()"));
+    assert!(res.sql.contains("NOW()"));
+    assert!(res.sql.contains("path REGEXP '^/api'"));
+    assert!(!res.notes.is_empty());
+
+    assert_clean_doris_parse(&res.sql);
 }

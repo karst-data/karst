@@ -1,9 +1,10 @@
-//! Composable AST-level source dialect transpilation passes (Spark/Hive, Postgres, Trino, Snowflake, BigQuery, ClickHouse, DuckDB -> Doris 4.x).
+//! Composable AST-level source dialect transpilation passes (Spark/Hive, Postgres, Trino, Snowflake, BigQuery, ClickHouse, DuckDB, MySQL -> Doris 4.x).
 
 pub mod bigquery;
 pub mod clickhouse;
 pub mod dialect;
 pub mod duckdb;
+pub mod mysql;
 pub mod pipeline;
 pub mod postgres;
 pub mod snowflake;
@@ -16,6 +17,7 @@ pub use bigquery::BigQueryPass;
 pub use clickhouse::ClickHousePass;
 pub use dialect::{RewriteNote, RewritePass, SourceDialect, TranspileResult};
 pub use duckdb::DuckDbPass;
+pub use mysql::MySqlPass;
 pub use pipeline::{transpile_sql, TranspilePipeline};
 pub use postgres::PostgresPass;
 pub use snowflake::SnowflakePass;

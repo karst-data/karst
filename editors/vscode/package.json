@@ -1,0 +1,65 @@
+{
+  "name": "karst-sql",
+  "displayName": "Karst SQL",
+  "description": "Syntax highlighting and Karst Language Server support for Doris 4.x / Iceberg `.ksql` & `.sql` models",
+  "version": "0.1.0",
+  "publisher": "karst-data",
+  "license": "Apache-2.0",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Programming Languages",
+    "Linters"
+  ],
+  "activationEvents": [
+    "workspaceContains:karst.toml",
+    "onLanguage:karst-sql"
+  ],
+  "main": "./out/extension.js",
+  "contributes": {
+    "languages": [
+      {
+        "id": "karst-sql",
+        "aliases": [
+          "Karst SQL",
+          "karst-sql"
+        ],
+        "extensions": [
+          ".ksql"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "karst-sql",
+        "scopeName": "source.karst-sql",
+        "path": "./syntaxes/karst-sql.tmLanguage.json"
+      }
+    ],
+    "configuration": {
+      "title": "Karst SQL",
+      "properties": {
+        "karst.serverPath": {
+          "type": "string",
+          "default": "karst",
+          "description": "Path to the `karst` CLI executable used to launch `karst lsp`."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "vscode:prepublish": "npm run compile",
+    "compile": "tsc -p ./",
+    "watch": "tsc -watch -p ./"
+  },
+  "dependencies": {
+    "vscode-languageclient": "^9.0.1"
+  },
+  "devDependencies": {
+    "@types/node": "^20.11.0",
+    "@types/vscode": "^1.85.0",
+    "typescript": "^5.4.0"
+  }
+}

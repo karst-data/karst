@@ -195,7 +195,7 @@ fn print_usage() {
            karst docs    <project_dir> [--select <sel>] [--format <md|json>] [--out <file>]\n  \
            karst inspect <project_dir> [--model <name>] [--env <env>] [--json]\n  \
            karst validate <project_dir> [--env <env>] [--plugin <file.wasm>] [--json]\n  \
-           karst migrate  <input_dir> --from <spark|hive|postgres|trino|snowflake|bigquery|clickhouse|duckdb|doris> [--out <dir> | --dry-run] [--json]\n  \
+           karst migrate  <input_dir> --from <spark|hive|postgres|trino|snowflake|bigquery|clickhouse|duckdb|mysql|doris> [--out <dir> | --dry-run] [--json]\n  \
            karst plan    <project_dir> [--env <env>] [--state <db|postgres://...>] [--select <sel>] [--live-ddl-dir <dir>] [--start <ts>] [--end <ts>] [--cutoff <ts>] [--evict-hot-before <ts>] [--restate] [--plugin <file.wasm>] [--json]\n  \
            karst apply   <project_dir> [--env <env>] --state <db|postgres://...> [--select <sel>] [--live-ddl-dir <dir>] [--online-alter] [--start <ts>] [--end <ts>] [--cutoff <ts>] [--evict-hot-before <ts>] [--restate] [--ttl <secs>] [--gravitino <url>] --dry-run\n  \
            karst status  --state <db|postgres://...> [--env <env>]\n  \
@@ -215,7 +215,7 @@ fn print_usage() {
            karst stream-load  <file> --database <db> --table <tbl> [--format <csv|json>] [--separator <sep>] [--columns <c1,c2>] [--label <lbl>] [--fe-host <h>] [--fe-port <8030>] [--dry-run]\n  \
            karst gc           --state <db|postgres://...> [--keep-recent <n>] [--dry-run | --doris-host <h> ...]\n  \
            karst cancel-step  --connection-id <id> [--dry-run | --doris-host <h> ...]\n  \
-           karst transpile    <file> --from <spark|hive|postgres|trino|snowflake|bigquery|clickhouse|duckdb|doris> [--explain] [--out <file>]\n  \
+           karst transpile    <file> --from <spark|hive|postgres|trino|snowflake|bigquery|clickhouse|duckdb|mysql|doris> [--explain] [--out <file>]\n  \
            karst plugin       <inspect|lint|eval-macro|init-sample> [options]\n  \
            karst lsp          (run JSON-RPC 2.0 Language Server over stdio)"
     );

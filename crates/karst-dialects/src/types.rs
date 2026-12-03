@@ -135,6 +135,43 @@ pub fn map_type_to_doris(raw: &str, source: SourceDialect) -> Option<String> {
         }
     }
 
+    if source == SourceDialect::MySql {
+        if let Some(base_with_width) = upper.strip_suffix(" UNSIGNED") {
+            let base = base_with_width
+                .split('(')
+                .next()
+                .unwrap_or(base_with_width)
+                .trim();
+            let mapped = match base {
+                "BIGINT" => Some("LARGEINT"),
+                "INT" | "INTEGER" | "MEDIUMINT" => Some("BIGINT"),
+                "SMALLINT" => Some("INT"),
+                "TINYINT" => Some("SMALLINT"),
+                _ => None,
+            };
+            if let Some(m) = mapped {
+                return Some(m.to_string());
+            }
+        }
+        if upper == "TINYINT(1)" {
+            return Some("BOOLEAN".to_string());
+        }
+        if (upper.starts_with("ENUM(") || upper.starts_with("SET(")) && upper.ends_with(')') {
+            return Some("STRING".to_string());
+        }
+        if upper.ends_with(')') {
+            if let Some((base, _)) = upper.split_once('(') {
+                match base.trim() {
+                    "BIGINT" => return Some("BIGINT".to_string()),
+                    "INT" | "INTEGER" | "MEDIUMINT" => return Some("INT".to_string()),
+                    "SMALLINT" => return Some("SMALLINT".to_string()),
+                    "TINYINT" => return Some("TINYINT".to_string()),
+                    _ => {}
+                }
+            }
+        }
+    }
+
     if let Some(params) = upper
         .strip_prefix("NUMERIC(")
         .or_else(|| upper.strip_prefix("BIGNUMERIC("))
@@ -239,6 +276,16 @@ pub fn map_type_to_doris(raw: &str, source: SourceDialect) -> Option<String> {
             | "TIMESTAMP"
             | "TIMESTAMP WITH TIME ZONE"
             | "TIMESTAMP WITHOUT TIME ZONE" => Some("DATETIME(6)"),
+            _ => None,
+        },
+        SourceDialect::MySql => match upper.as_str() {
+            "MEDIUMINT" => Some("INT"),
+            "TINYTEXT" | "TEXT" | "MEDIUMTEXT" | "LONGTEXT" => Some("STRING"),
+            "TINYBLOB" | "BLOB" | "MEDIUMBLOB" | "LONGBLOB" | "BINARY" => Some("VARBINARY"),
+            "BOOL" => Some("BOOLEAN"),
+            "REAL" => Some("DOUBLE"),
+            "TIMESTAMP" => Some("DATETIME(6)"),
+            "YEAR" => Some("SMALLINT"),
             _ => None,
         },
         SourceDialect::Doris => None,

@@ -1,0 +1,48 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "Karst SQL",
+  "scopeName": "source.karst-sql",
+  "patterns": [
+    {
+      "name": "meta.preprocessor.hint.karst-sql",
+      "begin": "/\\*\\+",
+      "end": "\\*/"
+    },
+    {
+      "name": "comment.block.karst-sql",
+      "begin": "/\\*",
+      "end": "\\*/"
+    },
+    {
+      "name": "comment.line.double-dash.karst-sql",
+      "match": "--.*$"
+    },
+    {
+      "name": "comment.line.number-sign.karst-sql",
+      "match": "#.*$"
+    },
+    {
+      "name": "string.quoted.single.karst-sql",
+      "begin": "'",
+      "end": "'",
+      "patterns": [
+        {
+          "name": "constant.character.escape.karst-sql",
+          "match": "''"
+        }
+      ]
+    },
+    {
+      "name": "entity.name.function.macro.karst-sql",
+      "match": "@[A-Za-z_][A-Za-z0-9_]*"
+    },
+    {
+      "name": "keyword.other.karst-sql",
+      "match": "(?i)\\b(MODEL|MACRO|AUDIT|STORAGE|HOT|COLD|KIND|GRAIN|AUDITS|SESSION|WITH|SELECT|FROM|WHERE|GROUP|BY|HAVING|ORDER|LIMIT|OFFSET|UNION|ALL|DISTINCT|AS|JOIN|INNER|LEFT|RIGHT|FULL|CROSS|ON|USING|CASE|WHEN|THEN|ELSE|END|AND|OR|NOT|IN|IS|NULL|TRUE|FALSE|CAST|TRY_CAST|OVER|PARTITION|CREATE|TABLE|VIEW|MATERIALIZED|INSERT|OVERWRITE|INTO|VALUES|ALTER|BRANCH|TAG|DORIS|ICEBERG|HYBRID_TIERED|UNIQUE|DUPLICATE|AGGREGATE|DISTRIBUTED|HASH|RANDOM|BUCKETS|PROPERTIES)\\b"
+    },
+    {
+      "name": "constant.numeric.karst-sql",
+      "match": "\\b[0-9]+(\\.[0-9]+)?\\b"
+    }
+  ]
+}

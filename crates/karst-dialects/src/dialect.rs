@@ -13,6 +13,7 @@ pub enum SourceDialect {
     BigQuery,
     ClickHouse,
     DuckDb,
+    MySql,
 }
 
 impl SourceDialect {
@@ -27,8 +28,9 @@ impl SourceDialect {
             "bigquery" | "bq" => Ok(Self::BigQuery),
             "clickhouse" | "ch" => Ok(Self::ClickHouse),
             "duckdb" | "duck" => Ok(Self::DuckDb),
+            "mysql" => Ok(Self::MySql),
             other => Err(format!(
-                "unknown source dialect `{other}` (expected doris, spark, hive, postgres, trino, snowflake, bigquery, clickhouse, or duckdb)"
+                "unknown source dialect `{other}` (expected doris, spark, hive, postgres, trino, snowflake, bigquery, clickhouse, duckdb, or mysql)"
             )),
         }
     }
@@ -45,6 +47,7 @@ impl SourceDialect {
             Self::BigQuery => "bigquery",
             Self::ClickHouse => "clickhouse",
             Self::DuckDb => "duckdb",
+            Self::MySql => "mysql",
         }
     }
 }

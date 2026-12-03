@@ -8,8 +8,8 @@ use karst_catalog_gravitino::{parse_json, JsonValue};
 
 use crate::analysis::{
     code_actions, complete_at, compute_diagnostics, document_symbols, find_references,
-    format_document, goto_definition, hover_at, prepare_rename, rename_symbol,
-    semantic_tokens_full, signature_help, workspace_symbols, SEMANTIC_TOKEN_TYPES,
+    folding_ranges, format_document, goto_definition, hover_at, inlay_hints, prepare_rename,
+    rename_symbol, semantic_tokens_full, signature_help, workspace_symbols, SEMANTIC_TOKEN_TYPES,
 };
 use crate::protocol::{
     json_arr, json_bool, json_int, json_obj, json_str, jsonrpc_error, jsonrpc_notification,
@@ -89,6 +89,8 @@ impl LspServer {
                     ("codeActionProvider", json_bool(true)),
                     ("documentSymbolProvider", json_bool(true)),
                     ("workspaceSymbolProvider", json_bool(true)),
+                    ("foldingRangeProvider", json_bool(true)),
+                    ("inlayHintProvider", json_bool(true)),
                     (
                         "semanticTokensProvider",
                         json_obj(vec![
@@ -476,6 +478,57 @@ impl LspServer {
                     })
                     .unwrap_or(JsonValue::Null);
                 vec![jsonrpc_response(req_id, result)]
+            }
+            "textDocument/foldingRange" => {
+                let Some(req_id) = id else {
+                    return Vec::new();
+                };
+                let uri = params
+                    .and_then(|p| p.get("textDocument"))
+                    .and_then(|td| td.get("uri"))
+                    .and_then(JsonValue::as_str);
+                let ranges = uri
+                    .and_then(|u| self.open_docs.get(u))
+                    .map(|src| folding_ranges(src))
+                    .unwrap_or_default();
+                vec![jsonrpc_response(req_id, json_arr(ranges))]
+            }
+            "textDocument/inlayHint" => {
+                let Some(req_id) = id else {
+                    return Vec::new();
+                };
+                let uri = params
+                    .and_then(|p| p.get("textDocument"))
+                    .and_then(|td| td.get("uri"))
+                    .and_then(JsonValue::as_str);
+                let start_line = params
+                    .and_then(|p| p.get("range"))
+                    .and_then(|r| r.get("start"))
+                    .and_then(|s| s.get("line"))
+                    .and_then(JsonValue::as_i64)
+                    .and_then(|v| u32::try_from(v).ok())
+                    .unwrap_or(0);
+                let end_line = params
+                    .and_then(|p| p.get("range"))
+                    .and_then(|r| r.get("end"))
+                    .and_then(|e| e.get("line"))
+                    .and_then(JsonValue::as_i64)
+                    .and_then(|v| u32::try_from(v).ok())
+                    .unwrap_or(u32::MAX);
+                let hints = uri
+                    .and_then(|u| self.open_docs.get(u).map(|src| (u, src)))
+                    .map(|(u, src)| {
+                        inlay_hints(
+                            u,
+                            src,
+                            start_line,
+                            end_line,
+                            self.workspace_root.as_deref(),
+                            &self.open_docs,
+                        )
+                    })
+                    .unwrap_or_default();
+                vec![jsonrpc_response(req_id, json_arr(hints))]
             }
             other => id.map_or_else(Vec::new, |req_id| {
                 vec![jsonrpc_error(
