@@ -1,0 +1,1459 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
+use std::fs;
+use std::path::Path;
+use std::process;
+
+use karst_catalog_gravitino::JsonValue;
+use karst_core::{
+    build_dag, build_dry_run_plan, build_dry_run_plan_with_options, build_project_lineage,
+    expand_query, expand_query_with_plugins, load_project, trace_column_lineage,
+    trace_downstream_column_lineage, validate_bound_output_types, validate_project,
+    ExternalMacroEvaluator, LineageHop, MacroContext, PlanOptions, PlannedModel,
+};
+use karst_semantics::{CanonicalTableRef, CatalogProvider};
+use karst_syntax::ast::{ModelKind, StorageSpec};
+
+use crate::common::*;
+
+fn hop_to_json(hop: &LineageHop) -> JsonValue {
+    let mut map = BTreeMap::new();
+    map.insert(
+        "from_table".to_string(),
+        JsonValue::String(hop.from_table.display_fqn()),
+    );
+    map.insert(
+        "from_column".to_string(),
+        JsonValue::String(hop.from_column.clone()),
+    );
+    map.insert(
+        "to_table".to_string(),
+        JsonValue::String(hop.to_table.display_fqn()),
+    );
+    map.insert(
+        "to_column".to_string(),
+        JsonValue::String(hop.to_column.clone()),
+    );
+    map.insert(
+        "transform".to_string(),
+        JsonValue::String(hop.transform.as_str().to_string()),
+    );
+    map.insert(
+        "data_type".to_string(),
+        match &hop.data_type {
+            Some(dt) => JsonValue::String(dt.display_sql()),
+            None => JsonValue::Null,
+        },
+    );
+    JsonValue::Object(map)
+}
+
+pub(crate) fn cmd_lineage(root: &Path, target: &str, flags: &[String]) {
+    let Some((raw_model, col_name)) = target.rsplit_once('.') else {
+        eprintln!("error: expected `<model>.<column>`, got `{target}`");
+        process::exit(2);
+    };
+
+    let mut want_upstream = false;
+    let mut want_downstream = false;
+    let mut json_output = false;
+    for flag in flags {
+        match flag.as_str() {
+            "--upstream" => want_upstream = true,
+            "--downstream" => want_downstream = true,
+            "--both" => {
+                want_upstream = true;
+                want_downstream = true;
+            }
+            "--json" => json_output = true,
+            other => {
+                eprintln!("error: unknown flag `{other}`");
+                process::exit(2);
+            }
+        }
+    }
+    if !want_upstream && !want_downstream {
+        want_upstream = true;
+    }
+
+    let project = match load_project(root) {
+        Ok(p) => p,
+        Err(errs) => {
+            for e in errs {
+                eprintln!("{e}");
+            }
+            process::exit(1);
+        }
+    };
+
+    let dag = match build_dag(&project) {
+        Ok(d) => d,
+        Err(errs) => {
+            for e in errs {
+                eprintln!("dag error: {e}");
+            }
+            process::exit(1);
+        }
+    };
+
+    let mut expanded_queries = BTreeMap::new();
+    for m in &project.models {
+        if let Some(q) = &m.def.query {
+            let ctx = MacroContext::default_for_env(
+                &project.config.default_env,
+                &m.canonical_name.display_fqn(),
+            );
+            match expand_query(q, &project.macros, &ctx) {
+                Ok((eq, _)) => {
+                    expanded_queries.insert(m.canonical_name.clone(), eq);
+                }
+                Err(errs) => {
+                    for e in errs {
+                        eprintln!("macro error: {e}");
+                    }
+                    process::exit(1);
+                }
+            }
+        }
+    }
+
+    let lineage = build_project_lineage(&project, &dag, &expanded_queries);
+    let needle = raw_model.to_ascii_lowercase();
+    let matches_suffix = |k: &CanonicalTableRef| {
+        let fqn = k.display_fqn();
+        fqn == needle || fqn.ends_with(&format!(".{needle}"))
+    };
+
+    let mut matches: Vec<CanonicalTableRef> = lineage
+        .models
+        .keys()
+        .filter(|k| matches_suffix(k))
+        .cloned()
+        .collect();
+    if matches.is_empty() {
+        let mut ext_candidates: BTreeSet<CanonicalTableRef> =
+            project.catalog.tables.keys().cloned().collect();
+        for m in lineage.models.values() {
+            for c in &m.columns {
+                for o in &c.origins {
+                    ext_candidates.insert(o.table.clone());
+                }
+            }
+        }
+        matches = ext_candidates
+            .into_iter()
+            .filter(|k| matches_suffix(k))
+            .collect();
+    }
+
+    let model_ref = match matches.as_slice() {
+        [single] => single.clone(),
+        [] => {
+            eprintln!("error: model or table `{raw_model}` not found in project");
+            process::exit(1);
+        }
+        many => {
+            let names: Vec<_> = many.iter().map(CanonicalTableRef::display_fqn).collect();
+            eprintln!(
+                "error: model or table `{raw_model}` is ambiguous: {}",
+                names.join(", ")
+            );
+            process::exit(1);
+        }
+    };
+
+    let (resolved_col, ty_str, transform_str) =
+        if let Some(model_lin) = lineage.models.get(&model_ref) {
+            let Some(bound_col) = model_lin
+                .columns
+                .iter()
+                .find(|c| c.name.eq_ignore_ascii_case(col_name))
+            else {
+                eprintln!(
+                    "error: column `{col_name}` not found on `{}`",
+                    model_ref.display_fqn()
+                );
+                process::exit(1);
+            };
+            let ty = bound_col
+                .data_type
+                .as_ref()
+                .map_or_else(|| "UNKNOWN".to_string(), |d| d.display_sql());
+            (
+                bound_col.name.clone(),
+                ty,
+                bound_col.transform.as_str().to_string(),
+            )
+        } else if let Some(tmeta) = lineage.catalog.get_table(&model_ref) {
+            let Some(col_meta) = tmeta
+                .columns
+                .iter()
+                .find(|c| c.name.eq_ignore_ascii_case(col_name))
+            else {
+                eprintln!(
+                    "error: column `{col_name}` not found on catalog table `{}`",
+                    model_ref.display_fqn()
+                );
+                process::exit(1);
+            };
+            (
+                col_meta.name.clone(),
+                col_meta.data_type.display_sql(),
+                "external".to_string(),
+            )
+        } else {
+            (
+                col_name.to_string(),
+                "UNKNOWN".to_string(),
+                "external".to_string(),
+            )
+        };
+
+    let upstream_hops = if want_upstream {
+        trace_column_lineage(&lineage, &model_ref, col_name)
+    } else {
+        Vec::new()
+    };
+    let downstream_hops = if want_downstream {
+        trace_downstream_column_lineage(&lineage, &model_ref, col_name)
+    } else {
+        Vec::new()
+    };
+
+    if json_output {
+        let mut root_obj = BTreeMap::new();
+        root_obj.insert(
+            "table".to_string(),
+            JsonValue::String(model_ref.display_fqn()),
+        );
+        root_obj.insert("column".to_string(), JsonValue::String(resolved_col));
+        root_obj.insert("data_type".to_string(), JsonValue::String(ty_str));
+        root_obj.insert(
+            "upstream".to_string(),
+            JsonValue::Array(upstream_hops.iter().map(hop_to_json).collect()),
+        );
+        root_obj.insert(
+            "downstream".to_string(),
+            JsonValue::Array(downstream_hops.iter().map(hop_to_json).collect()),
+        );
+        println!("{}", JsonValue::Object(root_obj).to_json_string());
+        return;
+    }
+
+    println!(
+        "Lineage for {}.{} ({ty_str}, {transform_str}):",
+        model_ref.display_fqn(),
+        resolved_col,
+    );
+    if want_upstream {
+        if upstream_hops.is_empty() {
+            println!("  (no upstream column origins)");
+        } else {
+            for hop in &upstream_hops {
+                println!(
+                    "  {}.{}  --[{}]-->  {}.{}",
+                    hop.from_table.display_fqn(),
+                    hop.from_column,
+                    hop.transform.as_str(),
+                    hop.to_table.display_fqn(),
+                    hop.to_column
+                );
+            }
+        }
+    }
+    if want_downstream {
+        println!("Downstream impact:");
+        if downstream_hops.is_empty() {
+            println!("  (no downstream column consumers)");
+        } else {
+            for hop in &downstream_hops {
+                println!(
+                    "  {}.{}  --[{}]-->  {}.{}",
+                    hop.from_table.display_fqn(),
+                    hop.from_column,
+                    hop.transform.as_str(),
+                    hop.to_table.display_fqn(),
+                    hop.to_column
+                );
+            }
+        }
+    }
+}
+
+pub(crate) fn cmd_init(root: &Path) {
+    let toml_path = root.join("karst.toml");
+    if toml_path.exists() {
+        eprintln!(
+            "error: `{}` already exists; refusing to overwrite existing project",
+            toml_path.display()
+        );
+        process::exit(1);
+    }
+
+    for sub in ["models", "macros", "audits", "seeds"] {
+        if let Err(e) = fs::create_dir_all(root.join(sub)) {
+            eprintln!("error creating directory `{sub}`: {e}");
+            process::exit(1);
+        }
+    }
+
+    let proj_name = root
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("karst_starter");
+
+    let karst_toml = format!(
+        "[project]\nname = \"{proj_name}\"\ndefault_env = \"dev\"\n\n\
+         [defaults]\nmetalake = \"prod_ml\"\ncatalog = \"lakehouse\"\n\n\
+         [paths]\nmodels = \"models\"\nmacros = \"macros\"\naudits = \"audits\"\n\n\
+         [environments.dev]\nvirtual_strategy = \"doris_view\"\n\n\
+         [environments.prod]\nvirtual_strategy = \"doris_view\"\n"
+    );
+    let catalog_toml = r#"[[table]]
+name = "prod_ml.lakehouse.bronze.orders_raw"
+storage = "iceberg"
+upstream_version = "snap_init_001"
+tags = "tier:bronze"
+columns = "order_id:BIGINT:not_null, customer_id:BIGINT:not_null, country_code:STRING:not_null, net_revenue:DECIMAL(18,2), item_count:INT"
+"#;
+    let macro_sql = "MACRO safe_div(num, den) AS\n  CASE WHEN @den = 0 OR @den IS NULL THEN NULL ELSE @num / @den END;\n";
+    let seed_csv = "code,country_name\nUS,United States\nCA,Canada\nGB,United Kingdom\n";
+    let seed_sql = r#"MODEL (
+  name lakehouse.raw.country_codes,
+  kind SEED,
+  path 'seeds/country_codes.csv',
+  storage DORIS (
+    key DUPLICATE (code),
+    distributed_by HASH(code) BUCKETS 4
+  )
+);
+"#;
+    let model_sql = r#"MODEL (
+  name lakehouse.gold.orders,
+  kind FULL,
+  storage DORIS (
+    key DUPLICATE (order_id),
+    distributed_by HASH(order_id) BUCKETS 8
+  )
+);
+
+SELECT
+  o.order_id,
+  o.customer_id,
+  c.country_name,
+  @safe_div(o.net_revenue, o.item_count) AS avg_item_price
+FROM lakehouse.bronze.orders_raw AS o
+JOIN lakehouse.raw.country_codes AS c
+  ON o.country_code = c.code;
+"#;
+
+    let files = [
+        (toml_path, karst_toml),
+        (root.join("catalog.toml"), catalog_toml.to_string()),
+        (root.join("macros/common.sql"), macro_sql.to_string()),
+        (root.join("seeds/country_codes.csv"), seed_csv.to_string()),
+        (root.join("models/country_codes.sql"), seed_sql.to_string()),
+        (root.join("models/orders.sql"), model_sql.to_string()),
+    ];
+    for (path, content) in files {
+        if let Err(e) = fs::write(&path, content) {
+            eprintln!("error writing `{}`: {e}", path.display());
+            process::exit(1);
+        }
+    }
+
+    println!(
+        "Initialized karst project `{proj_name}` at {}",
+        root.display()
+    );
+}
+
+pub(crate) fn cmd_dag(root: &Path, flags: &[String]) {
+    let mut dot_output = false;
+    let mut json_output = false;
+    let mut selectors: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < flags.len() {
+        match flags[i].as_str() {
+            "--dot" => {
+                dot_output = true;
+                i += 1;
+            }
+            "--json" => {
+                json_output = true;
+                i += 1;
+            }
+            "--select" => {
+                if let Some(v) = flags.get(i + 1) {
+                    selectors.push(v.clone());
+                    i += 2;
+                } else {
+                    eprintln!("error: `--select` requires a selector value");
+                    process::exit(2);
+                }
+            }
+            other => {
+                eprintln!("error: unknown flag `{other}`");
+                process::exit(2);
+            }
+        }
+    }
+
+    let project = match load_project(root) {
+        Ok(p) => p,
+        Err(errs) => {
+            for e in errs {
+                eprintln!("{e}");
+            }
+            process::exit(1);
+        }
+    };
+
+    let mut dag = match build_dag(&project) {
+        Ok(d) => d,
+        Err(errs) => {
+            for e in errs {
+                eprintln!("dag error: {e}");
+            }
+            process::exit(1);
+        }
+    };
+
+    if !selectors.is_empty() {
+        match dag.select_models(&selectors) {
+            Ok(selected) => {
+                dag = dag.filter_subset(&selected);
+            }
+            Err(errs) => {
+                for e in errs {
+                    eprintln!("select error: {e}");
+                }
+                process::exit(1);
+            }
+        }
+    }
+
+    let val_errors = validate_project(&project);
+    for e in &val_errors {
+        eprintln!("validation error: {e}");
+    }
+
+    if dot_output {
+        print!("{}", dag.to_dot(&project));
+    } else if json_output {
+        println!("{}", dag.to_json());
+    } else {
+        println!(
+            "Project `{}` ({} model(s), {} macro(s)):",
+            project.config.project_name,
+            project.models.len(),
+            project.macros.len()
+        );
+        for (idx, name) in dag.topo_order.iter().enumerate() {
+            let node = &dag.nodes[name];
+            println!("  {}. {}", idx + 1, name.display_fqn());
+            for up in &node.upstream_models {
+                println!("      <- model: {}", up.display_fqn());
+            }
+            for ext in &node.external_sources {
+                println!("      <- external: {}", ext.display_fqn());
+            }
+        }
+    }
+
+    if !val_errors.is_empty() {
+        process::exit(1);
+    }
+}
+
+pub(crate) fn cmd_docs(root: &Path, flags: &[String]) {
+    let mut format = "md".to_string();
+    let mut out_path: Option<String> = None;
+    let mut selectors: Vec<String> = Vec::new();
+
+    let mut i = 0;
+    while i < flags.len() {
+        match flags[i].as_str() {
+            "--format" => {
+                if let Some(v) = flags.get(i + 1) {
+                    let lower = v.to_ascii_lowercase();
+                    if lower != "md" && lower != "json" {
+                        eprintln!("error: unknown docs format `{v}` (expected md|json)");
+                        process::exit(2);
+                    }
+                    format = lower;
+                    i += 2;
+                } else {
+                    eprintln!("error: `--format` requires a value");
+                    process::exit(2);
+                }
+            }
+            "--out" => {
+                if let Some(v) = flags.get(i + 1) {
+                    out_path = Some(v.clone());
+                    i += 2;
+                } else {
+                    eprintln!("error: `--out` requires a value");
+                    process::exit(2);
+                }
+            }
+            "--select" => {
+                if let Some(v) = flags.get(i + 1) {
+                    selectors.push(v.clone());
+                    i += 2;
+                } else {
+                    eprintln!("error: `--select` requires a selector value");
+                    process::exit(2);
+                }
+            }
+            other => {
+                eprintln!("error: unknown flag `{other}`");
+                process::exit(2);
+            }
+        }
+    }
+
+    let project = match load_project(root) {
+        Ok(p) => p,
+        Err(errs) => {
+            for e in errs {
+                eprintln!("{e}");
+            }
+            process::exit(1);
+        }
+    };
+    let mut dag = match build_dag(&project) {
+        Ok(d) => d,
+        Err(errs) => {
+            for e in errs {
+                eprintln!("dag error: {e}");
+            }
+            process::exit(1);
+        }
+    };
+    if !selectors.is_empty() {
+        match dag.select_models(&selectors) {
+            Ok(selected) => dag = dag.filter_subset(&selected),
+            Err(errs) => {
+                for e in errs {
+                    eprintln!("select error: {e}");
+                }
+                process::exit(1);
+            }
+        }
+    }
+
+    let mut expanded_queries = BTreeMap::new();
+    for m in &project.models {
+        if let Some(q) = &m.def.query {
+            let ctx = MacroContext::default_for_env(
+                &project.config.default_env,
+                &m.canonical_name.display_fqn(),
+            );
+            if let Ok((eq, _)) = expand_query(q, &project.macros, &ctx) {
+                expanded_queries.insert(m.canonical_name.clone(), eq);
+            }
+        }
+    }
+    let lineage = build_project_lineage(&project, &dag, &expanded_queries);
+
+    let model_by_ref: BTreeMap<&CanonicalTableRef, _> = project
+        .models
+        .iter()
+        .map(|m| (&m.canonical_name, m))
+        .collect();
+    let mut downstream_by_ref: BTreeMap<CanonicalTableRef, Vec<CanonicalTableRef>> =
+        BTreeMap::new();
+    for (node_ref, node) in &dag.nodes {
+        for up in &node.upstream_models {
+            downstream_by_ref
+                .entry(up.clone())
+                .or_default()
+                .push(node_ref.clone());
+        }
+    }
+
+    struct DocColumn {
+        name: String,
+        data_type: String,
+        nullable: bool,
+        transform: String,
+    }
+    struct DocModel {
+        name: String,
+        kind: &'static str,
+        storage: &'static str,
+        grain: Vec<String>,
+        upstream_models: Vec<String>,
+        external_sources: Vec<String>,
+        downstream_models: Vec<String>,
+        columns: Vec<DocColumn>,
+    }
+
+    let mut doc_models = Vec::with_capacity(dag.topo_order.len());
+    for name in &dag.topo_order {
+        let Some(lm) = model_by_ref.get(name) else {
+            continue;
+        };
+        let node = &dag.nodes[name];
+        let kind = match &lm.def.header.kind {
+            ModelKind::View => "VIEW",
+            ModelKind::Full => "FULL",
+            ModelKind::IncrementalByTimeRange { .. } => "INCREMENTAL_BY_TIME_RANGE",
+            ModelKind::IncrementalByUniqueKey { .. } => "INCREMENTAL_BY_UNIQUE_KEY",
+            ModelKind::MaterializedView { .. } => "MATERIALIZED_VIEW",
+            ModelKind::ScdType2 { .. } => "SCD_TYPE_2",
+            ModelKind::Seed => "SEED",
+            ModelKind::External => "EXTERNAL",
+        };
+        let storage = match &lm.def.header.storage {
+            Some(StorageSpec::Doris(_)) => "doris",
+            Some(StorageSpec::Iceberg(_)) => "iceberg",
+            Some(StorageSpec::HybridTiered(_)) => "hybrid_tiered",
+            None => "view",
+        };
+        let grain: Vec<String> = lm
+            .def
+            .header
+            .grain
+            .iter()
+            .map(|g| g.value.clone())
+            .collect();
+        let upstream_models: Vec<String> = node
+            .upstream_models
+            .iter()
+            .map(CanonicalTableRef::display_fqn)
+            .collect();
+        let external_sources: Vec<String> = node
+            .external_sources
+            .iter()
+            .map(CanonicalTableRef::display_fqn)
+            .collect();
+        let mut downstream_models: Vec<String> = downstream_by_ref
+            .get(name)
+            .into_iter()
+            .flatten()
+            .map(CanonicalTableRef::display_fqn)
+            .collect();
+        downstream_models.sort();
+
+        let columns: Vec<DocColumn> = lineage
+            .models
+            .get(name)
+            .map(|ml| {
+                ml.columns
+                    .iter()
+                    .map(|c| DocColumn {
+                        name: c.name.clone(),
+                        data_type: c
+                            .data_type
+                            .as_ref()
+                            .map_or_else(|| "UNKNOWN".to_string(), |d| d.display_sql()),
+                        nullable: c.nullable,
+                        transform: c.transform.as_str().to_string(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        doc_models.push(DocModel {
+            name: name.display_fqn(),
+            kind,
+            storage,
+            grain,
+            upstream_models,
+            external_sources,
+            downstream_models,
+            columns,
+        });
+    }
+
+    let doc_macros: Vec<(String, Vec<String>)> = project
+        .macros
+        .iter()
+        .map(|(_, def)| {
+            (
+                format!("@{}", def.name.value),
+                def.params.iter().map(|p| p.value.clone()).collect(),
+            )
+        })
+        .collect();
+    let doc_audits: Vec<(String, Vec<String>)> = project
+        .audits
+        .iter()
+        .map(|a| {
+            (
+                a.name.value.clone(),
+                a.args.iter().map(|p| p.value.clone()).collect(),
+            )
+        })
+        .collect();
+
+    let rendered = if format == "json" {
+        let models_json: Vec<JsonValue> = doc_models
+            .into_iter()
+            .map(|m| {
+                let mut obj = BTreeMap::new();
+                obj.insert("name".to_string(), JsonValue::String(m.name));
+                obj.insert("kind".to_string(), JsonValue::String(m.kind.to_string()));
+                obj.insert(
+                    "storage".to_string(),
+                    JsonValue::String(m.storage.to_string()),
+                );
+                obj.insert(
+                    "grain".to_string(),
+                    JsonValue::Array(m.grain.into_iter().map(JsonValue::String).collect()),
+                );
+                obj.insert(
+                    "upstream_models".to_string(),
+                    JsonValue::Array(
+                        m.upstream_models
+                            .into_iter()
+                            .map(JsonValue::String)
+                            .collect(),
+                    ),
+                );
+                obj.insert(
+                    "external_sources".to_string(),
+                    JsonValue::Array(
+                        m.external_sources
+                            .into_iter()
+                            .map(JsonValue::String)
+                            .collect(),
+                    ),
+                );
+                obj.insert(
+                    "downstream_models".to_string(),
+                    JsonValue::Array(
+                        m.downstream_models
+                            .into_iter()
+                            .map(JsonValue::String)
+                            .collect(),
+                    ),
+                );
+                obj.insert(
+                    "columns".to_string(),
+                    JsonValue::Array(
+                        m.columns
+                            .into_iter()
+                            .map(|c| {
+                                let mut cobj = BTreeMap::new();
+                                cobj.insert("name".to_string(), JsonValue::String(c.name));
+                                cobj.insert(
+                                    "data_type".to_string(),
+                                    JsonValue::String(c.data_type),
+                                );
+                                cobj.insert("nullable".to_string(), JsonValue::Bool(c.nullable));
+                                cobj.insert(
+                                    "transform".to_string(),
+                                    JsonValue::String(c.transform),
+                                );
+                                JsonValue::Object(cobj)
+                            })
+                            .collect(),
+                    ),
+                );
+                JsonValue::Object(obj)
+            })
+            .collect();
+        let macros_json: Vec<JsonValue> = doc_macros
+            .into_iter()
+            .map(|(n, params)| {
+                let mut obj = BTreeMap::new();
+                obj.insert("name".to_string(), JsonValue::String(n));
+                obj.insert(
+                    "params".to_string(),
+                    JsonValue::Array(params.into_iter().map(JsonValue::String).collect()),
+                );
+                JsonValue::Object(obj)
+            })
+            .collect();
+        let audits_json: Vec<JsonValue> = doc_audits
+            .into_iter()
+            .map(|(n, args)| {
+                let mut obj = BTreeMap::new();
+                obj.insert("name".to_string(), JsonValue::String(n));
+                obj.insert(
+                    "args".to_string(),
+                    JsonValue::Array(args.into_iter().map(JsonValue::String).collect()),
+                );
+                JsonValue::Object(obj)
+            })
+            .collect();
+        let mut root_obj = BTreeMap::new();
+        root_obj.insert(
+            "project".to_string(),
+            JsonValue::String(project.config.project_name.clone()),
+        );
+        root_obj.insert(
+            "default_env".to_string(),
+            JsonValue::String(project.config.default_env.clone()),
+        );
+        root_obj.insert("models".to_string(), JsonValue::Array(models_json));
+        root_obj.insert("macros".to_string(), JsonValue::Array(macros_json));
+        root_obj.insert("audits".to_string(), JsonValue::Array(audits_json));
+        JsonValue::Object(root_obj).to_json_string()
+    } else {
+        let mut md = String::new();
+        let _ = writeln!(
+            md,
+            "# {} — Karst Data Catalog\n",
+            project.config.project_name
+        );
+        let _ = writeln!(md, "## Lineage Graph\n\n```mermaid\nflowchart LR");
+        let mut node_ids: BTreeMap<String, String> = BTreeMap::new();
+        let mut next_id = 0usize;
+        let mut ensure_id = |label: &str| -> String {
+            if let Some(id) = node_ids.get(label) {
+                return id.clone();
+            }
+            let id = format!("n_{next_id}");
+            next_id += 1;
+            node_ids.insert(label.to_string(), id.clone());
+            id
+        };
+        for m in &doc_models {
+            let to_id = ensure_id(&m.name);
+            let _ = writeln!(md, "  {to_id}[\"{}\"]", m.name);
+            for ext in &m.external_sources {
+                let from_id = ensure_id(ext);
+                let _ = writeln!(md, "  {from_id}[\"{ext}\"] --> {to_id}");
+            }
+            for up in &m.upstream_models {
+                let from_id = ensure_id(up);
+                let _ = writeln!(md, "  {from_id}[\"{up}\"] --> {to_id}");
+            }
+        }
+        let _ = writeln!(md, "```\n\n## Models\n");
+        for m in &doc_models {
+            let _ = writeln!(md, "### `{}`\n", m.name);
+            let _ = writeln!(md, "- **Kind**: `{}`", m.kind);
+            let _ = writeln!(md, "- **Storage**: `{}`", m.storage);
+            if !m.grain.is_empty() {
+                let _ = writeln!(md, "- **Grain**: `{}`", m.grain.join(", "));
+            }
+            if !m.external_sources.is_empty() {
+                let _ = writeln!(
+                    md,
+                    "- **External Sources**: `{}`",
+                    m.external_sources.join("`, `")
+                );
+            }
+            if !m.upstream_models.is_empty() {
+                let _ = writeln!(
+                    md,
+                    "- **Upstream Models**: `{}`",
+                    m.upstream_models.join("`, `")
+                );
+            }
+            if !m.downstream_models.is_empty() {
+                let _ = writeln!(
+                    md,
+                    "- **Downstream Models**: `{}`",
+                    m.downstream_models.join("`, `")
+                );
+            }
+            if !m.columns.is_empty() {
+                let _ = writeln!(md, "\n| Column | Type | Nullable | Transform |");
+                let _ = writeln!(md, "| --- | --- | --- | --- |");
+                for c in &m.columns {
+                    let _ = writeln!(
+                        md,
+                        "| `{}` | `{}` | {} | `{}` |",
+                        c.name, c.data_type, c.nullable, c.transform
+                    );
+                }
+            }
+            md.push('\n');
+        }
+        if !doc_macros.is_empty() {
+            let _ = writeln!(md, "## Macros\n");
+            for (n, params) in &doc_macros {
+                let _ = writeln!(md, "- `{n}({})`", params.join(", "));
+            }
+            md.push('\n');
+        }
+        if !doc_audits.is_empty() {
+            let _ = writeln!(md, "## Audits\n");
+            for (n, args) in &doc_audits {
+                let _ = writeln!(md, "- `{n}({})`", args.join(", "));
+            }
+        }
+        md
+    };
+
+    if let Some(out) = out_path {
+        fs::write(&out, &rendered).unwrap_or_else(|e| {
+            eprintln!("error writing docs `{out}`: {e}");
+            process::exit(1);
+        });
+        println!("Wrote {format} catalog docs to {out}");
+    } else {
+        println!("{rendered}");
+    }
+}
+
+fn emit_validate_report(
+    project_name: &str,
+    env_name: &str,
+    models_checked: usize,
+    errors: &[String],
+    warnings: &[String],
+    json_output: bool,
+) {
+    let ok = errors.is_empty();
+    if json_output {
+        let mut obj = BTreeMap::new();
+        obj.insert("ok".to_string(), JsonValue::Bool(ok));
+        obj.insert(
+            "project".to_string(),
+            JsonValue::String(project_name.to_string()),
+        );
+        obj.insert("env".to_string(), JsonValue::String(env_name.to_string()));
+        obj.insert(
+            "models_checked".to_string(),
+            JsonValue::Int(i64::try_from(models_checked).unwrap_or(i64::MAX)),
+        );
+        obj.insert(
+            "errors".to_string(),
+            JsonValue::Array(errors.iter().cloned().map(JsonValue::String).collect()),
+        );
+        obj.insert(
+            "warnings".to_string(),
+            JsonValue::Array(warnings.iter().cloned().map(JsonValue::String).collect()),
+        );
+        println!("{}", JsonValue::Object(obj).to_json_string());
+    } else if ok {
+        println!(
+            "Validation OK: project `{project_name}` (env={env_name}, models={models_checked}, warnings={})",
+            warnings.len()
+        );
+        for w in warnings {
+            println!("  warning: {w}");
+        }
+    } else {
+        println!(
+            "Validation FAILED: project `{project_name}` (env={env_name}, errors={}, warnings={})",
+            errors.len(),
+            warnings.len()
+        );
+        for e in errors {
+            eprintln!("  error: {e}");
+        }
+        for w in warnings {
+            eprintln!("  warning: {w}");
+        }
+    }
+}
+
+pub(crate) fn cmd_validate(root: &Path, flags: &[String]) {
+    let mut env_override: Option<String> = None;
+    let mut plugin_paths: Vec<String> = Vec::new();
+    let mut json_output = false;
+
+    let mut i = 0;
+    while i < flags.len() {
+        match flags[i].as_str() {
+            "--env" => {
+                if let Some(v) = flags.get(i + 1) {
+                    env_override = Some(v.clone());
+                    i += 2;
+                } else {
+                    eprintln!("error: `--env` requires a value");
+                    process::exit(2);
+                }
+            }
+            "--plugin" => {
+                if let Some(v) = flags.get(i + 1) {
+                    plugin_paths.push(v.clone());
+                    i += 2;
+                } else {
+                    eprintln!("error: `--plugin` requires a file path");
+                    process::exit(2);
+                }
+            }
+            "--json" => {
+                json_output = true;
+                i += 1;
+            }
+            other => {
+                eprintln!("error: unknown flag `{other}`");
+                process::exit(2);
+            }
+        }
+    }
+
+    let mut project = match load_project(root) {
+        Ok(p) => p,
+        Err(errs) => {
+            let proj_label = root
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("project");
+            let env_label = env_override.as_deref().unwrap_or("dev");
+            emit_validate_report(proj_label, env_label, 0, &errs, &[], json_output);
+            process::exit(1);
+        }
+    };
+
+    let env_name = env_override.unwrap_or_else(|| project.config.default_env.clone());
+    let plugin_set = load_plugin_set(&plugin_paths, &mut project, &env_name);
+    let plugin_eval = plugin_set
+        .as_ref()
+        .map(|s| s as &dyn ExternalMacroEvaluator);
+
+    let mut errors: Vec<String> = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
+    let models_checked = project.models.len();
+
+    match build_dag(&project) {
+        Ok(dag) => {
+            let mut expanded_queries = BTreeMap::new();
+            for m in &project.models {
+                if let Some(q) = &m.def.query {
+                    let ctx =
+                        MacroContext::default_for_env(&env_name, &m.canonical_name.display_fqn());
+                    match expand_query_with_plugins(q, &project.macros, &ctx, plugin_eval) {
+                        Ok((eq, _, _)) => {
+                            expanded_queries.insert(m.canonical_name.clone(), eq);
+                        }
+                        Err(errs) => errors.extend(errs),
+                    }
+                }
+            }
+            let lineage = build_project_lineage(&project, &dag, &expanded_queries);
+            for (model_ref, mod_lin) in &lineage.models {
+                for w in &mod_lin.warnings {
+                    warnings.push(format!("{}: {w}", model_ref.display_fqn()));
+                }
+            }
+            errors.extend(validate_bound_output_types(&project, &lineage));
+        }
+        Err(errs) => errors.extend(errs),
+    }
+
+    errors.extend(validate_project(&project));
+
+    if let Some(set) = plugin_set {
+        let ctx = MacroContext::default_for_env(&env_name, "");
+        match build_dry_run_plan_with_options(
+            &project,
+            &env_name,
+            &ctx,
+            Some(&set),
+            &PlanOptions::default(),
+        ) {
+            Ok(plan) => match set.lint_all(&plan) {
+                Ok(diags) => {
+                    for d in diags {
+                        let sev = d.severity.to_ascii_uppercase();
+                        let model = d
+                            .model
+                            .as_deref()
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("<plan>");
+                        let msg = format!("[plugin:{sev}] {model}: {}", d.message);
+                        if sev == "ERROR" {
+                            errors.push(msg);
+                        } else {
+                            warnings.push(msg);
+                        }
+                    }
+                }
+                Err(e) => errors.push(format!("plugin lint error: {e}")),
+            },
+            Err(errs) => errors.extend(errs),
+        }
+    }
+
+    emit_validate_report(
+        &project.config.project_name,
+        &env_name,
+        models_checked,
+        &errors,
+        &warnings,
+        json_output,
+    );
+    if !errors.is_empty() {
+        process::exit(1);
+    }
+}
+
+pub(crate) fn cmd_inspect(project_dir: &Path, flags: &[String]) {
+    let mut model_filter: Option<String> = None;
+    let mut env_override: Option<String> = None;
+    let mut json_output = false;
+
+    let mut i = 0;
+    while i < flags.len() {
+        match flags[i].as_str() {
+            "--model" => {
+                if let Some(v) = flags.get(i + 1) {
+                    model_filter = Some(v.clone());
+                    i += 2;
+                } else {
+                    eprintln!("error: `--model` requires a value");
+                    process::exit(2);
+                }
+            }
+            "--env" => {
+                if let Some(v) = flags.get(i + 1) {
+                    env_override = Some(v.clone());
+                    i += 2;
+                } else {
+                    eprintln!("error: `--env` requires a value");
+                    process::exit(2);
+                }
+            }
+            "--json" => {
+                json_output = true;
+                i += 1;
+            }
+            other => {
+                eprintln!("error: unknown flag `{other}`");
+                process::exit(2);
+            }
+        }
+    }
+
+    let project = match load_project(project_dir) {
+        Ok(p) => p,
+        Err(errs) => {
+            for e in errs {
+                eprintln!("{e}");
+            }
+            process::exit(1);
+        }
+    };
+    let env_name = env_override.unwrap_or_else(|| project.config.default_env.clone());
+    let ctx = MacroContext::default_for_env(&env_name, "");
+    let plan = match build_dry_run_plan(&project, &env_name, &ctx) {
+        Ok(p) => p,
+        Err(errs) => {
+            for e in errs {
+                eprintln!("inspect plan error: {e}");
+            }
+            process::exit(1);
+        }
+    };
+
+    let loaded_by_fqn: BTreeMap<String, &karst_core::LoadedModel> = project
+        .models
+        .iter()
+        .map(|m| (m.canonical_name.display_fqn(), m))
+        .collect();
+    let mut downstream_map: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for pm in &plan.models {
+        for up in &pm.upstream_models {
+            downstream_map
+                .entry(up.clone())
+                .or_default()
+                .insert(pm.name.clone());
+        }
+    }
+
+    let selected: Vec<&PlannedModel> = if let Some(needle) = &model_filter {
+        let needle_lower = needle.to_ascii_lowercase();
+        let matched: Vec<&PlannedModel> = plan
+            .models
+            .iter()
+            .filter(|pm| {
+                let fqn_lower = pm.name.to_ascii_lowercase();
+                if fqn_lower == needle_lower || fqn_lower.ends_with(&format!(".{needle_lower}")) {
+                    return true;
+                }
+                loaded_by_fqn.get(&pm.name).is_some_and(|lm| {
+                    lm.def
+                        .header
+                        .name
+                        .display_name()
+                        .eq_ignore_ascii_case(needle)
+                })
+            })
+            .collect();
+        if matched.is_empty() {
+            eprintln!("error: no model matching `{needle}` in project");
+            process::exit(1);
+        }
+        matched
+    } else {
+        plan.models.iter().collect()
+    };
+
+    if json_output {
+        let macros_json: Vec<JsonValue> = project
+            .macros
+            .iter()
+            .map(|(_, mac)| {
+                let mut obj = BTreeMap::new();
+                obj.insert(
+                    "name".to_string(),
+                    JsonValue::String(mac.name.value.clone()),
+                );
+                obj.insert(
+                    "params".to_string(),
+                    JsonValue::Array(
+                        mac.params
+                            .iter()
+                            .map(|p| JsonValue::String(p.value.clone()))
+                            .collect(),
+                    ),
+                );
+                JsonValue::Object(obj)
+            })
+            .collect();
+        let audits_json: Vec<JsonValue> = project
+            .audits
+            .iter()
+            .map(|a| JsonValue::String(a.name.value.clone()))
+            .collect();
+        let models_json: Vec<JsonValue> = selected
+            .iter()
+            .map(|pm| {
+                let loaded = loaded_by_fqn.get(&pm.name).copied();
+                let rel_path = loaded.map_or_else(String::new, |lm| {
+                    lm.path
+                        .strip_prefix(project_dir)
+                        .unwrap_or(&lm.path)
+                        .display()
+                        .to_string()
+                });
+                let targets_json: Vec<JsonValue> = pm
+                    .physical_targets
+                    .iter()
+                    .map(|t| {
+                        let mut to = BTreeMap::new();
+                        to.insert("tier".to_string(), JsonValue::String(t.tier.clone()));
+                        to.insert(
+                            "storage_kind".to_string(),
+                            JsonValue::String(t.storage_kind.clone()),
+                        );
+                        to.insert(
+                            "table_fqn".to_string(),
+                            JsonValue::String(t.table_fqn.clone()),
+                        );
+                        JsonValue::Object(to)
+                    })
+                    .collect();
+                let downstream: Vec<JsonValue> = downstream_map
+                    .get(&pm.name)
+                    .into_iter()
+                    .flat_map(|set| set.iter().cloned())
+                    .map(JsonValue::String)
+                    .collect();
+                let cols_json: Vec<JsonValue> = pm
+                    .output_columns
+                    .iter()
+                    .map(|c| {
+                        let mut co = BTreeMap::new();
+                        co.insert("name".to_string(), JsonValue::String(c.name.clone()));
+                        co.insert(
+                            "type".to_string(),
+                            c.data_type
+                                .as_deref()
+                                .map_or(JsonValue::Null, |t| JsonValue::String(t.to_string())),
+                        );
+                        co.insert("nullable".to_string(), JsonValue::Bool(c.nullable));
+                        JsonValue::Object(co)
+                    })
+                    .collect();
+                let model_audits: Vec<JsonValue> = loaded.map_or_else(Vec::new, |lm| {
+                    lm.def
+                        .header
+                        .audits
+                        .iter()
+                        .map(|a| JsonValue::String(render_audit_expr(a)))
+                        .collect()
+                });
+
+                let mut mo = BTreeMap::new();
+                mo.insert("name".to_string(), JsonValue::String(pm.name.clone()));
+                mo.insert("path".to_string(), JsonValue::String(rel_path));
+                mo.insert("kind".to_string(), JsonValue::String(pm.kind.clone()));
+                mo.insert(
+                    "write_semantics".to_string(),
+                    JsonValue::String(pm.write_semantics.as_str().to_string()),
+                );
+                mo.insert(
+                    "snapshot_id".to_string(),
+                    JsonValue::String(pm.fingerprints.snapshot_id.clone()),
+                );
+                mo.insert(
+                    "data_hash".to_string(),
+                    JsonValue::String(pm.fingerprints.data_hash.clone()),
+                );
+                mo.insert(
+                    "physical_hash".to_string(),
+                    JsonValue::String(pm.fingerprints.physical_hash.clone()),
+                );
+                mo.insert(
+                    "meta_hash".to_string(),
+                    JsonValue::String(pm.fingerprints.meta_hash.clone()),
+                );
+                mo.insert(
+                    "storage_targets".to_string(),
+                    JsonValue::Array(targets_json),
+                );
+                mo.insert(
+                    "upstream".to_string(),
+                    JsonValue::Array(
+                        pm.upstream_models
+                            .iter()
+                            .cloned()
+                            .map(JsonValue::String)
+                            .collect(),
+                    ),
+                );
+                mo.insert("downstream".to_string(), JsonValue::Array(downstream));
+                mo.insert(
+                    "external_sources".to_string(),
+                    JsonValue::Array(
+                        pm.external_sources
+                            .iter()
+                            .cloned()
+                            .map(JsonValue::String)
+                            .collect(),
+                    ),
+                );
+                mo.insert("columns".to_string(), JsonValue::Array(cols_json));
+                mo.insert("audits".to_string(), JsonValue::Array(model_audits));
+                mo.insert(
+                    "expanded_sql".to_string(),
+                    pm.expanded_sql
+                        .as_deref()
+                        .map_or(JsonValue::Null, |s| JsonValue::String(s.to_string())),
+                );
+                JsonValue::Object(mo)
+            })
+            .collect();
+
+        let mut root = BTreeMap::new();
+        root.insert(
+            "project".to_string(),
+            JsonValue::String(project.config.project_name),
+        );
+        root.insert("env".to_string(), JsonValue::String(env_name));
+        root.insert("macros".to_string(), JsonValue::Array(macros_json));
+        root.insert("audits".to_string(), JsonValue::Array(audits_json));
+        root.insert("models".to_string(), JsonValue::Array(models_json));
+        println!("{}", JsonValue::Object(root).to_json_string());
+        return;
+    }
+
+    println!("Project: {} (env={env_name})", project.config.project_name);
+    let macro_labels: Vec<String> = project
+        .macros
+        .iter()
+        .map(|(_, m)| {
+            let ps: Vec<&str> = m.params.iter().map(|p| p.value.as_str()).collect();
+            format!("@{}({})", m.name.value, ps.join(", "))
+        })
+        .collect();
+    println!(
+        "Macros: {}",
+        if macro_labels.is_empty() {
+            "(none)".to_string()
+        } else {
+            macro_labels.join(", ")
+        }
+    );
+    let audit_labels: Vec<&str> = project
+        .audits
+        .iter()
+        .map(|a| a.name.value.as_str())
+        .collect();
+    println!(
+        "Custom audits: {}",
+        if audit_labels.is_empty() {
+            "(none)".to_string()
+        } else {
+            audit_labels.join(", ")
+        }
+    );
+
+    for pm in &selected {
+        let loaded = loaded_by_fqn.get(&pm.name).copied();
+        let rel_path = loaded.map_or_else(String::new, |lm| {
+            lm.path
+                .strip_prefix(project_dir)
+                .unwrap_or(&lm.path)
+                .display()
+                .to_string()
+        });
+        println!("\nModel: {}", pm.name);
+        println!("  Kind: {} ({})", pm.kind, pm.write_semantics.as_str());
+        if !rel_path.is_empty() {
+            println!("  Path: {rel_path}");
+        }
+        let s = &pm.fingerprints.snapshot_id;
+        let d = &pm.fingerprints.data_hash;
+        let p = &pm.fingerprints.physical_hash;
+        let m = &pm.fingerprints.meta_hash;
+        println!(
+            "  Hashes: snapshot={} data={} physical={} meta={}",
+            &s[..12.min(s.len())],
+            &d[..12.min(d.len())],
+            &p[..12.min(p.len())],
+            &m[..12.min(m.len())],
+        );
+        if !pm.physical_targets.is_empty() {
+            let targets: Vec<String> = pm
+                .physical_targets
+                .iter()
+                .map(|t| format!("[{}:{}] {}", t.tier, t.storage_kind, t.table_fqn))
+                .collect();
+            println!("  Targets: {}", targets.join(", "));
+        }
+        println!(
+            "  Upstream: {}",
+            if pm.upstream_models.is_empty() {
+                "(none)".to_string()
+            } else {
+                pm.upstream_models.join(", ")
+            }
+        );
+        let downs: Vec<String> = downstream_map
+            .get(&pm.name)
+            .into_iter()
+            .flat_map(|set| set.iter().cloned())
+            .collect();
+        println!(
+            "  Downstream: {}",
+            if downs.is_empty() {
+                "(none)".to_string()
+            } else {
+                downs.join(", ")
+            }
+        );
+        if !pm.external_sources.is_empty() {
+            println!("  External: {}", pm.external_sources.join(", "));
+        }
+        if !pm.output_columns.is_empty() {
+            let cols: Vec<String> = pm
+                .output_columns
+                .iter()
+                .map(|c| {
+                    format!(
+                        "{}: {}",
+                        c.name,
+                        c.data_type.as_deref().unwrap_or("UNKNOWN")
+                    )
+                })
+                .collect();
+            println!("  Columns: {}", cols.join(", "));
+        }
+        if let Some(lm) = loaded {
+            if !lm.def.header.audits.is_empty() {
+                let model_audits: Vec<String> =
+                    lm.def.header.audits.iter().map(render_audit_expr).collect();
+                println!("  Audits: {}", model_audits.join(", "));
+            }
+        }
+        if model_filter.is_some() {
+            if let Some(sql) = &pm.expanded_sql {
+                println!("  Expanded SQL:\n{sql}");
+            }
+        }
+    }
+}

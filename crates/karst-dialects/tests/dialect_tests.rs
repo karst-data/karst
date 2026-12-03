@@ -353,3 +353,54 @@ WHERE REGEXP_MATCHES(path, '^/api');
 
     assert_clean_doris_parse(&res.sql);
 }
+
+#[test]
+fn all_dialects_transpile_output_formats_idempotently() {
+    let cases = [
+        (
+            SourceDialect::Spark,
+            "SELECT DATE_TRUNC('day', ts), NVL(a, 'x'), COLLECT_LIST(b) FROM t;",
+        ),
+        (
+            SourceDialect::Hive,
+            "SELECT GET_JSON_OBJECT(meta, '$.id'), FROM_UNIXTIME(ts, 'yyyy-MM-dd') FROM t;",
+        ),
+        (
+            SourceDialect::Postgres,
+            "SELECT DATE_PART('year', ts), a || b, CAST(id AS TEXT) FROM t;",
+        ),
+        (
+            SourceDialect::Trino,
+            "SELECT APPROX_DISTINCT(uid), ELEMENT_AT(arr, 1), TRY_CAST(v AS BIGINT) FROM t;",
+        ),
+        (
+            SourceDialect::Snowflake,
+            "SELECT IFF(ok, 1, 0), ZEROIFNULL(x), DATEADD(day, 3, ts) FROM t;",
+        ),
+        (
+            SourceDialect::BigQuery,
+            "SELECT SAFE_DIVIDE(a, b), IFNULL(c, 0), DATE_TRUNC(ts, DAY) FROM t;",
+        ),
+        (
+            SourceDialect::ClickHouse,
+            "SELECT uniqExact(uid), toStartOfDay(ts), ifNull(a, 0) FROM t;",
+        ),
+        (
+            SourceDialect::DuckDb,
+            "SELECT STRING_AGG(tag, ','), DATE_DIFF('day', a, b), CAST(x AS HUGEINT) FROM t;",
+        ),
+    ];
+
+    for (dialect, sql) in cases {
+        let res = transpile_sql(sql, dialect).expect("transpile succeeds");
+        assert_clean_doris_parse(&res.sql);
+        let once = karst_syntax::format_sql(&res.sql);
+        let twice = karst_syntax::format_sql(&once.value);
+        assert_eq!(
+            twice.value,
+            once.value,
+            "transpiled SQL not idempotent under format_sql for {}",
+            dialect.as_str()
+        );
+    }
+}

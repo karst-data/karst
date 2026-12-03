@@ -337,3 +337,94 @@ SELECT 1 AS ok;
         FileItem::Statement(Statement::Query(_))
     ));
 }
+
+fn collect_sql_under(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+    let mut entries: Vec<_> = std::fs::read_dir(dir)
+        .expect("read example dir")
+        .flatten()
+        .map(|e| e.path())
+        .collect();
+    entries.sort();
+    for path in entries {
+        if path.is_dir() {
+            collect_sql_under(&path, out);
+        } else if path.extension().is_some_and(|e| e == "sql") {
+            out.push(path);
+        }
+    }
+}
+
+#[test]
+fn formatter_is_idempotent_across_example_models_and_complex_sql() {
+    let lakehouse =
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/lakehouse");
+    let mut files = Vec::new();
+    for sub in ["models", "macros", "audits"] {
+        let p = lakehouse.join(sub);
+        if p.exists() {
+            collect_sql_under(&p, &mut files);
+        }
+    }
+    assert!(
+        !files.is_empty(),
+        "expected SQL files in examples/lakehouse"
+    );
+
+    for path in &files {
+        let src = std::fs::read_to_string(path).expect("read example sql");
+        let once = format_sql(&src);
+        assert!(
+            once.diagnostics
+                .iter()
+                .all(|d| d.severity != karst_syntax::Severity::Error),
+            "parse error formatting {}: {:?}",
+            path.display(),
+            once.diagnostics
+        );
+        let twice = format_sql(&once.value);
+        assert!(
+            twice
+                .diagnostics
+                .iter()
+                .all(|d| d.severity != karst_syntax::Severity::Error),
+            "parse error on 2nd format of {}: {:?}",
+            path.display(),
+            twice.diagnostics
+        );
+        assert_eq!(
+            twice.value,
+            once.value,
+            "formatter not idempotent for {}",
+            path.display()
+        );
+    }
+
+    let corpus = [
+        "-- leading note\nSELECT /*+ BROADCAST */ a, b, ROW_NUMBER() OVER (PARTITION BY a ORDER BY b DESC) AS rn FROM t1 UNION ALL SELECT a, b, 1 AS rn FROM t2;",
+        "MACRO calc_rate(x, y) AS CASE WHEN @y = 0 THEN NULL ELSE @x / @y END;\nWITH cte AS (SELECT id, @calc_rate(a, b) AS r FROM src) SELECT * FROM cte;",
+        "CREATE TABLE IF NOT EXISTS events (\n  id BIGINT NOT NULL,\n  tags ARRAY<STRING> NULL,\n  ts DATETIME(6) NOT NULL\n);",
+    ];
+    for (idx, sql) in corpus.iter().enumerate() {
+        let once = format_sql(sql);
+        assert!(
+            once.diagnostics
+                .iter()
+                .all(|d| d.severity != karst_syntax::Severity::Error),
+            "corpus[{idx}] error: {:?}",
+            once.diagnostics
+        );
+        let twice = format_sql(&once.value);
+        assert!(
+            twice
+                .diagnostics
+                .iter()
+                .all(|d| d.severity != karst_syntax::Severity::Error),
+            "corpus[{idx}] 2nd format error: {:?}",
+            twice.diagnostics
+        );
+        assert_eq!(
+            twice.value, once.value,
+            "formatter not idempotent on corpus[{idx}]"
+        );
+    }
+}

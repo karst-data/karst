@@ -12,6 +12,22 @@
         pkgs = import nixpkgs { inherit system; };
       in
       {
+        packages.default = pkgs.rustPlatform.buildRustPackage {
+          pname = "karst";
+          version = "0.1.0";
+          src = ./.;
+          cargoLock.lockFile = ./Cargo.lock;
+          cargoBuildFlags = [ "-p" "karst-cli" ];
+          nativeBuildInputs = [ pkgs.pkg-config ];
+          buildInputs = [ pkgs.sqlite ];
+          doCheck = false;
+        };
+
+        apps.default = flake-utils.lib.mkApp {
+          drv = self.packages.${system}.default;
+          name = "karst";
+        };
+
         devShells.default = pkgs.mkShell {
           buildInputs = with pkgs; [
             rustc

@@ -4,3 +4,5 @@
 *.db
 *.sqlite*
 .DS_Store
+/result
+/result-*

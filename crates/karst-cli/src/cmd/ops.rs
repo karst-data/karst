@@ -1,0 +1,996 @@
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::Path;
+use std::process;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use karst_adapter_doris::{
+    detect_doris_drift, detect_doris_drift_from_ddl, stream_load, sync_doris_schema, DriftStatus,
+    StreamLoadConfig, StreamLoadFormat,
+};
+use karst_catalog_gravitino::{GravitinoClient, HttpAuth, JsonValue};
+use karst_core::{
+    build_dry_run_plan, build_dry_run_plan_with_options, load_project, render_catalog_toml,
+    ExternalMacroEvaluator, MacroContext, PlanOptions,
+};
+use karst_exec::{
+    cancel_temporal_step, execute_temporal_step, extract_temporal_step_requests,
+    populate_state_plan_options, TemporalStepRequest,
+};
+use karst_state::open_state_store;
+use karst_syntax::ast::StorageSpec;
+
+use crate::common::*;
+
+pub(crate) fn cmd_catalog_sync(flags: &[String]) {
+    let mut gravitino_url: Option<String> = None;
+    let mut metalake: Option<String> = None;
+    let mut catalog: Option<String> = None;
+    let mut schema: Option<String> = None;
+    let mut iceberg_url: Option<String> = None;
+    let mut iceberg_prefix: Option<String> = None;
+    let mut user: Option<String> = None;
+    let mut token: Option<String> = None;
+    let mut out_path: Option<String> = None;
+    let mut doris = DorisCliOpts::default();
+
+    let mut i = 0;
+    while i < flags.len() {
+        let flag = flags[i].as_str();
+        if let Some(consumed) = doris.try_consume(flag, &flags[i..]) {
+            i += consumed;
+            continue;
+        }
+        let next_val = || {
+            flags.get(i + 1).cloned().unwrap_or_else(|| {
+                eprintln!("error: `{flag}` requires a value");
+                process::exit(2);
+            })
+        };
+        match flag {
+            "--gravitino" => {
+                gravitino_url = Some(next_val());
+                i += 2;
+            }
+            "--metalake" => {
+                metalake = Some(next_val());
+                i += 2;
+            }
+            "--catalog" => {
+                catalog = Some(next_val());
+                i += 2;
+            }
+            "--schema" => {
+                schema = Some(next_val());
+                i += 2;
+            }
+            "--iceberg" => {
+                iceberg_url = Some(next_val());
+                i += 2;
+            }
+            "--iceberg-prefix" => {
+                iceberg_prefix = Some(next_val());
+                i += 2;
+            }
+            "--user" => {
+                user = Some(next_val());
+                i += 2;
+            }
+            "--token" => {
+                token = Some(next_val());
+                i += 2;
+            }
+            "--out" => {
+                out_path = Some(next_val());
+                i += 2;
+            }
+            other => {
+                eprintln!("error: unknown flag `{other}`");
+                process::exit(2);
+            }
+        }
+    }
+
+    let (snapshot, scope_label) = if doris.host.is_some() && gravitino_url.is_none() {
+        let Some(sch) = schema else {
+            eprintln!("error: Doris `catalog-sync` requires `--schema <sch>`");
+            process::exit(2);
+        };
+        let cat = catalog.unwrap_or_else(|| "internal".to_string());
+        let mut exec = open_executor(false, &doris);
+        let snap = sync_doris_schema(exec.as_mut(), metalake.as_deref(), &cat, &sch)
+            .unwrap_or_else(|e| {
+                eprintln!("doris catalog-sync error: {e}");
+                process::exit(1);
+            });
+        let label = match &metalake {
+            Some(ml) => format!("{ml}.{cat}.{sch}"),
+            None => format!("{cat}.{sch}"),
+        };
+        (snap, label)
+    } else {
+        let (Some(url), Some(ml), Some(cat), Some(sch)) =
+            (gravitino_url, metalake, catalog, schema)
+        else {
+            eprintln!(
+                "error: `catalog-sync` requires --gravitino, --metalake, --catalog, and --schema (or --doris-host and --schema)"
+            );
+            process::exit(2);
+        };
+
+        let auth = match (token, user) {
+            (Some(t), _) => HttpAuth::Bearer(t),
+            (None, Some(u)) => HttpAuth::Simple(u),
+            (None, None) => HttpAuth::None,
+        };
+
+        let client = GravitinoClient::new(url, auth);
+        let snap = client
+            .snapshot_schema(
+                &ml,
+                &cat,
+                &sch,
+                iceberg_url.as_deref(),
+                iceberg_prefix.as_deref(),
+            )
+            .unwrap_or_else(|e| {
+                eprintln!("catalog-sync error: {e}");
+                process::exit(1);
+            });
+        (snap, format!("{ml}.{cat}.{sch}"))
+    };
+
+    let rendered = render_catalog_toml(&snapshot);
+    match out_path {
+        Some(path) => {
+            fs::write(&path, rendered).unwrap_or_else(|e| {
+                eprintln!("error writing `{path}`: {e}");
+                process::exit(1);
+            });
+            println!(
+                "Wrote {} table(s) from `{scope_label}` to {path}",
+                snapshot.tables.len()
+            );
+        }
+        None => print!("{rendered}"),
+    }
+}
+
+pub(crate) fn cmd_drift(root: &Path, flags: &[String]) {
+    let project = match load_project(root) {
+        Ok(p) => p,
+        Err(errs) => {
+            for e in errs {
+                eprintln!("{e}");
+            }
+            process::exit(1);
+        }
+    };
+
+    let mut model_query: Option<String> = None;
+    let mut live_ddl_path: Option<String> = None;
+    let mut doris = DorisCliOpts::default();
+
+    let mut i = 0;
+    while i < flags.len() {
+        let flag = flags[i].as_str();
+        if let Some(consumed) = doris.try_consume(flag, &flags[i..]) {
+            i += consumed;
+            continue;
+        }
+        match flag {
+            "--model" => {
+                if let Some(v) = flags.get(i + 1) {
+                    model_query = Some(v.clone());
+                    i += 2;
+                } else {
+                    eprintln!("error: `--model` requires a value");
+                    process::exit(2);
+                }
+            }
+            "--live-ddl" => {
+                if let Some(v) = flags.get(i + 1) {
+                    live_ddl_path = Some(v.clone());
+                    i += 2;
+                } else {
+                    eprintln!("error: `--live-ddl` requires a value");
+                    process::exit(2);
+                }
+            }
+            other => {
+                eprintln!("error: unknown flag `{other}`");
+                process::exit(2);
+            }
+        }
+    }
+
+    let Some(model_name) = model_query else {
+        eprintln!(
+            "error: `drift` requires `--model <name>` and either `--live-ddl <sql_file>` or `--doris-host <host>`"
+        );
+        process::exit(2);
+    };
+    if live_ddl_path.is_none() && doris.host.is_none() {
+        eprintln!(
+            "error: `drift` requires either `--live-ddl <sql_file>` or `--doris-host <host>`"
+        );
+        process::exit(2);
+    }
+
+    let query_lower = model_name.to_ascii_lowercase();
+    let loaded_model = project
+        .models
+        .iter()
+        .find(|m| {
+            let fqn = m.canonical_name.display_fqn();
+            fqn == query_lower || m.canonical_name.table == query_lower
+        })
+        .unwrap_or_else(|| {
+            eprintln!("error: model `{model_name}` not found in project");
+            process::exit(1);
+        });
+
+    let doris_spec = match &loaded_model.def.header.storage {
+        Some(StorageSpec::Doris(d)) => d.clone(),
+        Some(StorageSpec::HybridTiered(hyb)) => match &hyb.hot {
+            karst_syntax::ast::HotTierSpec::Managed(d) => d.clone(),
+            karst_syntax::ast::HotTierSpec::External { .. } => {
+                eprintln!("error: model `{model_name}` has an EXTERNAL hot tier (not Doris OLAP)");
+                process::exit(1);
+            }
+        },
+        _ => {
+            eprintln!("error: model `{model_name}` is not backed by Doris internal OLAP storage");
+            process::exit(1);
+        }
+    };
+
+    let ctx = MacroContext::default_for_env(&project.config.default_env, "");
+    let plan =
+        build_dry_run_plan(&project, &project.config.default_env, &ctx).unwrap_or_else(|e| {
+            eprintln!("plan error: {}", e.join("; "));
+            process::exit(1);
+        });
+    let fqn = loaded_model.canonical_name.display_fqn();
+    let planned_cols = plan
+        .models
+        .iter()
+        .find(|m| m.name == fqn)
+        .map(planned_to_column_metas)
+        .unwrap_or_default();
+
+    let report = if let Some(ddl_file) = live_ddl_path {
+        let live_ddl = fs::read_to_string(&ddl_file).unwrap_or_else(|e| {
+            eprintln!("error reading `{ddl_file}`: {e}");
+            process::exit(1);
+        });
+        detect_doris_drift_from_ddl(&fqn, &doris_spec, &planned_cols, &live_ddl)
+    } else {
+        let mut exec = open_executor(false, &doris);
+        detect_doris_drift(exec.as_mut(), &fqn, &doris_spec, &planned_cols)
+    }
+    .unwrap_or_else(|e| {
+        eprintln!("drift error: {e}");
+        process::exit(1);
+    });
+
+    match report.status {
+        DriftStatus::NoDrift => {
+            println!("NO_DRIFT: `{fqn}` matches live DDL");
+        }
+        DriftStatus::OnlineAlter(stmts) => {
+            println!("ONLINE_ALTER ({} statement(s)) for `{fqn}`:", stmts.len());
+            for s in stmts {
+                println!("  {s}");
+            }
+        }
+        DriftStatus::ImmutableRebuild(reasons) => {
+            println!("IMMUTABLE_REBUILD required for `{fqn}`:");
+            for r in reasons {
+                println!("  - {r}");
+            }
+            process::exit(1);
+        }
+    }
+}
+
+pub(crate) fn cmd_export_steps(root: &Path, flags: &[String]) {
+    let mut project = match load_project(root) {
+        Ok(p) => p,
+        Err(errs) => {
+            for e in errs {
+                eprintln!("{e}");
+            }
+            process::exit(1);
+        }
+    };
+
+    let mut env_name = project.config.default_env.clone();
+    let mut state_path: Option<String> = None;
+    let mut live_ddl_dir: Option<String> = None;
+    let mut workflow_id = format!("env-apply-{env_name}");
+    let mut cutoff_override: Option<String> = None;
+    let mut evict_hot_before: Option<String> = None;
+    let mut restate = false;
+    let mut model_selectors: Vec<String> = Vec::new();
+    let mut plugin_paths: Vec<String> = Vec::new();
+    let mut task_queue = "karst-exec".to_string();
+    let mut doris_profile: Option<String> = None;
+    let mut ctx = MacroContext::default_for_env(&env_name, "");
+
+    let mut i = 0;
+    while i < flags.len() {
+        let flag = flags[i].as_str();
+        let next_val = || {
+            flags.get(i + 1).cloned().unwrap_or_else(|| {
+                eprintln!("error: `{flag}` requires a value");
+                process::exit(2);
+            })
+        };
+        match flag {
+            "--env" => {
+                env_name = next_val();
+                ctx.env = env_name.clone();
+                workflow_id = format!("env-apply-{env_name}");
+                i += 2;
+            }
+            "--state" => {
+                state_path = Some(next_val());
+                i += 2;
+            }
+            "--start" => {
+                let v = next_val();
+                ctx.start_ts = v.clone();
+                ctx.start_ds = v.chars().take(10).collect();
+                i += 2;
+            }
+            "--end" => {
+                let v = next_val();
+                ctx.end_ts = v.clone();
+                ctx.end_ds = v.chars().take(10).collect();
+                i += 2;
+            }
+            "--workflow-id" => {
+                workflow_id = next_val();
+                i += 2;
+            }
+            "--cutoff" => {
+                cutoff_override = Some(next_val());
+                i += 2;
+            }
+            "--evict-hot-before" => {
+                evict_hot_before = Some(next_val());
+                i += 2;
+            }
+            "--task-queue" => {
+                task_queue = next_val();
+                i += 2;
+            }
+            "--profile" => {
+                doris_profile = Some(next_val());
+                i += 2;
+            }
+            "--select" => {
+                model_selectors.push(next_val());
+                i += 2;
+            }
+            "--live-ddl-dir" => {
+                live_ddl_dir = Some(next_val());
+                i += 2;
+            }
+            "--plugin" => {
+                plugin_paths.push(next_val());
+                i += 2;
+            }
+            "--restate" => {
+                restate = true;
+                i += 1;
+            }
+            other => {
+                eprintln!("error: unknown flag `{other}`");
+                process::exit(2);
+            }
+        }
+    }
+
+    if doris_profile.is_none() {
+        doris_profile = project
+            .config
+            .environments
+            .get(&env_name)
+            .and_then(|e| e.doris_profile.clone());
+    }
+
+    let plugin_set = load_plugin_set(&plugin_paths, &mut project, &env_name);
+    let plugin_eval: Option<&dyn ExternalMacroEvaluator> = plugin_set
+        .as_ref()
+        .map(|s| s as &dyn ExternalMacroEvaluator);
+
+    let mut plan_opts = PlanOptions {
+        evict_hot_before,
+        model_selectors,
+        ..PlanOptions::default()
+    };
+    let mut expected_env_epoch: i64 = 0;
+    if let Some(ref spec) = state_path {
+        let store = open_state_store(spec).unwrap_or_else(|e| {
+            eprintln!("state error: {e}");
+            process::exit(1);
+        });
+        expected_env_epoch = store
+            .get_environment(&env_name)
+            .unwrap_or_else(|e| {
+                eprintln!("state error: {e}");
+                process::exit(1);
+            })
+            .map_or(0, |e| e.env_epoch);
+        if let Err(e) = populate_state_plan_options(
+            &project,
+            &env_name,
+            &ctx,
+            plugin_eval,
+            store.as_ref(),
+            restate,
+            &mut plan_opts,
+        ) {
+            eprintln!("plan state error: {e}");
+            process::exit(1);
+        }
+    }
+    if let Some(ref c) = cutoff_override {
+        plan_opts.view_cutoffs.insert("*".to_string(), c.clone());
+    }
+    let cutoff = cutoff_override.unwrap_or_else(|| {
+        plan_opts
+            .view_cutoffs
+            .values()
+            .next()
+            .cloned()
+            .unwrap_or_else(|| "2026-10-31 00:00:00".to_string())
+    });
+    if let Some(ref dir) = live_ddl_dir {
+        apply_live_ddl_dir_alters(
+            &project,
+            &env_name,
+            &ctx,
+            plugin_eval,
+            Path::new(dir),
+            &mut plan_opts,
+        );
+    }
+
+    let plan = build_dry_run_plan_with_options(&project, &env_name, &ctx, plugin_eval, &plan_opts)
+        .unwrap_or_else(|errs| {
+            for e in errs {
+                eprintln!("plan error: {e}");
+            }
+            process::exit(1);
+        });
+
+    let steps = extract_temporal_step_requests(
+        &project,
+        &plan,
+        &workflow_id,
+        expected_env_epoch,
+        &cutoff,
+        &task_queue,
+        doris_profile.as_deref(),
+    );
+
+    println!("[");
+    for (idx, req) in steps.iter().enumerate() {
+        let comma = if idx + 1 < steps.len() { "," } else { "" };
+        println!("  {}{comma}", req.to_json());
+    }
+    println!("]");
+}
+
+pub(crate) fn cmd_exec_step(flags: &[String]) {
+    let mut payload_path: Option<String> = None;
+    let mut project_path: Option<String> = None;
+    let mut state_path: Option<String> = None;
+    let mut dry_run = false;
+    let mut doris = DorisCliOpts::default();
+
+    let mut i = 0;
+    while i < flags.len() {
+        let flag = flags[i].as_str();
+        if let Some(consumed) = doris.try_consume(flag, &flags[i..]) {
+            i += consumed;
+            continue;
+        }
+        match flag {
+            "--payload" => {
+                if let Some(v) = flags.get(i + 1) {
+                    payload_path = Some(v.clone());
+                    i += 2;
+                } else {
+                    eprintln!("error: `--payload` requires a value");
+                    process::exit(2);
+                }
+            }
+            "--project" => {
+                if let Some(v) = flags.get(i + 1) {
+                    project_path = Some(v.clone());
+                    i += 2;
+                } else {
+                    eprintln!("error: `--project` requires a value");
+                    process::exit(2);
+                }
+            }
+            "--state" => {
+                if let Some(v) = flags.get(i + 1) {
+                    state_path = Some(v.clone());
+                    i += 2;
+                } else {
+                    eprintln!("error: `--state` requires a value");
+                    process::exit(2);
+                }
+            }
+            "--dry-run" => {
+                dry_run = true;
+                i += 1;
+            }
+            other => {
+                eprintln!("error: unknown flag `{other}`");
+                process::exit(2);
+            }
+        }
+    }
+
+    let Some(path) = payload_path else {
+        eprintln!("error: `exec-step` requires `--payload <json_file>`");
+        process::exit(2);
+    };
+    if !dry_run && doris.host.is_none() {
+        eprintln!("error: `exec-step` requires `--dry-run` or `--doris-host <host>`");
+        process::exit(2);
+    }
+
+    let raw = fs::read_to_string(&path).unwrap_or_else(|e| {
+        eprintln!("error reading `{path}`: {e}");
+        process::exit(1);
+    });
+    let req = TemporalStepRequest::from_json(&raw).unwrap_or_else(|e| {
+        eprintln!("invalid step payload: {e}");
+        process::exit(1);
+    });
+
+    let custom_audits = project_path
+        .map(|dir| {
+            load_project(Path::new(&dir))
+                .unwrap_or_else(|errs| {
+                    eprintln!("project load error `{dir}`: {}", errs.join("; "));
+                    process::exit(1);
+                })
+                .audits
+        })
+        .unwrap_or_default();
+
+    let store = state_path.map(|p| {
+        open_state_store(&p).unwrap_or_else(|e| {
+            eprintln!("state error: {e}");
+            process::exit(1);
+        })
+    });
+    let now_ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64);
+
+    let mut exec = open_executor(dry_run, &doris);
+    let resp = execute_temporal_step(
+        &req,
+        exec.as_mut(),
+        store.as_deref(),
+        &custom_audits,
+        now_ts,
+    );
+    println!("{}", resp.to_json());
+    if resp.status != "ok" {
+        process::exit(1);
+    }
+}
+
+pub(crate) fn cmd_stream_load(file_path: &Path, flags: &[String]) {
+    let mut database: Option<String> = None;
+    let mut table: Option<String> = None;
+    let mut format = StreamLoadFormat::Csv;
+    let mut column_separator = ",".to_string();
+    let mut columns: Vec<String> = Vec::new();
+    let mut label: Option<String> = None;
+    let mut fe_host: Option<String> = None;
+    let mut fe_port: u16 = 8030;
+    let mut user = "root".to_string();
+    let mut password = String::new();
+    let mut timeout_secs: u64 = 60;
+    let mut dry_run = false;
+
+    let mut i = 0;
+    while i < flags.len() {
+        match flags[i].as_str() {
+            "--database" => {
+                if let Some(v) = flags.get(i + 1) {
+                    database = Some(v.clone());
+                    i += 2;
+                } else {
+                    eprintln!("error: `--database` requires a value");
+                    process::exit(2);
+                }
+            }
+            "--table" => {
+                if let Some(v) = flags.get(i + 1) {
+                    table = Some(v.clone());
+                    i += 2;
+                } else {
+                    eprintln!("error: `--table` requires a value");
+                    process::exit(2);
+                }
+            }
+            "--format" => {
+                if let Some(v) = flags.get(i + 1) {
+                    format = match v.to_ascii_lowercase().as_str() {
+                        "csv" => StreamLoadFormat::Csv,
+                        "json" => StreamLoadFormat::Json,
+                        other => {
+                            eprintln!(
+                                "error: unknown stream-load format `{other}` (expected csv|json)"
+                            );
+                            process::exit(2);
+                        }
+                    };
+                    i += 2;
+                } else {
+                    eprintln!("error: `--format` requires a value");
+                    process::exit(2);
+                }
+            }
+            "--separator" => {
+                if let Some(v) = flags.get(i + 1) {
+                    column_separator = v.clone();
+                    i += 2;
+                } else {
+                    eprintln!("error: `--separator` requires a value");
+                    process::exit(2);
+                }
+            }
+            "--columns" => {
+                if let Some(v) = flags.get(i + 1) {
+                    columns = v
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|c| !c.is_empty())
+                        .map(str::to_string)
+                        .collect();
+                    i += 2;
+                } else {
+                    eprintln!("error: `--columns` requires a value");
+                    process::exit(2);
+                }
+            }
+            "--label" => {
+                if let Some(v) = flags.get(i + 1) {
+                    label = Some(v.clone());
+                    i += 2;
+                } else {
+                    eprintln!("error: `--label` requires a value");
+                    process::exit(2);
+                }
+            }
+            "--fe-host" => {
+                if let Some(v) = flags.get(i + 1) {
+                    fe_host = Some(v.clone());
+                    i += 2;
+                } else {
+                    eprintln!("error: `--fe-host` requires a value");
+                    process::exit(2);
+                }
+            }
+            "--fe-port" => {
+                if let Some(v) = flags.get(i + 1) {
+                    fe_port = v.parse::<u16>().unwrap_or_else(|_| {
+                        eprintln!("error: invalid `--fe-port` `{v}`");
+                        process::exit(2);
+                    });
+                    i += 2;
+                } else {
+                    eprintln!("error: `--fe-port` requires a value");
+                    process::exit(2);
+                }
+            }
+            "--user" => {
+                if let Some(v) = flags.get(i + 1) {
+                    user = v.clone();
+                    i += 2;
+                } else {
+                    eprintln!("error: `--user` requires a value");
+                    process::exit(2);
+                }
+            }
+            "--password" => {
+                if let Some(v) = flags.get(i + 1) {
+                    password = v.clone();
+                    i += 2;
+                } else {
+                    eprintln!("error: `--password` requires a value");
+                    process::exit(2);
+                }
+            }
+            "--timeout" => {
+                if let Some(v) = flags.get(i + 1) {
+                    timeout_secs = v.parse::<u64>().unwrap_or_else(|_| {
+                        eprintln!("error: invalid `--timeout` `{v}`");
+                        process::exit(2);
+                    });
+                    i += 2;
+                } else {
+                    eprintln!("error: `--timeout` requires a value");
+                    process::exit(2);
+                }
+            }
+            "--dry-run" => {
+                dry_run = true;
+                i += 1;
+            }
+            other => {
+                eprintln!("error: unknown flag `{other}`");
+                process::exit(2);
+            }
+        }
+    }
+
+    let Some(db) = database else {
+        eprintln!("error: `stream-load` requires `--database <db>`");
+        process::exit(2);
+    };
+    let Some(tbl) = table else {
+        eprintln!("error: `stream-load` requires `--table <tbl>`");
+        process::exit(2);
+    };
+    let resolved_host = match (fe_host, dry_run) {
+        (Some(h), _) => h,
+        (None, true) => "127.0.0.1".to_string(),
+        (None, false) => {
+            eprintln!("error: `stream-load` requires `--dry-run` or `--fe-host <host>`");
+            process::exit(2);
+        }
+    };
+
+    let payload = fs::read(file_path).unwrap_or_else(|e| {
+        eprintln!("error reading `{}`: {e}", file_path.display());
+        process::exit(1);
+    });
+    let now_ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let resolved_label = label.unwrap_or_else(|| format!("karst_sl_{now_ts}"));
+    let format_str = match format {
+        StreamLoadFormat::Csv => "csv",
+        StreamLoadFormat::Json => "json",
+    };
+
+    let cfg = StreamLoadConfig {
+        fe_host: resolved_host,
+        fe_port,
+        user,
+        password,
+        database: db,
+        table: tbl,
+        label: resolved_label,
+        column_separator,
+        columns,
+        format,
+        timeout_secs,
+    };
+
+    if dry_run {
+        let mut map = BTreeMap::new();
+        map.insert(
+            "status".to_string(),
+            JsonValue::String("dry_run".to_string()),
+        );
+        map.insert(
+            "url".to_string(),
+            JsonValue::String(format!(
+                "http://{}:{}/api/{}/{}/_stream_load",
+                cfg.fe_host, cfg.fe_port, cfg.database, cfg.table
+            )),
+        );
+        map.insert("database".to_string(), JsonValue::String(cfg.database));
+        map.insert("table".to_string(), JsonValue::String(cfg.table));
+        map.insert("label".to_string(), JsonValue::String(cfg.label));
+        map.insert(
+            "format".to_string(),
+            JsonValue::String(format_str.to_string()),
+        );
+        map.insert(
+            "column_separator".to_string(),
+            JsonValue::String(cfg.column_separator),
+        );
+        map.insert(
+            "columns".to_string(),
+            JsonValue::Array(cfg.columns.into_iter().map(JsonValue::String).collect()),
+        );
+        map.insert(
+            "bytes".to_string(),
+            JsonValue::Int(i64::try_from(payload.len()).unwrap_or(i64::MAX)),
+        );
+        println!("{}", JsonValue::Object(map).to_json_string());
+        return;
+    }
+
+    match stream_load(&cfg, &payload) {
+        Ok(resp) => {
+            let mut map = BTreeMap::new();
+            map.insert("status".to_string(), JsonValue::String(resp.status.clone()));
+            map.insert(
+                "txn_id".to_string(),
+                match resp.txn_id {
+                    Some(id) => JsonValue::Int(id),
+                    None => JsonValue::Null,
+                },
+            );
+            map.insert("label".to_string(), JsonValue::String(resp.label));
+            map.insert("message".to_string(), JsonValue::String(resp.message));
+            map.insert(
+                "number_loaded_rows".to_string(),
+                JsonValue::Int(i64::try_from(resp.number_loaded_rows).unwrap_or(i64::MAX)),
+            );
+            map.insert(
+                "number_filtered_rows".to_string(),
+                JsonValue::Int(i64::try_from(resp.number_filtered_rows).unwrap_or(i64::MAX)),
+            );
+            println!("{}", JsonValue::Object(map).to_json_string());
+            if !resp.status.eq_ignore_ascii_case("success") {
+                process::exit(1);
+            }
+        }
+        Err(e) => {
+            eprintln!("stream-load error: {e}");
+            process::exit(1);
+        }
+    }
+}
+
+pub(crate) fn cmd_gc(flags: &[String]) {
+    let mut state_path: Option<String> = None;
+    let mut keep_recent: usize = 3;
+    let mut dry_run = false;
+    let mut doris = DorisCliOpts::default();
+
+    let mut i = 0;
+    while i < flags.len() {
+        let flag = flags[i].as_str();
+        if let Some(consumed) = doris.try_consume(flag, &flags[i..]) {
+            i += consumed;
+            continue;
+        }
+        match flag {
+            "--state" => {
+                if let Some(v) = flags.get(i + 1) {
+                    state_path = Some(v.clone());
+                    i += 2;
+                } else {
+                    eprintln!("error: `--state` requires a value");
+                    process::exit(2);
+                }
+            }
+            "--keep-recent" => {
+                if let Some(v) = flags.get(i + 1).and_then(|s| s.parse::<usize>().ok()) {
+                    keep_recent = v;
+                    i += 2;
+                } else {
+                    eprintln!("error: `--keep-recent` requires a non-negative integer");
+                    process::exit(2);
+                }
+            }
+            "--dry-run" => {
+                dry_run = true;
+                i += 1;
+            }
+            other => {
+                eprintln!("error: unknown flag `{other}`");
+                process::exit(2);
+            }
+        }
+    }
+
+    let Some(db_spec) = state_path else {
+        eprintln!("error: `gc` requires `--state <db|postgres://...>`");
+        process::exit(2);
+    };
+    if !dry_run && doris.host.is_none() {
+        eprintln!("error: `gc` requires either `--dry-run` or `--doris-host <host>`");
+        process::exit(2);
+    }
+
+    let store = open_state_store(&db_spec).unwrap_or_else(|e| {
+        eprintln!("state error: {e}");
+        process::exit(1);
+    });
+    let now_ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64);
+
+    let req = TemporalStepRequest {
+        plan_id: format!("gc-{now_ts}"),
+        workflow_id: "cli-gc".to_string(),
+        env_name: "global".to_string(),
+        expected_env_epoch: 0,
+        step_id: format!("gc-sweep-{now_ts}"),
+        step_kind: "gc_sweep".to_string(),
+        model: String::new(),
+        doris_profile: None,
+        compute_group: None,
+        task_queue: "karst-env-apply".to_string(),
+        write_semantics: "ddl".to_string(),
+        retry_safe: true,
+        sql: String::new(),
+        physical_table: None,
+        audit_expr: None,
+        tier: Some(keep_recent.to_string()),
+        start_ts: None,
+        end_ts: None,
+        snapshot_id: None,
+        plan_json: None,
+    };
+
+    let mut exec = open_executor(dry_run, &doris);
+    let resp = execute_temporal_step(&req, exec.as_mut(), Some(store.as_ref()), &[], now_ts);
+    println!("{}", resp.to_json());
+    if resp.status != "ok" {
+        process::exit(1);
+    }
+}
+
+pub(crate) fn cmd_cancel_step(flags: &[String]) {
+    let mut connection_id: Option<u32> = None;
+    let mut dry_run = false;
+    let mut doris = DorisCliOpts::default();
+
+    let mut i = 0;
+    while i < flags.len() {
+        let flag = flags[i].as_str();
+        if let Some(consumed) = doris.try_consume(flag, &flags[i..]) {
+            i += consumed;
+            continue;
+        }
+        match flag {
+            "--connection-id" => {
+                if let Some(v) = flags.get(i + 1).and_then(|s| s.parse::<u32>().ok()) {
+                    connection_id = Some(v);
+                    i += 2;
+                } else {
+                    eprintln!("error: `--connection-id` requires a valid u32 integer");
+                    process::exit(2);
+                }
+            }
+            "--dry-run" => {
+                dry_run = true;
+                i += 1;
+            }
+            other => {
+                eprintln!("error: unknown flag `{other}`");
+                process::exit(2);
+            }
+        }
+    }
+
+    let Some(conn_id) = connection_id else {
+        eprintln!("error: `cancel-step` requires `--connection-id <id>`");
+        process::exit(2);
+    };
+    if !dry_run && doris.host.is_none() {
+        eprintln!("error: `cancel-step` requires either `--dry-run` or `--doris-host <host>`");
+        process::exit(2);
+    }
+
+    let mut exec = open_executor(dry_run, &doris);
+    if let Err(e) = cancel_temporal_step(exec.as_mut(), conn_id) {
+        eprintln!("cancel-step error: {e}");
+        process::exit(1);
+    }
+    println!(
+        "Cancelled query connection {conn_id} ({})",
+        if dry_run { "dry-run" } else { "live" }
+    );
+}
