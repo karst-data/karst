@@ -190,7 +190,7 @@ fn main() {
     };
 
     match subcmd {
-        "parse" => cmd_parse(path, &source),
+        "parse" => cmd_parse(path, &source, &args[2..]),
         "deps" => cmd_deps(path, &source),
         "check" => cmd_check(path, &source),
         "transpile" => cmd_transpile(path, &source, &args[2..]),
@@ -213,7 +213,7 @@ fn print_usage() {
     eprintln!(
         "karst — Doris 4.x + Gravitino Iceberg SQL compiler & transformation CLI\n\n\
          USAGE:\n  \
-           karst parse   <file>\n  \
+           karst parse   <file> [--var KEY=VAL]\n  \
            karst fmt     <file|dir> [--check | --write]\n  \
            karst deps    <file>\n  \
            karst check   <file>\n  \
@@ -224,7 +224,7 @@ fn print_usage() {
            karst validate <project_dir> [--env <env>] [--plugin <file.wasm>] [--json]\n  \
            karst ci-check <project_dir> [--env <env>] [--plugin <file.wasm>] [--check-fmt] [--json]\n  \
            karst impact   <project_dir> --changed <path_or_model> [--changed <...>] [--env <env>] [--json]\n  \
-           karst lint     <project_dir|file> [--strict] [--json]\n  \
+           karst lint     <project_dir|dir|file> [--doris-policy] [--forbid-types <csv>] [--var KEY=VAL] [--strict] [--json]\n  \
            karst stats    <project_dir> [--env <env>] [--json]\n  \
            karst migrate  <input_dir> --from <spark|hive|postgres|trino|snowflake|bigquery|clickhouse|duckdb|mysql|redshift|tsql|oracle|databricks|sqlite|starrocks|doris> [--out <dir> | --dry-run] [--json]\n  \
            karst plan    <project_dir> [--env <env>] [--state <db|postgres://...>] [--select <sel>] [--live-ddl-dir <dir>] [--start <ts>] [--end <ts>] [--cutoff <ts>] [--evict-hot-before <ts>] [--restate] [--plugin <file.wasm>] [--json]\n  \
@@ -239,7 +239,7 @@ fn print_usage() {
            karst expire-env --state <db|postgres://...> --env <env> [--ttl <secs>]\n  \
            karst lineage      <project_dir> <model>.<column> [--upstream | --downstream | --both] [--json]\n  \
            karst render       <project_dir> [--env <env>] [--state <db|postgres://...>] [--select <sel>] [--live-ddl-dir <dir>] [--start <ts>] [--end <ts>] [--cutoff <ts>] [--restate]\n  \
-           karst catalog-sync <--gravitino <url> --metalake <ml> --catalog <cat> --schema <sch> | --doris-host <h> --schema <sch>> [--out <catalog.toml>]\n  \
+           karst catalog-sync <--gravitino <url> --metalake <ml> --catalog <cat> --schema <sch> | --doris-host <h> --schema <sch> | --ddl-dir <dir_or_file> [--var KEY=VAL]> [--out <catalog.toml>]\n  \
            karst drift        <project_dir> --model <name> <--live-ddl <sql_file> | --doris-host <h> ...>\n  \
            karst test         <project_dir> [--test <name>] [--render-only | --doris-host <h> ...]\n  \
            karst audit        <project_dir> [--model <name>] [--env <env>] [--state <db|postgres://...>] [--json] <--render-only | --dry-run | --doris-host <h> ...>\n  \

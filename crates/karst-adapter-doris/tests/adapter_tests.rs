@@ -516,3 +516,205 @@ PROPERTIES ("replication_num" = "3");
         Some("3")
     );
 }
+
+#[test]
+fn sync_catalog_from_ddl_dir_ingests_templated_migrations_and_iceberg() {
+    use std::collections::BTreeMap;
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use karst_adapter_doris::sync_catalog_from_ddl_dir;
+    use karst_semantics::{CanonicalTableRef, StorageKind};
+
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "karst_ddl_dir_test_{}_{}",
+        std::process::id(),
+        nonce
+    ));
+    fs::create_dir_all(&dir).unwrap();
+
+    fs::write(
+        dir.join("001_doris.sql"),
+        r#"
+CREATE TABLE internal.tenant_${TENANT_SLUG}.events (
+  event_id VARCHAR(64) NOT NULL,
+  created_at DATETIMEV2(3) NULL
+) ENGINE=OLAP
+UNIQUE KEY(event_id)
+DISTRIBUTED BY HASH(event_id) BUCKETS ${TENANT_BUCKETS}
+PROPERTIES ("replication_num" = "1");
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        dir.join("002_iceberg.sql"),
+        r#"
+CREATE TABLE iceberg.tenant_${TENANT_SLUG}.archive_events (
+  event_id STRING NOT NULL,
+  payload_raw STRING NULL
+)
+PARTITION BY (days(event_id))
+PROPERTIES ("write.parquet.compression-codec" = "zstd");
+"#,
+    )
+    .unwrap();
+
+    // Lexical replay overrides 001_doris.sql if recreated in a later file
+    fs::write(
+        dir.join("003_doris_v2.sql"),
+        r#"
+CREATE TABLE internal.tenant_${TENANT_SLUG}.events (
+  event_id VARCHAR(64) NOT NULL,
+  created_at DATETIMEV2(3) NULL,
+  tenant_id VARCHAR(32) NOT NULL
+) ENGINE=OLAP
+UNIQUE KEY(event_id)
+DISTRIBUTED BY HASH(event_id) BUCKETS ${TENANT_BUCKETS};
+"#,
+    )
+    .unwrap();
+
+    let mut vars = BTreeMap::new();
+    vars.insert("TENANT_SLUG".to_string(), "acme".to_string());
+    vars.insert("TENANT_BUCKETS".to_string(), "8".to_string());
+
+    let snap = sync_catalog_from_ddl_dir(&dir, &vars, None, Some("internal"), None)
+        .expect("sync_catalog_from_ddl_dir succeeds");
+    let _ = fs::remove_dir_all(&dir);
+
+    assert_eq!(snap.tables.len(), 2);
+
+    let doris_key = CanonicalTableRef {
+        metalake: None,
+        catalog: Some("internal".to_string()),
+        schema: Some("tenant_acme".to_string()),
+        table: "events".to_string(),
+    };
+    let doris_meta = &snap.tables[&doris_key];
+    assert_eq!(doris_meta.storage, StorageKind::DorisInternal);
+    assert_eq!(doris_meta.columns.len(), 3);
+
+    let ice_key = CanonicalTableRef {
+        metalake: None,
+        catalog: Some("iceberg".to_string()),
+        schema: Some("tenant_acme".to_string()),
+        table: "archive_events".to_string(),
+    };
+    let ice_meta = &snap.tables[&ice_key];
+    assert_eq!(ice_meta.storage, StorageKind::Iceberg);
+    assert_eq!(ice_meta.columns.len(), 2);
+}
+
+#[test]
+fn drift_detector_flags_immutable_props_and_ann_index_properties() {
+    let live_ddl = r#"
+CREATE TABLE `docs_vec` (
+  `id` VARCHAR(64) NOT NULL,
+  `updated_at` DATETIMEV2(3) NOT NULL,
+  `embedding` ARRAY<FLOAT> NOT NULL,
+  INDEX idx_ann (`embedding`) USING ANN PROPERTIES ("index_type" = "hnsw", "metric_type" = "l2", "dim" = "768")
+) ENGINE=OLAP
+UNIQUE KEY(`id`)
+DISTRIBUTED BY HASH(`id`) BUCKETS 8
+PROPERTIES (
+  "function_column.sequence_col" = "updated_at",
+  "storage_vault_name" = "s3_vault_a",
+  "replication_num" = "3"
+);
+"#;
+
+    use karst_semantics::TimestampTz;
+    let id = |s: &str| Ident::new(s, false, Span::default());
+    let desired_cols = vec![
+        ColumnMeta {
+            name: "id".to_string(),
+            data_type: DataType::VarChar(64),
+            nullable: false,
+            comment: None,
+            field_id: None,
+        },
+        ColumnMeta {
+            name: "updated_at".to_string(),
+            data_type: DataType::Timestamp {
+                precision: 3,
+                tz: TimestampTz::Ntz,
+            },
+            nullable: false,
+            comment: None,
+            field_id: None,
+        },
+        ColumnMeta {
+            name: "embedding".to_string(),
+            data_type: DataType::Array(Box::new(DataType::Float)),
+            nullable: false,
+            comment: None,
+            field_id: None,
+        },
+    ];
+    let base_storage = DorisStorageSpec {
+        key_model: Some(DorisKeyModel {
+            key_type: DorisKeyType::Unique,
+            columns: vec![id("id")],
+        }),
+        partition_by: None,
+        distributed_by: Some(DorisDistribution::Hash {
+            columns: vec![id("id")],
+            buckets: DorisBuckets::Count(8),
+        }),
+        indexes: vec![DorisIndex {
+            name: id("idx_ann"),
+            columns: vec![id("embedding")],
+            using: Some("ANN".to_string()),
+            properties: vec![
+                ("index_type".to_string(), "hnsw".to_string()),
+                ("metric_type".to_string(), "l2".to_string()),
+                ("dim".to_string(), "768".to_string()),
+            ],
+        }],
+        colocate_with: None,
+        properties: vec![
+            (
+                "function_column.sequence_col".to_string(),
+                "updated_at".to_string(),
+            ),
+            ("storage_vault_name".to_string(), "s3_vault_a".to_string()),
+            ("replication_num".to_string(), "3".to_string()),
+        ],
+    };
+
+    // 1. Immutable sequence_col / storage_vault_name change triggers ImmutableRebuild
+    let mut changed_seq = base_storage.clone();
+    changed_seq.properties[0].1 = "created_at".to_string();
+    let r_seq =
+        detect_doris_drift_from_ddl("silver.docs_vec", &changed_seq, &desired_cols, live_ddl)
+            .unwrap();
+    assert!(matches!(r_seq.status, DriftStatus::ImmutableRebuild(_)));
+
+    let mut changed_vault = base_storage.clone();
+    changed_vault.properties[1].1 = "s3_vault_b".to_string();
+    let r_vault =
+        detect_doris_drift_from_ddl("silver.docs_vec", &changed_vault, &desired_cols, live_ddl)
+            .unwrap();
+    assert!(matches!(r_vault.status, DriftStatus::ImmutableRebuild(_)));
+
+    // 2. Modified ANN index properties emit DROP INDEX + ADD INDEX ... USING ANN PROPERTIES (...)
+    let mut changed_ann = base_storage;
+    changed_ann.indexes[0].properties[1].1 = "cosine".to_string();
+    let r_ann =
+        detect_doris_drift_from_ddl("silver.docs_vec", &changed_ann, &desired_cols, live_ddl)
+            .unwrap();
+    match r_ann.status {
+        DriftStatus::OnlineAlter(alters) => {
+            assert_eq!(alters.len(), 2);
+            assert_eq!(alters[0], "ALTER TABLE silver.docs_vec DROP INDEX idx_ann;");
+            assert!(alters[1].contains("ADD INDEX idx_ann (embedding) USING ANN PROPERTIES"));
+            assert!(alters[1].contains("'metric_type' = 'cosine'"));
+        }
+        other => panic!("expected OnlineAlter for ANN change, got {other:?}"),
+    }
+}

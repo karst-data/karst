@@ -622,6 +622,15 @@ impl Parser {
     fn parse_doris_buckets(&mut self) -> Result<DorisBuckets, ()> {
         if self.eat_keyword(Keyword::Auto) {
             Ok(DorisBuckets::Auto)
+        } else if let TokenKind::Ident(s) = self.peek_kind() {
+            if s.starts_with("${") && s.ends_with('}') {
+                let tpl = s.clone();
+                self.advance();
+                return Ok(DorisBuckets::Template(tpl));
+            }
+            let span = self.current_span();
+            self.error(span, "expected integer bucket count, AUTO, or `${VAR}`");
+            Err(())
         } else {
             let n = self.parse_number_str()?;
             let count = n.parse::<u32>().map_err(|_| {

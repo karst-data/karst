@@ -5,8 +5,8 @@ use std::process;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use karst_adapter_doris::{
-    detect_doris_drift, detect_doris_drift_from_ddl, stream_load, sync_doris_schema, DriftStatus,
-    StreamLoadConfig, StreamLoadFormat,
+    detect_doris_drift, detect_doris_drift_from_ddl, stream_load, sync_catalog_from_ddl_dir,
+    sync_doris_schema, DriftStatus, StreamLoadConfig, StreamLoadFormat,
 };
 use karst_catalog_gravitino::{GravitinoClient, HttpAuth, JsonValue};
 use karst_core::{
@@ -24,6 +24,8 @@ use crate::common::*;
 
 pub(crate) fn cmd_catalog_sync(flags: &[String]) {
     let mut gravitino_url: Option<String> = None;
+    let mut ddl_dir: Option<String> = None;
+    let mut vars: BTreeMap<String, String> = BTreeMap::new();
     let mut metalake: Option<String> = None;
     let mut catalog: Option<String> = None;
     let mut schema: Option<String> = None;
@@ -50,6 +52,23 @@ pub(crate) fn cmd_catalog_sync(flags: &[String]) {
         match flag {
             "--gravitino" => {
                 gravitino_url = Some(next_val());
+                i += 2;
+            }
+            "--ddl-dir" => {
+                ddl_dir = Some(next_val());
+                i += 2;
+            }
+            "--var" => {
+                let pair = next_val();
+                let Some((k, v)) = pair.split_once('=') else {
+                    eprintln!("error: `--var` expects `KEY=VAL`, got `{pair}`");
+                    process::exit(2);
+                };
+                if k.trim().is_empty() {
+                    eprintln!("error: `--var` key must not be empty");
+                    process::exit(2);
+                }
+                vars.insert(k.trim().to_string(), v.to_string());
                 i += 2;
             }
             "--metalake" => {
@@ -91,7 +110,28 @@ pub(crate) fn cmd_catalog_sync(flags: &[String]) {
         }
     }
 
-    let (snapshot, scope_label) = if doris.host.is_some() && gravitino_url.is_none() {
+    if ddl_dir.is_some() && (gravitino_url.is_some() || doris.host.is_some()) {
+        eprintln!("error: `--ddl-dir` cannot be combined with `--gravitino` or `--doris-host`");
+        process::exit(2);
+    }
+
+    let (snapshot, scope_label) = if let Some(dir) = ddl_dir {
+        let cat = catalog.as_deref().unwrap_or("internal");
+        let snap = sync_catalog_from_ddl_dir(
+            Path::new(&dir),
+            &vars,
+            metalake.as_deref(),
+            Some(cat),
+            schema.as_deref(),
+        )
+        .unwrap_or_else(|errs| {
+            for e in errs {
+                eprintln!("ddl catalog-sync error: {e}");
+            }
+            process::exit(1);
+        });
+        (snap, dir)
+    } else if doris.host.is_some() && gravitino_url.is_none() {
         let Some(sch) = schema else {
             eprintln!("error: Doris `catalog-sync` requires `--schema <sch>`");
             process::exit(2);
@@ -113,7 +153,7 @@ pub(crate) fn cmd_catalog_sync(flags: &[String]) {
             (gravitino_url, metalake, catalog, schema)
         else {
             eprintln!(
-                "error: `catalog-sync` requires --gravitino, --metalake, --catalog, and --schema (or --doris-host and --schema)"
+                "error: `catalog-sync` requires --ddl-dir <dir>, --doris-host <h> --schema <sch>, or --gravitino <url> --metalake <ml> --catalog <cat> --schema <sch>"
             );
             process::exit(2);
         };

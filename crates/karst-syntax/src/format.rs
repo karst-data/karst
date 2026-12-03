@@ -289,21 +289,22 @@ fn format_doris_distribution(dist: &DorisDistribution, normalize: bool, out: &mu
             out.push_str("HASH(");
             format_ident_list(columns, normalize, out);
             out.push_str(") BUCKETS ");
-            format_doris_buckets(*buckets, out);
+            format_doris_buckets(buckets, out);
         }
         DorisDistribution::Random { buckets } => {
             out.push_str("RANDOM BUCKETS ");
-            format_doris_buckets(*buckets, out);
+            format_doris_buckets(buckets, out);
         }
     }
 }
 
-fn format_doris_buckets(b: DorisBuckets, out: &mut String) {
+fn format_doris_buckets(b: &DorisBuckets, out: &mut String) {
     match b {
         DorisBuckets::Count(n) => {
             let _ = write!(out, "{n}");
         }
         DorisBuckets::Auto => out.push_str("AUTO"),
+        DorisBuckets::Template(t) => out.push_str(t),
     }
 }
 

@@ -3436,3 +3436,128 @@ fn cli_starrocks_transpile_stats_and_lsp_linked_editing() {
     }
     assert!(found_linked, "expected id=2 linkedEditingRange response");
 }
+
+#[test]
+fn cli_phase5a_template_vars_offline_ddl_catalog_sync_and_doris_policy_lint() {
+    let tmp = TempDir::new("karst_phase5a");
+    let ddl_dir = tmp.path().join("migrations");
+    fs::create_dir_all(&ddl_dir).unwrap();
+
+    let templated_sql = ddl_dir.join("20261201_consents.sql");
+    fs::write(
+        &templated_sql,
+        r#"
+CREATE TABLE IF NOT EXISTS internal.tenant_${TENANT_SLUG}.part2_consents (
+  id VARCHAR(64) NOT NULL,
+  embedding ARRAY<FLOAT> NOT NULL,
+  INDEX idx_vec (embedding) USING ANN PROPERTIES ("index_type" = "hnsw", "metric_type" = "cosine", "dim" = "1536")
+) ENGINE=OLAP
+UNIQUE KEY(id)
+DISTRIBUTED BY HASH(id) BUCKETS ${TENANT_BUCKETS}
+PROPERTIES ("replication_num" = "3");
+
+CREATE TABLE iceberg.tenant_${TENANT_SLUG}.audit_log (
+  id STRING NOT NULL,
+  detail STRING NULL
+)
+PARTITION BY (days(id));
+"#,
+    )
+    .unwrap();
+
+    // 1. `karst parse <file>` without and with `--var`
+    let parse_raw = run_karst(&["parse", templated_sql.to_str().unwrap()]);
+    assert!(
+        parse_raw.status.success(),
+        "raw template parse failed: stderr={}",
+        stderr_str(&parse_raw)
+    );
+    let parse_vars = run_karst(&[
+        "parse",
+        templated_sql.to_str().unwrap(),
+        "--var",
+        "TENANT_SLUG=acme",
+        "--var",
+        "TENANT_BUCKETS=8",
+    ]);
+    assert!(
+        parse_vars.status.success(),
+        "interpolated parse failed: stderr={}",
+        stderr_str(&parse_vars)
+    );
+    assert!(stdout_str(&parse_vars).contains("tenant_acme"));
+
+    // 2. `karst catalog-sync --ddl-dir <dir> --var ... --out <catalog.toml>`
+    let cat_out = tmp.path().join("catalog.toml");
+    let sync_out = run_karst(&[
+        "catalog-sync",
+        "--ddl-dir",
+        ddl_dir.to_str().unwrap(),
+        "--var",
+        "TENANT_SLUG=acme",
+        "--var",
+        "TENANT_BUCKETS=8",
+        "--out",
+        cat_out.to_str().unwrap(),
+    ]);
+    assert!(
+        sync_out.status.success(),
+        "catalog-sync --ddl-dir failed: stderr={}",
+        stderr_str(&sync_out)
+    );
+    let cat_toml = fs::read_to_string(&cat_out).unwrap();
+    assert!(cat_toml.contains("internal.tenant_acme.part2_consents"));
+    assert!(cat_toml.contains("iceberg.tenant_acme.audit_log"));
+    assert!(cat_toml.contains("storage = \"iceberg\""));
+
+    // 3. `karst lint --doris-policy --json` passes on compliant dir, flags K007 on JSONB / ARRAY<VARIANT>
+    let lint_clean = run_karst(&[
+        "lint",
+        ddl_dir.to_str().unwrap(),
+        "--doris-policy",
+        "--json",
+    ]);
+    assert!(
+        lint_clean.status.success(),
+        "expected compliant dir lint to pass: stdout={} stderr={}",
+        stdout_str(&lint_clean),
+        stderr_str(&lint_clean)
+    );
+
+    let bad_sql = tmp.path().join("bad_types.sql");
+    fs::write(
+        &bad_sql,
+        r#"
+CREATE TABLE internal.bronze.bad_events (
+  id BIGINT NOT NULL,
+  raw_json JSONB NULL,
+  variants ARRAY<VARIANT> NULL
+) ENGINE=OLAP
+DUPLICATE KEY(id)
+DISTRIBUTED BY HASH(id) BUCKETS 4;
+"#,
+    )
+    .unwrap();
+    let lint_bad = run_karst(&[
+        "lint",
+        bad_sql.to_str().unwrap(),
+        "--doris-policy",
+        "--json",
+    ]);
+    assert!(
+        !lint_bad.status.success(),
+        "expected K007 forbidden-type error on JSONB / ARRAY<VARIANT>"
+    );
+    let bad_json = parse_json(&stdout_str(&lint_bad)).expect("parse lint json");
+    assert_eq!(
+        bad_json.get("error_count").and_then(JsonValue::as_i64),
+        Some(2)
+    );
+    let diags = bad_json
+        .get("diagnostics")
+        .and_then(JsonValue::as_array)
+        .expect("diagnostics array");
+    assert!(diags
+        .iter()
+        .all(|d| d.get("rule").and_then(JsonValue::as_str) == Some("K007")));
+}

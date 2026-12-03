@@ -14,11 +14,12 @@ use karst_core::{
 use karst_exec::{compile_audit_sql, load_project_tests, render_model_test_sql};
 use karst_semantics::{CanonicalTableRef, CatalogProvider};
 use karst_syntax::ast::{
-    Expr, FileItem, ModelDef, ModelKind, SelectItem, SetExpr, Statement, StorageSpec,
+    Expr, FileItem, JoinConstraint, ModelDef, ModelKind, Query, SelectItem, SetExpr, Statement,
+    StorageSpec, TableFactor,
 };
 use karst_syntax::lexer::tokenize;
 use karst_syntax::token::TokenKind;
-use karst_syntax::{format_sql, parse_file, Severity};
+use karst_syntax::{format_sql, interpolate_template_vars, parse_file, Severity};
 
 use crate::common::*;
 
@@ -2289,15 +2290,353 @@ fn lint_model_def(m: &ModelDef, rel_file: &str, model_label: &str, out: &mut Vec
     }
 }
 
+fn find_forbidden_type(type_sql: &str, forbid_types: &BTreeSet<String>) -> Option<String> {
+    if forbid_types.is_empty() {
+        return None;
+    }
+    type_sql
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .filter(|tok| !tok.is_empty())
+        .find_map(|tok| {
+            let lc = tok.to_ascii_lowercase();
+            forbid_types.contains(&lc).then_some(lc)
+        })
+}
+
+fn lint_expr_forbidden_types(
+    expr: &Expr,
+    forbid_types: &BTreeSet<String>,
+    file: &str,
+    model: Option<&str>,
+    out: &mut Vec<LintDiagnostic>,
+) {
+    match expr {
+        Expr::Cast {
+            expr: inner,
+            data_type,
+            ..
+        } => {
+            if let Some(ty) = find_forbidden_type(data_type, forbid_types) {
+                out.push(LintDiagnostic {
+                    rule: "K007",
+                    severity: "error",
+                    file: file.to_string(),
+                    model: model.map(str::to_string),
+                    message: format!(
+                        "forbidden-type: CAST uses forbidden type `{}` (type `{data_type}`)",
+                        ty.to_ascii_uppercase()
+                    ),
+                });
+            }
+            lint_expr_forbidden_types(inner, forbid_types, file, model, out);
+        }
+        Expr::Interval { value, .. }
+        | Expr::UnaryOp { expr: value, .. }
+        | Expr::IsNull { expr: value, .. }
+        | Expr::Extract { expr: value, .. } => {
+            lint_expr_forbidden_types(value, forbid_types, file, model, out);
+        }
+        Expr::MacroCall { args, .. } | Expr::ArrayLit(args) => {
+            for a in args {
+                lint_expr_forbidden_types(a, forbid_types, file, model, out);
+            }
+        }
+        Expr::BinaryOp { left, right, .. } => {
+            lint_expr_forbidden_types(left, forbid_types, file, model, out);
+            lint_expr_forbidden_types(right, forbid_types, file, model, out);
+        }
+        Expr::InList { expr, list, .. } => {
+            lint_expr_forbidden_types(expr, forbid_types, file, model, out);
+            for item in list {
+                lint_expr_forbidden_types(item, forbid_types, file, model, out);
+            }
+        }
+        Expr::InSubquery { expr, subquery, .. } => {
+            lint_expr_forbidden_types(expr, forbid_types, file, model, out);
+            lint_query_forbidden_types(subquery, forbid_types, file, model, out);
+        }
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            lint_expr_forbidden_types(expr, forbid_types, file, model, out);
+            lint_expr_forbidden_types(low, forbid_types, file, model, out);
+            lint_expr_forbidden_types(high, forbid_types, file, model, out);
+        }
+        Expr::Case {
+            operand,
+            when_then,
+            else_expr,
+        } => {
+            if let Some(op) = operand {
+                lint_expr_forbidden_types(op, forbid_types, file, model, out);
+            }
+            for (w, t) in when_then {
+                lint_expr_forbidden_types(w, forbid_types, file, model, out);
+                lint_expr_forbidden_types(t, forbid_types, file, model, out);
+            }
+            if let Some(el) = else_expr {
+                lint_expr_forbidden_types(el, forbid_types, file, model, out);
+            }
+        }
+        Expr::Function { args, over, .. } => {
+            for a in args {
+                lint_expr_forbidden_types(a, forbid_types, file, model, out);
+            }
+            if let Some(w) = over {
+                for p in &w.partition_by {
+                    lint_expr_forbidden_types(p, forbid_types, file, model, out);
+                }
+                for o in &w.order_by {
+                    lint_expr_forbidden_types(&o.expr, forbid_types, file, model, out);
+                }
+            }
+        }
+        Expr::Lambda { body, .. } => {
+            lint_expr_forbidden_types(body, forbid_types, file, model, out);
+        }
+        Expr::Subscript { expr, index } => {
+            lint_expr_forbidden_types(expr, forbid_types, file, model, out);
+            lint_expr_forbidden_types(index, forbid_types, file, model, out);
+        }
+        Expr::Subquery(q) | Expr::Exists { subquery: q, .. } => {
+            lint_query_forbidden_types(q, forbid_types, file, model, out);
+        }
+        Expr::Rollup(exprs) | Expr::Cube(exprs) => {
+            for e in exprs {
+                lint_expr_forbidden_types(e, forbid_types, file, model, out);
+            }
+        }
+        Expr::GroupingSets(groups) => {
+            for g in groups {
+                for e in g {
+                    lint_expr_forbidden_types(e, forbid_types, file, model, out);
+                }
+            }
+        }
+        Expr::Ident(_)
+        | Expr::CompoundIdent(_)
+        | Expr::Number(_)
+        | Expr::String(_)
+        | Expr::Bool(_)
+        | Expr::Null
+        | Expr::MacroVar(_)
+        | Expr::Error(_) => {}
+    }
+}
+
+fn lint_table_factor_forbidden_types(
+    tf: &TableFactor,
+    forbid_types: &BTreeSet<String>,
+    file: &str,
+    model: Option<&str>,
+    out: &mut Vec<LintDiagnostic>,
+) {
+    if let TableFactor::Derived { subquery, .. } = tf {
+        lint_query_forbidden_types(subquery, forbid_types, file, model, out);
+    }
+}
+
+fn lint_set_expr_forbidden_types(
+    body: &SetExpr,
+    forbid_types: &BTreeSet<String>,
+    file: &str,
+    model: Option<&str>,
+    out: &mut Vec<LintDiagnostic>,
+) {
+    match body {
+        SetExpr::Select(sel) => {
+            for item in &sel.projection {
+                if let SelectItem::Expr { expr, .. } = item {
+                    lint_expr_forbidden_types(expr, forbid_types, file, model, out);
+                }
+            }
+            for twj in &sel.from {
+                lint_table_factor_forbidden_types(&twj.relation, forbid_types, file, model, out);
+                for lv in &twj.lateral_views {
+                    lint_expr_forbidden_types(&lv.function, forbid_types, file, model, out);
+                }
+                for j in &twj.joins {
+                    lint_table_factor_forbidden_types(&j.relation, forbid_types, file, model, out);
+                    if let Some(JoinConstraint::On(e)) = &j.constraint {
+                        lint_expr_forbidden_types(e, forbid_types, file, model, out);
+                    }
+                }
+            }
+            if let Some(w) = &sel.where_clause {
+                lint_expr_forbidden_types(w, forbid_types, file, model, out);
+            }
+            for g in &sel.group_by {
+                lint_expr_forbidden_types(g, forbid_types, file, model, out);
+            }
+            if let Some(h) = &sel.having {
+                lint_expr_forbidden_types(h, forbid_types, file, model, out);
+            }
+            if let Some(q) = &sel.qualify {
+                lint_expr_forbidden_types(q, forbid_types, file, model, out);
+            }
+        }
+        SetExpr::SetOp { left, right, .. } => {
+            lint_set_expr_forbidden_types(left, forbid_types, file, model, out);
+            lint_set_expr_forbidden_types(right, forbid_types, file, model, out);
+        }
+        SetExpr::Values(rows) => {
+            for row in rows {
+                for e in row {
+                    lint_expr_forbidden_types(e, forbid_types, file, model, out);
+                }
+            }
+        }
+    }
+}
+
+fn lint_query_forbidden_types(
+    q: &Query,
+    forbid_types: &BTreeSet<String>,
+    file: &str,
+    model: Option<&str>,
+    out: &mut Vec<LintDiagnostic>,
+) {
+    if forbid_types.is_empty() {
+        return;
+    }
+    for cte in &q.with {
+        lint_query_forbidden_types(&cte.query, forbid_types, file, model, out);
+    }
+    lint_set_expr_forbidden_types(&q.body, forbid_types, file, model, out);
+    for o in &q.order_by {
+        lint_expr_forbidden_types(&o.expr, forbid_types, file, model, out);
+    }
+    if let Some(l) = &q.limit {
+        lint_expr_forbidden_types(l, forbid_types, file, model, out);
+    }
+    if let Some(o) = &q.offset {
+        lint_expr_forbidden_types(o, forbid_types, file, model, out);
+    }
+}
+
+fn lint_sql_file_contents(
+    src: &str,
+    file_label: &str,
+    forbid_types: &BTreeSet<String>,
+    vars: &BTreeMap<String, String>,
+    diags: &mut Vec<LintDiagnostic>,
+) {
+    let rendered = interpolate_template_vars(src, vars);
+    let parsed = parse_file(&rendered);
+    for d in &parsed.diagnostics {
+        if d.severity == Severity::Error {
+            diags.push(LintDiagnostic {
+                rule: "E000",
+                severity: "error",
+                file: file_label.to_string(),
+                model: None,
+                message: d.message.clone(),
+            });
+        }
+    }
+    for item in &parsed.value {
+        match item {
+            FileItem::Model(m) => {
+                let name = m.header.name.display_name();
+                lint_model_def(m, file_label, &name, diags);
+                if !forbid_types.is_empty() {
+                    if let Some(q) = &m.query {
+                        lint_query_forbidden_types(q, forbid_types, file_label, Some(&name), diags);
+                    }
+                }
+            }
+            FileItem::Statement(Statement::CreateTable(ct)) => {
+                if !forbid_types.is_empty() {
+                    let tbl_name = ct.name.display_name();
+                    for col in &ct.columns {
+                        if let Some(ty) = find_forbidden_type(&col.data_type, forbid_types) {
+                            diags.push(LintDiagnostic {
+                                rule: "K007",
+                                severity: "error",
+                                file: file_label.to_string(),
+                                model: Some(tbl_name.clone()),
+                                message: format!(
+                                    "forbidden-type: column `{}` uses forbidden type `{}` (type `{}`)",
+                                    col.name.value,
+                                    ty.to_ascii_uppercase(),
+                                    col.data_type
+                                ),
+                            });
+                        }
+                    }
+                }
+            }
+            FileItem::Statement(Statement::Query(q)) => {
+                if set_expr_has_wildcard(&q.body) {
+                    diags.push(LintDiagnostic {
+                        rule: "K001",
+                        severity: "warning",
+                        file: file_label.to_string(),
+                        model: None,
+                        message: "no-select-star: query uses wildcard `*` projection".to_string(),
+                    });
+                }
+                if !forbid_types.is_empty() {
+                    lint_query_forbidden_types(q, forbid_types, file_label, None, diags);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 pub(crate) fn cmd_lint(target: &Path, flags: &[String]) {
     let mut strict = false;
     let mut json_output = false;
+    let mut forbid_types: BTreeSet<String> = BTreeSet::new();
+    let mut vars: BTreeMap<String, String> = BTreeMap::new();
 
-    for flag in flags {
-        match flag.as_str() {
-            "--strict" => strict = true,
-            "--json" => json_output = true,
+    let mut i = 0;
+    while i < flags.len() {
+        match flags[i].as_str() {
+            "--strict" => {
+                strict = true;
+                i += 1;
+            }
+            "--json" => {
+                json_output = true;
+                i += 1;
+            }
+            "--doris-policy" => {
+                forbid_types.insert("jsonb".to_string());
+                forbid_types.insert("variant".to_string());
+                i += 1;
+            }
+            "--forbid-types" => {
+                let Some(csv) = flags.get(i + 1) else {
+                    eprintln!("error: `--forbid-types` requires a comma-separated list");
+                    process::exit(2);
+                };
+                for part in csv.split(',') {
+                    let trimmed = part.trim().to_ascii_lowercase();
+                    if !trimmed.is_empty() {
+                        forbid_types.insert(trimmed);
+                    }
+                }
+                i += 2;
+            }
+            "--var" => {
+                let Some(pair) = flags.get(i + 1) else {
+                    eprintln!("error: `--var` requires `KEY=VAL`");
+                    process::exit(2);
+                };
+                let Some((k, v)) = pair.split_once('=') else {
+                    eprintln!("error: `--var` expects `KEY=VAL`, got `{pair}`");
+                    process::exit(2);
+                };
+                if k.trim().is_empty() {
+                    eprintln!("error: `--var` key must not be empty");
+                    process::exit(2);
+                }
+                vars.insert(k.trim().to_string(), v.to_string());
+                i += 2;
+            }
             other => {
                 eprintln!("error: unknown flag `{other}`");
                 process::exit(2);
@@ -2316,34 +2655,24 @@ pub(crate) fn cmd_lint(target: &Path, flags: &[String]) {
                 process::exit(1);
             }
         };
-        let parsed = parse_file(&src);
-        for d in &parsed.diagnostics {
-            if d.severity == Severity::Error {
-                diags.push(LintDiagnostic {
-                    rule: "E000",
-                    severity: "error",
-                    file: target_label.clone(),
-                    model: None,
-                    message: d.message.clone(),
-                });
-            }
-        }
-        for item in &parsed.value {
-            match item {
-                FileItem::Model(m) => {
-                    let name = m.header.name.display_name();
-                    lint_model_def(m, &target_label, &name, &mut diags);
-                }
-                FileItem::Statement(Statement::Query(q)) if set_expr_has_wildcard(&q.body) => {
+        lint_sql_file_contents(&src, &target_label, &forbid_types, &vars, &mut diags);
+    } else if target.is_dir() && !target.join("karst.toml").exists() {
+        let mut sql_files = Vec::new();
+        collect_sql_files_recursive(target, &mut sql_files);
+        sql_files.sort();
+        for f in sql_files {
+            let rel = f.strip_prefix(target).unwrap_or(&f).display().to_string();
+            match fs::read_to_string(&f) {
+                Ok(src) => lint_sql_file_contents(&src, &rel, &forbid_types, &vars, &mut diags),
+                Err(e) => {
                     diags.push(LintDiagnostic {
-                        rule: "K001",
-                        severity: "warning",
-                        file: target_label.clone(),
+                        rule: "E000",
+                        severity: "error",
+                        file: rel,
                         model: None,
-                        message: "no-select-star: query uses wildcard `*` projection".to_string(),
+                        message: format!("failed to read SQL file: {e}"),
                     });
                 }
-                _ => {}
             }
         }
     } else if target.is_dir() {
@@ -2359,6 +2688,17 @@ pub(crate) fn cmd_lint(target: &Path, flags: &[String]) {
                         .to_string();
                     let fqn = m.canonical_name.display_fqn();
                     lint_model_def(&m.def, &rel, &fqn, &mut diags);
+                    if !forbid_types.is_empty() {
+                        if let Some(q) = &m.def.query {
+                            lint_query_forbidden_types(
+                                q,
+                                &forbid_types,
+                                &rel,
+                                Some(&fqn),
+                                &mut diags,
+                            );
+                        }
+                    }
                     for tok in tokenize(&m.source).tokens {
                         if let TokenKind::MacroIdent(n) = tok.kind {
                             used_macros.insert(n.to_ascii_lowercase());

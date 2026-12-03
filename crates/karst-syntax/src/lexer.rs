@@ -155,16 +155,21 @@ impl<'a> Lexer<'a> {
                 continue;
             }
 
-            // Unquoted identifier / keyword
+            // Unquoted identifier / keyword (or embedded `${VAR}` template segment)
             if is_ident_start(b) {
                 let start = self.pos;
                 self.pos += 1;
-                while let Some(c) = self.peek_byte() {
-                    if is_ident_continue(c) {
-                        self.pos += 1;
-                    } else {
-                        break;
+                loop {
+                    if self.try_consume_template_var() {
+                        continue;
                     }
+                    if let Some(c) = self.peek_byte() {
+                        if is_ident_continue(c) {
+                            self.pos += 1;
+                            continue;
+                        }
+                    }
+                    break;
                 }
                 let word = &self.src[start..self.pos];
                 let kind = Keyword::from_ident(word)
@@ -172,6 +177,31 @@ impl<'a> Lexer<'a> {
                     .unwrap_or_else(|| TokenKind::Ident(word.to_string()));
                 self.push_token(kind, Span::new(start as u32, self.pos as u32));
                 continue;
+            }
+
+            // Standalone `${VAR}` template placeholder (or prefix like `${PREFIX}_tbl`)
+            if b == b'$' {
+                let start = self.pos;
+                if self.try_consume_template_var() {
+                    loop {
+                        if self.try_consume_template_var() {
+                            continue;
+                        }
+                        if let Some(c) = self.peek_byte() {
+                            if is_ident_continue(c) {
+                                self.pos += 1;
+                                continue;
+                            }
+                        }
+                        break;
+                    }
+                    let word = &self.src[start..self.pos];
+                    self.push_token(
+                        TokenKind::Ident(word.to_string()),
+                        Span::new(start as u32, self.pos as u32),
+                    );
+                    continue;
+                }
             }
 
             // Multi-char and single-char operators/punctuation
@@ -364,6 +394,31 @@ impl<'a> Lexer<'a> {
             self.trivia.push(idx, item);
         }
         self.tokens.push(Token { kind, span });
+    }
+
+    fn try_consume_template_var(&mut self) -> bool {
+        if self.peek_byte() != Some(b'$') || self.peek_byte_at(1) != Some(b'{') {
+            return false;
+        }
+        let Some(first) = self.peek_byte_at(2) else {
+            return false;
+        };
+        if !(first.is_ascii_alphabetic() || first == b'_') {
+            return false;
+        }
+        let mut offset = 3;
+        while let Some(c) = self.peek_byte_at(offset) {
+            if c == b'}' {
+                self.pos += offset + 1;
+                return true;
+            }
+            if c.is_ascii_alphanumeric() || c == b'_' {
+                offset += 1;
+            } else {
+                return false;
+            }
+        }
+        false
     }
 
     fn peek_byte(&self) -> Option<u8> {

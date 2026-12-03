@@ -3,7 +3,7 @@ use karst_syntax::ast::{
     HotTierSpec, HybridWriteMode, ModelKind, SetExpr, Statement, StorageSpec, TableFactor,
     TimeTravel,
 };
-use karst_syntax::{format_sql, normalize_sql, parse_file, parse_query};
+use karst_syntax::{format_sql, interpolate_template_vars, normalize_sql, parse_file, parse_query};
 
 #[test]
 fn parses_and_preserves_doris_hints() {
@@ -427,4 +427,76 @@ fn formatter_is_idempotent_across_example_models_and_complex_sql() {
             "formatter not idempotent on corpus[{idx}]"
         );
     }
+}
+
+#[test]
+fn parses_and_interpolates_multi_tenant_template_ddl_and_ann_index() {
+    use std::collections::BTreeMap;
+
+    let ddl = r#"
+CREATE TABLE IF NOT EXISTS internal.tenant_${TENANT_SLUG}.part2_consents (
+  `id` VARCHAR(64) NOT NULL,
+  `embedding` ARRAY<FLOAT> NOT NULL,
+  `updated_at` DATETIMEV2(3) NOT NULL,
+  INDEX idx_vec (`embedding`) USING ANN PROPERTIES ("index_type" = "hnsw", "metric_type" = "cosine", "dim" = "1536")
+) ENGINE=OLAP
+UNIQUE KEY(`id`)
+DISTRIBUTED BY HASH(`id`) BUCKETS ${TENANT_BUCKETS}
+PROPERTIES (
+  "function_column.sequence_col" = "updated_at",
+  "replication_num" = "3"
+);
+"#;
+
+    let parsed = parse_file(ddl);
+    assert!(
+        parsed.diagnostics.is_empty(),
+        "unexpected template DDL diagnostics: {:?}",
+        parsed.diagnostics
+    );
+    assert_eq!(parsed.value.len(), 1);
+    let FileItem::Statement(Statement::CreateTable(ct)) = &parsed.value[0] else {
+        panic!("expected CreateTableStmt");
+    };
+    assert_eq!(
+        ct.name.display_name(),
+        "internal.tenant_${TENANT_SLUG}.part2_consents"
+    );
+    let Some(StorageSpec::Doris(doris)) = &ct.storage else {
+        panic!("expected DorisStorageSpec");
+    };
+    let Some(DorisDistribution::Hash { columns, buckets }) = &doris.distributed_by else {
+        panic!("expected HASH distribution, got {:?}", doris.distributed_by);
+    };
+    assert_eq!(columns.len(), 1);
+    assert_eq!(columns[0].value, "id");
+    assert_eq!(
+        *buckets,
+        DorisBuckets::Template("${TENANT_BUCKETS}".to_string())
+    );
+    assert_eq!(doris.indexes.len(), 1);
+    assert_eq!(doris.indexes[0].using.as_deref(), Some("ANN"));
+    assert_eq!(doris.indexes[0].properties.len(), 3);
+
+    let formatted = format_sql(ddl);
+    assert!(formatted.diagnostics.is_empty());
+    let reparsed = parse_file(&formatted.value);
+    assert!(
+        reparsed.diagnostics.is_empty(),
+        "formatted template DDL failed reparse: {:?}\n{}",
+        reparsed.diagnostics,
+        formatted.value
+    );
+
+    let mut vars = BTreeMap::new();
+    vars.insert("TENANT_SLUG".to_string(), "acme".to_string());
+    vars.insert("TENANT_BUCKETS".to_string(), "16".to_string());
+    let interpolated = interpolate_template_vars(
+        "SELECT * FROM internal.tenant_${TENANT_SLUG}.tbl_${OTHER} /* BUCKETS ${TENANT_BUCKETS} */",
+        &vars,
+    );
+    assert_eq!(
+        interpolated,
+        "SELECT * FROM internal.tenant_acme.tbl_${OTHER} /* BUCKETS 16 */"
+    );
 }
