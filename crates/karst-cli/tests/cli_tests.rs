@@ -2563,3 +2563,169 @@ fn cli_redshift_transpile_explain_and_lsp_document_highlight() {
     }
     assert!(found_hl, "expected id=2 documentHighlight response");
 }
+
+#[test]
+fn cli_tsql_transpile_table_diff_and_lsp_selection_range() {
+    let dir = TempDir::new("phase4u");
+    let tsql_file = dir.path().join("tsql.sql");
+    fs::write(
+        &tsql_file,
+        "SELECT ISNULL(a, 0), IIF(ok, 1, 0), GETDATE(), DATETRUNC(day, ts), CAST(x AS NVARCHAR(MAX)) FROM tbl;",
+    )
+    .expect("write tsql.sql");
+
+    let transpile_out = run_karst(&[
+        "transpile",
+        tsql_file.to_str().unwrap(),
+        "--from",
+        "tsql",
+        "--explain",
+    ]);
+    assert!(
+        transpile_out.status.success(),
+        "tsql transpile failed: {}",
+        stderr_str(&transpile_out)
+    );
+    let transpiled = stdout_str(&transpile_out);
+    assert!(
+        transpiled.contains("COALESCE(a, 0)")
+            && transpiled.contains("IF(ok, 1, 0)")
+            && transpiled.contains("NOW()")
+            && transpiled.contains("DATE_TRUNC(ts, 'day')")
+            && transpiled.contains("AS STRING"),
+        "expected T-SQL rewrites in:\n{transpiled}"
+    );
+    assert!(
+        stderr_str(&transpile_out).contains("tsql"),
+        "expected tsql provenance in:\n{}",
+        stderr_str(&transpile_out)
+    );
+
+    let render_out = run_karst(&[
+        "table-diff",
+        "--source",
+        "prod.orders",
+        "--target",
+        "pr_99.orders",
+        "--key",
+        "order_id",
+        "--columns",
+        "amount,status",
+        "--render-only",
+        "--json",
+    ]);
+    assert!(
+        render_out.status.success(),
+        "table-diff --render-only failed: {}",
+        stderr_str(&render_out)
+    );
+    let rjson = parse_json(&stdout_str(&render_out)).expect("parse table-diff render JSON");
+    assert_eq!(
+        rjson.get("mode").and_then(JsonValue::as_str),
+        Some("render_only")
+    );
+    let queries = rjson.get("queries").expect("queries object");
+    let rc_sql = queries
+        .get("row_count")
+        .and_then(JsonValue::as_str)
+        .expect("row_count sql");
+    let miss_sql = queries
+        .get("missing_in_target")
+        .and_then(JsonValue::as_str)
+        .expect("missing_in_target sql");
+    let extra_sql = queries
+        .get("extra_in_target")
+        .and_then(JsonValue::as_str)
+        .expect("extra_in_target sql");
+    let vm_sql = queries
+        .get("value_mismatch")
+        .and_then(JsonValue::as_str)
+        .expect("value_mismatch sql");
+    assert!(miss_sql.contains("LEFT ANTI JOIN"));
+    assert!(extra_sql.contains("LEFT ANTI JOIN"));
+    assert!(vm_sql.contains("<=>"));
+    for q in [rc_sql, miss_sql, extra_sql, vm_sql] {
+        let parsed = karst_syntax::parse_file(q);
+        assert!(
+            parsed.diagnostics.is_empty(),
+            "generated table-diff SQL failed parse: {q} -> {:?}",
+            parsed.diagnostics
+        );
+    }
+
+    let dry_out = run_karst(&[
+        "table-diff",
+        "--source",
+        "prod.orders",
+        "--target",
+        "pr_99.orders",
+        "--key",
+        "order_id",
+        "--dry-run",
+        "--json",
+    ]);
+    assert!(
+        dry_out.status.success(),
+        "table-diff --dry-run failed: {}",
+        stderr_str(&dry_out)
+    );
+    let djson = parse_json(&stdout_str(&dry_out)).expect("parse table-diff dry_run JSON");
+    assert_eq!(
+        djson.get("in_sync").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+
+    let uri = "file:///cli_sel.sql";
+    let lsp_payload = format!(
+        "{}{}{}{}{}",
+        frame_lsp(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{}}}"#),
+        frame_lsp(&format!(
+            r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"{uri}","languageId":"sql","version":1,"text":"WITH cte AS (SELECT (a + 1) FROM t) SELECT * FROM cte;"}}}}}}"#
+        )),
+        frame_lsp(&format!(
+            r#"{{"jsonrpc":"2.0","id":2,"method":"textDocument/selectionRange","params":{{"textDocument":{{"uri":"{uri}"}},"positions":[{{"line":0,"character":21}}]}}}}"#
+        )),
+        frame_lsp(r#"{"jsonrpc":"2.0","id":3,"method":"shutdown","params":null}"#),
+        frame_lsp(r#"{"jsonrpc":"2.0","method":"exit","params":null}"#),
+    );
+    let mut child = Command::new(karst_bin())
+        .arg("lsp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn karst lsp");
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(lsp_payload.as_bytes())
+        .expect("write lsp payload");
+    let lsp_out = child.wait_with_output().expect("wait karst lsp");
+    assert!(
+        lsp_out.status.success(),
+        "karst lsp failed: {}",
+        stderr_str(&lsp_out)
+    );
+    let mut reader = std::io::BufReader::new(std::io::Cursor::new(lsp_out.stdout));
+    let mut found_sel = false;
+    while let Some(msg) = read_lsp_message(&mut reader).expect("read lsp message") {
+        let json = parse_json(&msg).expect("parse lsp json");
+        if json.get("id").and_then(JsonValue::as_i64) == Some(2) {
+            let arr = json
+                .get("result")
+                .and_then(JsonValue::as_array)
+                .expect("selectionRange array");
+            assert_eq!(arr.len(), 1);
+            let mut cur = Some(&arr[0]);
+            let mut depth = 0usize;
+            while let Some(node) = cur {
+                depth += 1;
+                cur = node.get("parent");
+            }
+            assert!(depth >= 3, "expected depth >= 3, got {depth}");
+            found_sel = true;
+        }
+    }
+    assert!(found_sel, "expected id=2 selectionRange response");
+}

@@ -397,6 +397,10 @@ fn all_dialects_transpile_output_formats_idempotently() {
             SourceDialect::Redshift,
             "SELECT NVL(a, 'x'), GETDATE(), JSON_EXTRACT_PATH_TEXT(meta, 'plan') FROM t;",
         ),
+        (
+            SourceDialect::TSql,
+            "SELECT ISNULL(a, 0), IIF(ok, 1, 0), DATETRUNC(day, ts) FROM t;",
+        ),
     ];
 
     for (dialect, sql) in cases {
@@ -520,6 +524,69 @@ FROM rs_events;
     assert!(res.sql.contains("TIMESTAMPDIFF(HOUR, start_dt, end_dt)"));
     assert!(res.sql.contains("JSON_EXTRACT_STRING(meta, '$.user.tier')"));
     assert!(res.sql.contains("CONCAT(first_name, last_name)"));
+    assert!(!res.notes.is_empty());
+
+    assert_clean_doris_parse(&res.sql);
+}
+
+#[test]
+fn tsql_to_doris_rewrites_and_round_trips() {
+    assert_eq!(SourceDialect::parse("tsql"), Ok(SourceDialect::TSql));
+    assert_eq!(SourceDialect::parse("mssql"), Ok(SourceDialect::TSql));
+    assert_eq!(SourceDialect::parse("sqlserver"), Ok(SourceDialect::TSql));
+
+    let tsql = r#"
+CREATE TABLE tsql_events (
+  is_active BIT NOT NULL,
+  notes NVARCHAR(MAX) NULL,
+  code NVARCHAR(64) NOT NULL,
+  ts DATETIME2(3) NOT NULL,
+  amount MONEY NULL,
+  req_id UNIQUEIDENTIFIER NOT NULL,
+  payload VARBINARY(MAX) NULL
+);
+
+SELECT
+  ISNULL(region, 'US') AS rgn,
+  IIF(is_active, 1, 0) AS active_flag,
+  GETDATE() AS local_now,
+  GETUTCDATE() AS utc_now,
+  LEN(code) AS code_len,
+  CHARINDEX('x', code) AS pos,
+  STRING_AGG(tag, ',') AS all_tags,
+  SUBSTRING(code, 1, 3) AS prefix,
+  DATEADD(day, 5, ts) AS plus_five,
+  DATEDIFF(day, start_dt, end_dt) AS diff_days,
+  DATEDIFF(hour, start_dt, end_dt) AS diff_hours,
+  DATETRUNC(day, ts) AS day_bucket,
+  JSON_VALUE(meta, '$.tier') AS tier,
+  NEWID() AS row_uuid
+FROM tsql_events;
+"#;
+
+    let res = transpile_sql(tsql, SourceDialect::TSql).expect("tsql transpile succeeds");
+    assert!(res.sql.contains("is_active BOOLEAN"));
+    assert!(res.sql.contains("notes STRING"));
+    assert!(res.sql.contains("code VARCHAR(64)"));
+    assert!(res.sql.contains("ts DATETIME(3)"));
+    assert!(res.sql.contains("amount DECIMAL(19, 4)"));
+    assert!(res.sql.contains("req_id STRING"));
+    assert!(res.sql.contains("payload VARBINARY"));
+
+    assert!(res.sql.contains("COALESCE(region, 'US')"));
+    assert!(res.sql.contains("IF(is_active, 1, 0)"));
+    assert!(res.sql.contains("NOW()"));
+    assert!(res.sql.contains("UTC_TIMESTAMP()"));
+    assert!(res.sql.contains("LENGTH(code)"));
+    assert!(res.sql.contains("LOCATE('x', code)"));
+    assert!(res.sql.contains("GROUP_CONCAT(tag, ',')"));
+    assert!(res.sql.contains("SUBSTR(code, 1, 3)"));
+    assert!(res.sql.contains("DATE_ADD(ts, INTERVAL 5 DAY)"));
+    assert!(res.sql.contains("DATEDIFF(end_dt, start_dt)"));
+    assert!(res.sql.contains("TIMESTAMPDIFF(HOUR, start_dt, end_dt)"));
+    assert!(res.sql.contains("DATE_TRUNC(ts, 'day')"));
+    assert!(res.sql.contains("JSON_EXTRACT_STRING(meta, '$.tier')"));
+    assert!(res.sql.contains("UUID()"));
     assert!(!res.notes.is_empty());
 
     assert_clean_doris_parse(&res.sql);

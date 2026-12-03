@@ -181,6 +181,34 @@ pub fn map_type_to_doris(raw: &str, source: SourceDialect) -> Option<String> {
         }
     }
 
+    if source == SourceDialect::TSql {
+        if upper == "NVARCHAR(MAX)" || upper == "VARCHAR(MAX)" {
+            return Some("STRING".to_string());
+        }
+        if upper == "VARBINARY(MAX)" {
+            return Some("VARBINARY".to_string());
+        }
+        if let Some(p) = upper
+            .strip_prefix("NVARCHAR(")
+            .and_then(|s| s.strip_suffix(')'))
+        {
+            return Some(format!("VARCHAR({})", p.trim()));
+        }
+        if let Some(p) = upper
+            .strip_prefix("NCHAR(")
+            .and_then(|s| s.strip_suffix(')'))
+        {
+            return Some(format!("CHAR({})", p.trim()));
+        }
+        if let Some(p) = upper
+            .strip_prefix("DATETIME2(")
+            .or_else(|| upper.strip_prefix("DATETIMEOFFSET("))
+            .and_then(|s| s.strip_suffix(')'))
+        {
+            return Some(format!("DATETIME({})", p.trim()));
+        }
+    }
+
     if let Some(params) = upper
         .strip_prefix("NUMERIC(")
         .or_else(|| upper.strip_prefix("BIGNUMERIC("))
@@ -312,6 +340,17 @@ pub fn map_type_to_doris(raw: &str, source: SourceDialect) -> Option<String> {
             | "TIMESTAMP WITHOUT TIME ZONE" => Some("DATETIME(6)"),
             "VARBYTE" => Some("VARBINARY"),
             "GEOMETRY" | "GEOGRAPHY" | "HLLSKETCH" => Some("STRING"),
+            _ => None,
+        },
+        SourceDialect::TSql => match upper.as_str() {
+            "BIT" => Some("BOOLEAN"),
+            "NVARCHAR" | "NCHAR" | "NTEXT" | "TEXT" | "VARCHAR" | "UNIQUEIDENTIFIER" | "XML" => {
+                Some("STRING")
+            }
+            "DATETIME2" | "SMALLDATETIME" | "DATETIMEOFFSET" | "DATETIME" => Some("DATETIME(6)"),
+            "MONEY" | "SMALLMONEY" => Some("DECIMAL(19, 4)"),
+            "REAL" => Some("FLOAT"),
+            "IMAGE" | "BINARY" | "ROWVERSION" => Some("VARBINARY"),
             _ => None,
         },
         SourceDialect::Doris => None,

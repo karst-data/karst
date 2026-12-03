@@ -14,7 +14,7 @@ use crate::cmd::ops::{
 use crate::cmd::plan::{cmd_apply, cmd_audit, cmd_explain, cmd_plan, cmd_render, cmd_test};
 use crate::cmd::project::{cmd_dag, cmd_docs, cmd_init, cmd_inspect, cmd_lineage, cmd_validate};
 use crate::cmd::state::{
-    cmd_diff, cmd_envs, cmd_expire_env, cmd_history, cmd_rollback, cmd_status,
+    cmd_diff, cmd_envs, cmd_expire_env, cmd_history, cmd_rollback, cmd_status, cmd_table_diff,
 };
 use crate::cmd::syntax::{cmd_check, cmd_deps, cmd_fmt, cmd_parse};
 
@@ -36,6 +36,10 @@ fn main() {
     }
     if subcmd == "diff" {
         cmd_diff(&args[1..]);
+        return;
+    }
+    if subcmd == "table-diff" {
+        cmd_table_diff(&args[1..]);
         return;
     }
     if subcmd == "history" {
@@ -199,13 +203,14 @@ fn print_usage() {
            karst docs    <project_dir> [--select <sel>] [--format <md|json>] [--out <file>]\n  \
            karst inspect <project_dir> [--model <name>] [--env <env>] [--json]\n  \
            karst validate <project_dir> [--env <env>] [--plugin <file.wasm>] [--json]\n  \
-           karst migrate  <input_dir> --from <spark|hive|postgres|trino|snowflake|bigquery|clickhouse|duckdb|mysql|redshift|doris> [--out <dir> | --dry-run] [--json]\n  \
+           karst migrate  <input_dir> --from <spark|hive|postgres|trino|snowflake|bigquery|clickhouse|duckdb|mysql|redshift|tsql|doris> [--out <dir> | --dry-run] [--json]\n  \
            karst plan    <project_dir> [--env <env>] [--state <db|postgres://...>] [--select <sel>] [--live-ddl-dir <dir>] [--start <ts>] [--end <ts>] [--cutoff <ts>] [--evict-hot-before <ts>] [--restate] [--plugin <file.wasm>] [--json]\n  \
            karst explain <project_dir> [--env <env>] [--select <sel>] [--state <db|postgres://...>] [--json]\n  \
            karst apply   <project_dir> [--env <env>] --state <db|postgres://...> [--select <sel>] [--live-ddl-dir <dir>] [--online-alter] [--start <ts>] [--end <ts>] [--cutoff <ts>] [--evict-hot-before <ts>] [--restate] [--ttl <secs>] [--gravitino <url>] --dry-run\n  \
            karst status  --state <db|postgres://...> [--env <env>]\n  \
            karst envs    --state <db|postgres://...>\n  \
            karst diff    --state <db|postgres://...> --from <env_a> --to <env_b> [--json]\n  \
+           karst table-diff --source <tbl_a> --target <tbl_b> --key <k1[,k2]> [--columns <c1,c2>] [--where <pred>] <--render-only | --dry-run | --doris-host <h> ...> [--json]\n  \
            karst history --state <db|postgres://...> [--env <env>] [--limit <n>]\n  \
            karst rollback --state <db|postgres://...> [--env <env>] [--to-plan <id>] [--strategy <doris_view|iceberg_wap>] [--dry-run | --doris-host <h> ...]\n  \
            karst expire-env --state <db|postgres://...> --env <env> [--ttl <secs>]\n  \
@@ -220,7 +225,7 @@ fn print_usage() {
            karst stream-load  <file> --database <db> --table <tbl> [--format <csv|json>] [--separator <sep>] [--columns <c1,c2>] [--label <lbl>] [--fe-host <h>] [--fe-port <8030>] [--dry-run]\n  \
            karst gc           --state <db|postgres://...> [--keep-recent <n>] [--dry-run | --doris-host <h> ...]\n  \
            karst cancel-step  --connection-id <id> [--dry-run | --doris-host <h> ...]\n  \
-           karst transpile    <file> --from <spark|hive|postgres|trino|snowflake|bigquery|clickhouse|duckdb|mysql|redshift|doris> [--explain] [--out <file>]\n  \
+           karst transpile    <file> --from <spark|hive|postgres|trino|snowflake|bigquery|clickhouse|duckdb|mysql|redshift|tsql|doris> [--explain] [--out <file>]\n  \
            karst plugin       <inspect|lint|eval-macro|init-sample> [options]\n  \
            karst lsp          (run JSON-RPC 2.0 Language Server over stdio)"
     );

@@ -1838,6 +1838,193 @@ pub fn document_highlights(source: &str, line: u32, character: u32) -> Vec<JsonV
     out
 }
 
+fn collect_cte_selection_spans(query: &Query, offset: u32, spans: &mut Vec<(u32, u32)>) {
+    for cte in &query.with {
+        let s = cte.query.span;
+        if s.start < s.end && s.start <= offset && offset <= s.end {
+            spans.push((s.start, s.end));
+            collect_cte_selection_spans(&cte.query, offset, spans);
+        }
+    }
+}
+
+/// Build nested `SelectionRange` chains from token/paren level out to the full document.
+#[must_use]
+pub fn selection_ranges(source: &str, positions: &[(u32, u32)]) -> Vec<JsonValue> {
+    let parsed = parse_file(source);
+    let lex = tokenize(source);
+
+    let mut paren_spans: Vec<(u32, u32)> = Vec::new();
+    let mut stack: Vec<u32> = Vec::new();
+    for tok in &lex.tokens {
+        match tok.kind {
+            TokenKind::LParen => stack.push(tok.span.start),
+            TokenKind::RParen => {
+                if let Some(start) = stack.pop() {
+                    if start < tok.span.end {
+                        paren_spans.push((start, tok.span.end));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let doc_end = source.len() as u32;
+    let mut results = Vec::with_capacity(positions.len());
+
+    for &(line, character) in positions {
+        let offset = lsp_pos_to_offset(source, line, character) as u32;
+        let mut spans: Vec<(u32, u32)> = Vec::new();
+
+        if doc_end > 0 {
+            spans.push((0, doc_end));
+        }
+
+        for item in &parsed.value {
+            match item {
+                FileItem::Model(m) => {
+                    for s in [m.span, m.header.span] {
+                        if s.start < s.end && s.start <= offset && offset <= s.end {
+                            spans.push((s.start, s.end));
+                        }
+                    }
+                    if let Some(q) = &m.query {
+                        if q.span.start < q.span.end
+                            && q.span.start <= offset
+                            && offset <= q.span.end
+                        {
+                            spans.push((q.span.start, q.span.end));
+                            collect_cte_selection_spans(q, offset, &mut spans);
+                        }
+                    }
+                }
+                FileItem::Macro(mac) => {
+                    if mac.span.start < mac.span.end
+                        && mac.span.start <= offset
+                        && offset <= mac.span.end
+                    {
+                        spans.push((mac.span.start, mac.span.end));
+                    }
+                }
+                FileItem::Audit(aud) => {
+                    if aud.span.start < aud.span.end
+                        && aud.span.start <= offset
+                        && offset <= aud.span.end
+                    {
+                        spans.push((aud.span.start, aud.span.end));
+                        collect_cte_selection_spans(&aud.query, offset, &mut spans);
+                    }
+                }
+                FileItem::Statement(stmt) => match stmt {
+                    Statement::Query(q) => {
+                        if q.span.start < q.span.end
+                            && q.span.start <= offset
+                            && offset <= q.span.end
+                        {
+                            spans.push((q.span.start, q.span.end));
+                            collect_cte_selection_spans(q, offset, &mut spans);
+                        }
+                    }
+                    Statement::CreateTable(ct) => {
+                        if ct.span.start < ct.span.end
+                            && ct.span.start <= offset
+                            && offset <= ct.span.end
+                        {
+                            spans.push((ct.span.start, ct.span.end));
+                        }
+                    }
+                    Statement::CreateView(cv) => {
+                        if cv.span.start < cv.span.end
+                            && cv.span.start <= offset
+                            && offset <= cv.span.end
+                        {
+                            spans.push((cv.span.start, cv.span.end));
+                            collect_cte_selection_spans(&cv.query, offset, &mut spans);
+                        }
+                    }
+                    Statement::CreateMaterializedView(cmv) => {
+                        if cmv.span.start < cmv.span.end
+                            && cmv.span.start <= offset
+                            && offset <= cmv.span.end
+                        {
+                            spans.push((cmv.span.start, cmv.span.end));
+                            collect_cte_selection_spans(&cmv.query, offset, &mut spans);
+                        }
+                    }
+                    Statement::Insert(ins)
+                        if ins.span.start < ins.span.end
+                            && ins.span.start <= offset
+                            && offset <= ins.span.end =>
+                    {
+                        spans.push((ins.span.start, ins.span.end));
+                        collect_cte_selection_spans(&ins.source, offset, &mut spans);
+                    }
+                    _ => {}
+                },
+                FileItem::Error(_) => {}
+            }
+        }
+
+        for &(s, e) in &paren_spans {
+            if s <= offset && offset <= e {
+                spans.push((s, e));
+            }
+        }
+
+        let inner_tok = lex
+            .tokens
+            .iter()
+            .find(|t| t.span.start < t.span.end && t.span.start <= offset && offset < t.span.end)
+            .or_else(|| {
+                lex.tokens
+                    .iter()
+                    .find(|t| t.span.start < t.span.end && t.span.end == offset)
+            });
+        if let Some(tok) = inner_tok {
+            spans.push((tok.span.start, tok.span.end));
+        }
+
+        // Sort outermost -> innermost, dedup, and retain strictly enclosing chain.
+        spans.sort_by(|&(a_s, a_e), &(b_s, b_e)| {
+            let len_a = a_e.saturating_sub(a_s);
+            let len_b = b_e.saturating_sub(b_s);
+            len_b.cmp(&len_a).then_with(|| a_s.cmp(&b_s))
+        });
+        spans.dedup();
+
+        let mut chain: Vec<(u32, u32)> = Vec::new();
+        for (s, e) in spans {
+            if let Some(&(ps, pe)) = chain.last() {
+                if s >= ps && e <= pe && (s != ps || e != pe) {
+                    chain.push((s, e));
+                }
+            } else {
+                chain.push((s, e));
+            }
+        }
+
+        if chain.is_empty() {
+            let zero = Span::new(offset, offset);
+            results.push(json_obj(vec![("range", span_to_lsp_range(source, zero))]));
+        } else {
+            let mut node: Option<JsonValue> = None;
+            for (s, e) in chain {
+                let mut entries = vec![("range", span_to_lsp_range(source, Span::new(s, e)))];
+                if let Some(parent) = node {
+                    entries.push(("parent", parent));
+                }
+                node = Some(json_obj(entries));
+            }
+            if let Some(root_node) = node {
+                results.push(root_node);
+            }
+        }
+    }
+
+    results
+}
+
 fn hover_markdown(md: &str) -> JsonValue {
     json_obj(vec![(
         "contents",

@@ -672,3 +672,292 @@ pub(crate) fn cmd_diff(flags: &[String]) {
         );
     }
 }
+
+pub(crate) fn cmd_table_diff(flags: &[String]) {
+    let mut source_tbl: Option<String> = None;
+    let mut target_tbl: Option<String> = None;
+    let mut keys: Vec<String> = Vec::new();
+    let mut columns: Vec<String> = Vec::new();
+    let mut where_pred: Option<String> = None;
+    let mut render_only = false;
+    let mut dry_run = false;
+    let mut json_output = false;
+    let mut doris = DorisCliOpts::default();
+
+    let mut i = 0;
+    while i < flags.len() {
+        let flag = flags[i].as_str();
+        if let Some(step) = doris.try_consume(flag, &flags[i..]) {
+            i += step;
+            continue;
+        }
+        match flag {
+            "--source" => {
+                if let Some(v) = flags.get(i + 1) {
+                    source_tbl = Some(v.clone());
+                    i += 2;
+                } else {
+                    eprintln!("error: `--source` requires a table name");
+                    process::exit(2);
+                }
+            }
+            "--target" => {
+                if let Some(v) = flags.get(i + 1) {
+                    target_tbl = Some(v.clone());
+                    i += 2;
+                } else {
+                    eprintln!("error: `--target` requires a table name");
+                    process::exit(2);
+                }
+            }
+            "--key" => {
+                if let Some(v) = flags.get(i + 1) {
+                    for part in v.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                        keys.push(part.to_string());
+                    }
+                    i += 2;
+                } else {
+                    eprintln!("error: `--key` requires one or more column names");
+                    process::exit(2);
+                }
+            }
+            "--columns" => {
+                if let Some(v) = flags.get(i + 1) {
+                    for part in v.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                        columns.push(part.to_string());
+                    }
+                    i += 2;
+                } else {
+                    eprintln!("error: `--columns` requires comma-separated column names");
+                    process::exit(2);
+                }
+            }
+            "--where" => {
+                if let Some(v) = flags.get(i + 1) {
+                    where_pred = Some(v.clone());
+                    i += 2;
+                } else {
+                    eprintln!("error: `--where` requires a SQL predicate");
+                    process::exit(2);
+                }
+            }
+            "--render-only" => {
+                render_only = true;
+                i += 1;
+            }
+            "--dry-run" => {
+                dry_run = true;
+                i += 1;
+            }
+            "--json" => {
+                json_output = true;
+                i += 1;
+            }
+            other => {
+                eprintln!("error: unknown flag `{other}`");
+                process::exit(2);
+            }
+        }
+    }
+
+    let Some(source) = source_tbl else {
+        eprintln!("error: `table-diff` requires `--source <tbl_a>`");
+        process::exit(2);
+    };
+    let Some(target) = target_tbl else {
+        eprintln!("error: `table-diff` requires `--target <tbl_b>`");
+        process::exit(2);
+    };
+    if keys.is_empty() {
+        eprintln!("error: `table-diff` requires `--key <k1[,k2,...]>`");
+        process::exit(2);
+    }
+    if !render_only && !dry_run && doris.host.is_none() {
+        eprintln!("error: `table-diff` requires `--render-only`, `--dry-run`, or `--doris-host`");
+        process::exit(2);
+    }
+
+    let where_clause = where_pred
+        .as_deref()
+        .map(|p| format!(" WHERE ({p})"))
+        .unwrap_or_default();
+    let src_ref = if where_clause.is_empty() {
+        source.clone()
+    } else {
+        format!("(SELECT * FROM {source}{where_clause})")
+    };
+    let tgt_ref = if where_clause.is_empty() {
+        target.clone()
+    } else {
+        format!("(SELECT * FROM {target}{where_clause})")
+    };
+    let join_on = keys
+        .iter()
+        .map(|k| format!("s.{k} = t.{k}"))
+        .collect::<Vec<_>>()
+        .join(" AND ");
+
+    let row_count_sql = format!(
+        "SELECT (SELECT COUNT(*) FROM {source}{where_clause}) AS source_rows, (SELECT COUNT(*) FROM {target}{where_clause}) AS target_rows;"
+    );
+    let missing_in_target_sql = format!(
+        "SELECT COUNT(*) AS missing_in_target FROM {src_ref} s LEFT ANTI JOIN {tgt_ref} t ON {join_on};"
+    );
+    let extra_in_target_sql = format!(
+        "SELECT COUNT(*) AS extra_in_target FROM {tgt_ref} t LEFT ANTI JOIN {src_ref} s ON {join_on};"
+    );
+    let value_mismatch_sql = if columns.is_empty() {
+        None
+    } else {
+        let preds = columns
+            .iter()
+            .map(|c| format!("NOT (s.{c} <=> t.{c})"))
+            .collect::<Vec<_>>()
+            .join(" OR ");
+        Some(format!(
+            "SELECT COUNT(*) AS value_mismatches FROM {src_ref} s INNER JOIN {tgt_ref} t ON {join_on} WHERE {preds};"
+        ))
+    };
+
+    let build_queries_obj = || {
+        let mut qo = BTreeMap::new();
+        qo.insert(
+            "row_count".to_string(),
+            JsonValue::String(row_count_sql.clone()),
+        );
+        qo.insert(
+            "missing_in_target".to_string(),
+            JsonValue::String(missing_in_target_sql.clone()),
+        );
+        qo.insert(
+            "extra_in_target".to_string(),
+            JsonValue::String(extra_in_target_sql.clone()),
+        );
+        qo.insert(
+            "value_mismatch".to_string(),
+            value_mismatch_sql
+                .as_deref()
+                .map_or(JsonValue::Null, |s| JsonValue::String(s.to_string())),
+        );
+        JsonValue::Object(qo)
+    };
+
+    if render_only {
+        if json_output {
+            let mut root = BTreeMap::new();
+            root.insert(
+                "mode".to_string(),
+                JsonValue::String("render_only".to_string()),
+            );
+            root.insert("source".to_string(), JsonValue::String(source));
+            root.insert("target".to_string(), JsonValue::String(target));
+            root.insert(
+                "keys".to_string(),
+                JsonValue::Array(keys.into_iter().map(JsonValue::String).collect()),
+            );
+            root.insert(
+                "columns".to_string(),
+                JsonValue::Array(columns.into_iter().map(JsonValue::String).collect()),
+            );
+            root.insert("queries".to_string(), build_queries_obj());
+            println!("{}", JsonValue::Object(root).to_json_string());
+        } else {
+            println!("-- row_count\n{row_count_sql}\n");
+            println!("-- missing_in_target\n{missing_in_target_sql}\n");
+            println!("-- extra_in_target\n{extra_in_target_sql}");
+            if let Some(ref vm_sql) = value_mismatch_sql {
+                println!("\n-- value_mismatch\n{vm_sql}");
+            }
+        }
+        return;
+    }
+
+    let parse_cell_i64 = |rows: &[Vec<Option<String>>], col: usize| -> i64 {
+        rows.first()
+            .and_then(|r| r.get(col))
+            .and_then(|v| v.as_deref())
+            .and_then(|s| s.trim().parse::<i64>().ok())
+            .unwrap_or(0)
+    };
+
+    let mut exec = open_executor(dry_run, &doris);
+    let rc_rows = exec.query_rows(&row_count_sql).unwrap_or_else(|e| {
+        eprintln!("table-diff row_count error: {e}");
+        process::exit(1);
+    });
+    let source_rows = parse_cell_i64(&rc_rows, 0);
+    let target_rows = parse_cell_i64(&rc_rows, 1);
+
+    let miss_rows = exec.query_rows(&missing_in_target_sql).unwrap_or_else(|e| {
+        eprintln!("table-diff missing_in_target error: {e}");
+        process::exit(1);
+    });
+    let missing_in_target = parse_cell_i64(&miss_rows, 0);
+
+    let extra_rows = exec.query_rows(&extra_in_target_sql).unwrap_or_else(|e| {
+        eprintln!("table-diff extra_in_target error: {e}");
+        process::exit(1);
+    });
+    let extra_in_target = parse_cell_i64(&extra_rows, 0);
+
+    let value_mismatches = if let Some(ref vm_sql) = value_mismatch_sql {
+        let vm_rows = exec.query_rows(vm_sql).unwrap_or_else(|e| {
+            eprintln!("table-diff value_mismatch error: {e}");
+            process::exit(1);
+        });
+        parse_cell_i64(&vm_rows, 0)
+    } else {
+        0
+    };
+
+    let in_sync = source_rows == target_rows
+        && missing_in_target == 0
+        && extra_in_target == 0
+        && value_mismatches == 0;
+    let mode_label = if dry_run { "dry_run" } else { "live" };
+
+    if json_output {
+        let mut root = BTreeMap::new();
+        root.insert(
+            "mode".to_string(),
+            JsonValue::String(mode_label.to_string()),
+        );
+        root.insert("source".to_string(), JsonValue::String(source));
+        root.insert("target".to_string(), JsonValue::String(target));
+        root.insert(
+            "keys".to_string(),
+            JsonValue::Array(keys.into_iter().map(JsonValue::String).collect()),
+        );
+        root.insert(
+            "columns".to_string(),
+            JsonValue::Array(columns.into_iter().map(JsonValue::String).collect()),
+        );
+        root.insert("source_rows".to_string(), JsonValue::Int(source_rows));
+        root.insert("target_rows".to_string(), JsonValue::Int(target_rows));
+        root.insert(
+            "missing_in_target".to_string(),
+            JsonValue::Int(missing_in_target),
+        );
+        root.insert(
+            "extra_in_target".to_string(),
+            JsonValue::Int(extra_in_target),
+        );
+        root.insert(
+            "value_mismatches".to_string(),
+            JsonValue::Int(value_mismatches),
+        );
+        root.insert("in_sync".to_string(), JsonValue::Bool(in_sync));
+        root.insert("queries".to_string(), build_queries_obj());
+        println!("{}", JsonValue::Object(root).to_json_string());
+    } else {
+        println!("Table Diff ({mode_label}): {source} -> {target}");
+        println!("  source_rows={source_rows} target_rows={target_rows}");
+        println!(
+            "  missing_in_target={missing_in_target} extra_in_target={extra_in_target} value_mismatches={value_mismatches} in_sync={in_sync}"
+        );
+    }
+
+    if !in_sync {
+        process::exit(1);
+    }
+}

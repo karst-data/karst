@@ -953,3 +953,68 @@ fn lsp_document_highlight_matches_macros_ctes_and_columns() {
         .expect("keyword highlights");
     assert!(hl3.is_empty());
 }
+
+#[test]
+fn lsp_selection_range_expands_from_token_to_parens_cte_model_and_document() {
+    let uri = "file:///selrange_4u.sql";
+    let src = "MODEL (\n  name lakehouse.gold.sel_4u,\n  kind VIEW\n);\nWITH cte AS (\n  SELECT (a + b) AS total FROM src\n)\nSELECT total FROM cte;";
+
+    let mut srv = LspServer::new();
+    let init_out = srv.handle_message(
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{}}}"#,
+    );
+    let init_json = parse_json(&init_out[0]).expect("parse initialize");
+    assert_eq!(
+        init_json
+            .get("result")
+            .and_then(|r| r.get("capabilities"))
+            .and_then(|c| c.get("selectionRangeProvider"))
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+
+    srv.handle_message(&format!(
+        r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"{uri}","languageId":"sql","version":1,"text":{}}}}}}}"#,
+        JsonValue::String(src.to_string()).to_json_string()
+    ));
+
+    // Line 5 is `  SELECT (a + b) AS total FROM src`, char 10 is `a`
+    let line5 = src.lines().nth(5).unwrap();
+    let col_a = line5.find("(a").unwrap() + 1;
+    let out = srv.handle_message(&format!(
+        r#"{{"jsonrpc":"2.0","id":2,"method":"textDocument/selectionRange","params":{{"textDocument":{{"uri":"{uri}"}},"positions":[{{"line":5,"character":{col_a}}}]}}}}"#
+    ));
+    let resp = parse_json(&out[0]).unwrap();
+    let arr = resp
+        .get("result")
+        .and_then(JsonValue::as_array)
+        .expect("selectionRange result array");
+    assert_eq!(arr.len(), 1);
+
+    let mut cur = Some(&arr[0]);
+    let mut depth = 0usize;
+    let mut prev_span_width: Option<i64> = None;
+    while let Some(node) = cur {
+        let range = node.get("range").expect("selection range node.range");
+        let start = range.get("start").expect("range.start");
+        let end = range.get("end").expect("range.end");
+        let sl = start.get("line").and_then(JsonValue::as_i64).unwrap();
+        let sc = start.get("character").and_then(JsonValue::as_i64).unwrap();
+        let el = end.get("line").and_then(JsonValue::as_i64).unwrap();
+        let ec = end.get("character").and_then(JsonValue::as_i64).unwrap();
+        let width = (el - sl) * 1000 + (ec - sc);
+        if let Some(prev) = prev_span_width {
+            assert!(
+                width > prev,
+                "expected parent width {width} > child width {prev}"
+            );
+        }
+        prev_span_width = Some(width);
+        depth += 1;
+        cur = node.get("parent");
+    }
+    assert!(
+        depth >= 4,
+        "expected >= 4 nested selection ranges (token -> paren -> CTE/query -> doc), got {depth}"
+    );
+}

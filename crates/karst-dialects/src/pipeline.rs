@@ -13,6 +13,7 @@ use crate::redshift::RedshiftPass;
 use crate::snowflake::SnowflakePass;
 use crate::spark_hive::SparkHivePass;
 use crate::trino::TrinoPass;
+use crate::tsql::TSqlPass;
 use crate::types::TypeMappingPass;
 
 pub struct TranspilePipeline {
@@ -60,6 +61,10 @@ impl TranspilePipeline {
             }
             SourceDialect::Redshift => {
                 passes.push(Box::new(RedshiftPass));
+                passes.push(Box::new(TypeMappingPass { source }));
+            }
+            SourceDialect::TSql => {
+                passes.push(Box::new(TSqlPass));
                 passes.push(Box::new(TypeMappingPass { source }));
             }
         }

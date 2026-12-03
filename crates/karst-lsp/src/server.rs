@@ -9,8 +9,8 @@ use karst_catalog_gravitino::{parse_json, JsonValue};
 use crate::analysis::{
     code_actions, complete_at, compute_diagnostics, document_highlights, document_symbols,
     find_references, folding_ranges, format_document, goto_definition, hover_at, inlay_hints,
-    prepare_rename, rename_symbol, semantic_tokens_full, signature_help, workspace_symbols,
-    SEMANTIC_TOKEN_TYPES,
+    prepare_rename, rename_symbol, selection_ranges, semantic_tokens_full, signature_help,
+    workspace_symbols, SEMANTIC_TOKEN_TYPES,
 };
 use crate::protocol::{
     json_arr, json_bool, json_int, json_obj, json_str, jsonrpc_error, jsonrpc_notification,
@@ -93,6 +93,7 @@ impl LspServer {
                     ("foldingRangeProvider", json_bool(true)),
                     ("inlayHintProvider", json_bool(true)),
                     ("documentHighlightProvider", json_bool(true)),
+                    ("selectionRangeProvider", json_bool(true)),
                     (
                         "semanticTokensProvider",
                         json_obj(vec![
@@ -545,6 +546,39 @@ impl LspServer {
                     .map(|src| document_highlights(src, line, character))
                     .unwrap_or_default();
                 vec![jsonrpc_response(req_id, json_arr(highlights))]
+            }
+            "textDocument/selectionRange" => {
+                let Some(req_id) = id else {
+                    return Vec::new();
+                };
+                let uri = params
+                    .and_then(|p| p.get("textDocument"))
+                    .and_then(|td| td.get("uri"))
+                    .and_then(JsonValue::as_str);
+                let mut positions: Vec<(u32, u32)> = Vec::new();
+                if let Some(pos_arr) = params
+                    .and_then(|p| p.get("positions"))
+                    .and_then(JsonValue::as_array)
+                {
+                    for p in pos_arr {
+                        let line = p
+                            .get("line")
+                            .and_then(JsonValue::as_i64)
+                            .and_then(|v| u32::try_from(v).ok())
+                            .unwrap_or(0);
+                        let ch = p
+                            .get("character")
+                            .and_then(JsonValue::as_i64)
+                            .and_then(|v| u32::try_from(v).ok())
+                            .unwrap_or(0);
+                        positions.push((line, ch));
+                    }
+                }
+                let ranges = uri
+                    .and_then(|u| self.open_docs.get(u))
+                    .map(|src| selection_ranges(src, &positions))
+                    .unwrap_or_default();
+                vec![jsonrpc_response(req_id, json_arr(ranges))]
             }
             other => id.map_or_else(Vec::new, |req_id| {
                 vec![jsonrpc_error(
