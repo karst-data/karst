@@ -8,8 +8,8 @@ use karst_catalog_gravitino::{parse_json, JsonValue};
 
 use crate::analysis::{
     call_hierarchy_incoming_calls, call_hierarchy_outgoing_calls, code_actions, code_lenses,
-    complete_at, compute_diagnostics, document_highlights, document_symbols, find_references,
-    folding_ranges, format_document, goto_definition, hover_at, inlay_hints,
+    complete_at, compute_diagnostics, document_highlights, document_links, document_symbols,
+    find_references, folding_ranges, format_document, goto_definition, hover_at, inlay_hints,
     prepare_call_hierarchy, prepare_rename, rename_symbol, selection_ranges, semantic_tokens_full,
     signature_help, workspace_symbols, SEMANTIC_TOKEN_TYPES,
 };
@@ -96,6 +96,10 @@ impl LspServer {
                     ("documentHighlightProvider", json_bool(true)),
                     ("selectionRangeProvider", json_bool(true)),
                     ("callHierarchyProvider", json_bool(true)),
+                    (
+                        "documentLinkProvider",
+                        json_obj(vec![("resolveProvider", json_bool(false))]),
+                    ),
                     (
                         "codeLensProvider",
                         json_obj(vec![("resolveProvider", json_bool(false))]),
@@ -656,6 +660,22 @@ impl LspServer {
                     })
                     .unwrap_or_default();
                 vec![jsonrpc_response(req_id, json_arr(calls))]
+            }
+            "textDocument/documentLink" => {
+                let Some(req_id) = id else {
+                    return Vec::new();
+                };
+                let uri = params
+                    .and_then(|p| p.get("textDocument"))
+                    .and_then(|td| td.get("uri"))
+                    .and_then(JsonValue::as_str);
+                let links = uri
+                    .and_then(|u| self.open_docs.get(u).map(|src| (u, src)))
+                    .map(|(u, src)| {
+                        document_links(u, src, self.workspace_root.as_deref(), &self.open_docs)
+                    })
+                    .unwrap_or_default();
+                vec![jsonrpc_response(req_id, json_arr(links))]
             }
             other => id.map_or_else(Vec::new, |req_id| {
                 vec![jsonrpc_error(

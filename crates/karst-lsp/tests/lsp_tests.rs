@@ -1258,3 +1258,127 @@ fn lsp_call_hierarchy_traces_model_and_macro_incoming_and_outgoing_calls() {
         "expected silver.orders macro caller: {inc_mac_calls:?}"
     );
 }
+
+#[test]
+fn lsp_document_links_resolve_models_macros_and_seed_files() {
+    let root = fs::canonicalize(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/lakehouse"),
+    )
+    .unwrap();
+    let root_uri = path_to_uri(&root);
+
+    let silver_path = root.join("models/silver_orders.sql");
+    let silver_uri = path_to_uri(&silver_path);
+    let silver_src = fs::read_to_string(&silver_path).unwrap();
+
+    let gold_path = root.join("models/gold_orders_mv.sql");
+    let gold_uri = path_to_uri(&gold_path);
+    let gold_src = fs::read_to_string(&gold_path).unwrap();
+
+    let mut srv = LspServer::new();
+    let init_out = srv.handle_message(&format!(
+        r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"rootUri":"{root_uri}","capabilities":{{}}}}}}"#
+    ));
+    let init_json = parse_json(&init_out[0]).expect("parse initialize");
+    assert!(
+        init_json
+            .get("result")
+            .and_then(|r| r.get("capabilities"))
+            .and_then(|c| c.get("documentLinkProvider"))
+            .is_some(),
+        "expected documentLinkProvider capability: {init_json:?}"
+    );
+
+    for (u, s) in [(&silver_uri, &silver_src), (&gold_uri, &gold_src)] {
+        srv.handle_message(&format!(
+            r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"{u}","languageId":"sql","version":1,"text":{}}}}}}}"#,
+            JsonValue::String(s.clone()).to_json_string()
+        ));
+    }
+
+    // 1. silver_orders.sql links `@safe_div` -> `macros/math.sql`
+    let silver_links_out = srv.handle_message(&format!(
+        r#"{{"jsonrpc":"2.0","id":2,"method":"textDocument/documentLink","params":{{"textDocument":{{"uri":"{silver_uri}"}}}}}}"#
+    ));
+    let silver_links_json = parse_json(&silver_links_out[0]).unwrap();
+    let silver_links = silver_links_json
+        .get("result")
+        .and_then(JsonValue::as_array)
+        .expect("silver links array");
+    assert!(
+        silver_links.iter().any(|l| {
+            l.get("target")
+                .and_then(JsonValue::as_str)
+                .is_some_and(|t| t.ends_with("macros/math.sql"))
+        }),
+        "expected macro link to macros/math.sql: {silver_links:?}"
+    );
+
+    // 2. gold_orders_mv.sql links `FROM lakehouse.silver.orders` -> `models/silver_orders.sql`
+    let gold_links_out = srv.handle_message(&format!(
+        r#"{{"jsonrpc":"2.0","id":3,"method":"textDocument/documentLink","params":{{"textDocument":{{"uri":"{gold_uri}"}}}}}}"#
+    ));
+    let gold_links_json = parse_json(&gold_links_out[0]).unwrap();
+    let gold_links = gold_links_json
+        .get("result")
+        .and_then(JsonValue::as_array)
+        .expect("gold links array");
+    assert!(
+        gold_links.iter().any(|l| {
+            l.get("target")
+                .and_then(JsonValue::as_str)
+                .is_some_and(|t| t.ends_with("models/silver_orders.sql"))
+        }),
+        "expected model link to models/silver_orders.sql: {gold_links:?}"
+    );
+
+    // 3. Seed model links `path 'seeds/country_codes.csv'` -> CSV file URI
+    let seed_tmp =
+        std::env::temp_dir().join(format!("karst_lsp_doclink_seed_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&seed_tmp);
+    fs::create_dir_all(seed_tmp.join("models")).unwrap();
+    fs::create_dir_all(seed_tmp.join("seeds")).unwrap();
+    fs::write(
+        seed_tmp.join("karst.toml"),
+        "[project]\nname = \"seed_proj\"\ndefault_env = \"dev\"\n[defaults]\nmetalake = \"prod_ml\"\ncatalog = \"lakehouse\"\n[paths]\nmodels = \"models\"\nmacros = \"macros\"\naudits = \"audits\"\n",
+    )
+    .unwrap();
+    fs::write(
+        seed_tmp.join("seeds/country_codes.csv"),
+        "code,name\nUS,USA\n",
+    )
+    .unwrap();
+    let seed_model_path = seed_tmp.join("models/countries.sql");
+    let seed_src = "MODEL (\n  name lakehouse.raw.country_codes,\n  kind SEED,\n  path 'seeds/country_codes.csv'\n);\n";
+    fs::write(&seed_model_path, seed_src).unwrap();
+
+    let seed_canon = fs::canonicalize(&seed_tmp).unwrap();
+    let seed_root_uri = path_to_uri(&seed_canon);
+    let seed_model_uri = path_to_uri(&fs::canonicalize(&seed_model_path).unwrap());
+
+    let mut srv2 = LspServer::new();
+    srv2.handle_message(&format!(
+        r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"rootUri":"{seed_root_uri}","capabilities":{{}}}}}}"#
+    ));
+    srv2.handle_message(&format!(
+        r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"{seed_model_uri}","languageId":"sql","version":1,"text":{}}}}}}}"#,
+        JsonValue::String(seed_src.to_string()).to_json_string()
+    ));
+    let seed_links_out = srv2.handle_message(&format!(
+        r#"{{"jsonrpc":"2.0","id":2,"method":"textDocument/documentLink","params":{{"textDocument":{{"uri":"{seed_model_uri}"}}}}}}"#
+    ));
+    let seed_links_json = parse_json(&seed_links_out[0]).unwrap();
+    let seed_links = seed_links_json
+        .get("result")
+        .and_then(JsonValue::as_array)
+        .expect("seed links array");
+    assert!(
+        seed_links.iter().any(|l| {
+            l.get("target")
+                .and_then(JsonValue::as_str)
+                .is_some_and(|t| t.ends_with("seeds/country_codes.csv"))
+        }),
+        "expected seed CSV document link: {seed_links:?}"
+    );
+    let _ = fs::remove_dir_all(&seed_tmp);
+}

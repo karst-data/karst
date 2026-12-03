@@ -13,7 +13,9 @@ use karst_core::{
 };
 use karst_exec::{compile_audit_sql, load_project_tests, render_model_test_sql};
 use karst_semantics::{CanonicalTableRef, CatalogProvider};
-use karst_syntax::ast::{Expr, FileItem, ModelKind, StorageSpec};
+use karst_syntax::ast::{
+    Expr, FileItem, ModelDef, ModelKind, SelectItem, SetExpr, Statement, StorageSpec,
+};
 use karst_syntax::lexer::tokenize;
 use karst_syntax::token::TokenKind;
 use karst_syntax::{format_sql, parse_file, Severity};
@@ -2197,5 +2199,312 @@ pub(crate) fn cmd_impact(root: &Path, flags: &[String]) {
     }
     if !select_expressions.is_empty() {
         println!("  Suggested --select: {}", select_expressions.join(" "));
+    }
+}
+
+struct LintDiagnostic {
+    rule: &'static str,
+    severity: &'static str,
+    file: String,
+    model: Option<String>,
+    message: String,
+}
+
+fn set_expr_has_wildcard(body: &SetExpr) -> bool {
+    match body {
+        SetExpr::Select(sel) => sel.projection.iter().any(|item| {
+            matches!(
+                item,
+                SelectItem::Wildcard | SelectItem::QualifiedWildcard(_)
+            )
+        }),
+        SetExpr::SetOp { left, right, .. } => {
+            set_expr_has_wildcard(left) || set_expr_has_wildcard(right)
+        }
+        SetExpr::Values(_) => false,
+    }
+}
+
+fn lint_model_def(m: &ModelDef, rel_file: &str, model_label: &str, out: &mut Vec<LintDiagnostic>) {
+    if !matches!(m.header.kind, ModelKind::Seed | ModelKind::External)
+        && m.query
+            .as_ref()
+            .is_some_and(|q| set_expr_has_wildcard(&q.body))
+    {
+        out.push(LintDiagnostic {
+            rule: "K001",
+            severity: "warning",
+            file: rel_file.to_string(),
+            model: Some(model_label.to_string()),
+            message: format!(
+                "no-select-star: model `{model_label}` uses wildcard `*` projection; prefer explicit column list"
+            ),
+        });
+    }
+
+    if matches!(
+        m.header.kind,
+        ModelKind::Full
+            | ModelKind::IncrementalByTimeRange { .. }
+            | ModelKind::IncrementalByUniqueKey { .. }
+            | ModelKind::ScdType2 { .. }
+    ) && m.header.audits.is_empty()
+    {
+        out.push(LintDiagnostic {
+            rule: "K002",
+            severity: "warning",
+            file: rel_file.to_string(),
+            model: Some(model_label.to_string()),
+            message: format!(
+                "missing-audits: materialized model `{model_label}` defines no `audits (...)`"
+            ),
+        });
+    }
+
+    if !matches!(m.header.kind, ModelKind::View | ModelKind::External) && m.header.storage.is_none()
+    {
+        out.push(LintDiagnostic {
+            rule: "K003",
+            severity: "warning",
+            file: rel_file.to_string(),
+            model: Some(model_label.to_string()),
+            message: format!(
+                "missing-storage-spec: non-virtual model `{model_label}` has no explicit `storage` clause"
+            ),
+        });
+    }
+
+    if let Some(StorageSpec::Doris(doris)) = &m.header.storage {
+        if doris.distributed_by.is_none() {
+            out.push(LintDiagnostic {
+                rule: "K004",
+                severity: "warning",
+                file: rel_file.to_string(),
+                model: Some(model_label.to_string()),
+                message: format!(
+                    "missing-doris-buckets: Doris model `{model_label}` omits `distributed_by HASH(...) BUCKETS ...`"
+                ),
+            });
+        }
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+pub(crate) fn cmd_lint(target: &Path, flags: &[String]) {
+    let mut strict = false;
+    let mut json_output = false;
+
+    for flag in flags {
+        match flag.as_str() {
+            "--strict" => strict = true,
+            "--json" => json_output = true,
+            other => {
+                eprintln!("error: unknown flag `{other}`");
+                process::exit(2);
+            }
+        }
+    }
+
+    let mut diags: Vec<LintDiagnostic> = Vec::new();
+    let target_label = target.display().to_string();
+
+    if target.is_file() {
+        let src = match fs::read_to_string(target) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("error: failed to read `{target_label}`: {e}");
+                process::exit(1);
+            }
+        };
+        let parsed = parse_file(&src);
+        for d in &parsed.diagnostics {
+            if d.severity == Severity::Error {
+                diags.push(LintDiagnostic {
+                    rule: "E000",
+                    severity: "error",
+                    file: target_label.clone(),
+                    model: None,
+                    message: d.message.clone(),
+                });
+            }
+        }
+        for item in &parsed.value {
+            match item {
+                FileItem::Model(m) => {
+                    let name = m.header.name.display_name();
+                    lint_model_def(m, &target_label, &name, &mut diags);
+                }
+                FileItem::Statement(Statement::Query(q)) if set_expr_has_wildcard(&q.body) => {
+                    diags.push(LintDiagnostic {
+                        rule: "K001",
+                        severity: "warning",
+                        file: target_label.clone(),
+                        model: None,
+                        message: "no-select-star: query uses wildcard `*` projection".to_string(),
+                    });
+                }
+                _ => {}
+            }
+        }
+    } else if target.is_dir() {
+        match load_project(target) {
+            Ok(project) => {
+                let mut used_macros: BTreeSet<String> = BTreeSet::new();
+                for m in &project.models {
+                    let rel = m
+                        .path
+                        .strip_prefix(target)
+                        .unwrap_or(&m.path)
+                        .display()
+                        .to_string();
+                    let fqn = m.canonical_name.display_fqn();
+                    lint_model_def(&m.def, &rel, &fqn, &mut diags);
+                    for tok in tokenize(&m.source).tokens {
+                        if let TokenKind::MacroIdent(n) = tok.kind {
+                            used_macros.insert(n.to_ascii_lowercase());
+                        }
+                    }
+                }
+
+                // Also credit macro-to-macro invocations under macros/
+                let macros_dir = target.join(&project.config.macros_dir);
+                if macros_dir.exists() {
+                    let mut mfiles = Vec::new();
+                    collect_sql_files_recursive(&macros_dir, &mut mfiles);
+                    for mf in mfiles {
+                        if let Ok(msrc) = fs::read_to_string(&mf) {
+                            let toks = tokenize(&msrc).tokens;
+                            for item in parse_file(&msrc).value {
+                                if let FileItem::Macro(def) = item {
+                                    let self_lc = def.name.value.to_ascii_lowercase();
+                                    let params_lc: BTreeSet<String> = def
+                                        .params
+                                        .iter()
+                                        .map(|p| p.value.to_ascii_lowercase())
+                                        .collect();
+                                    for tok in &toks {
+                                        if tok.span.start >= def.span.start
+                                            && tok.span.end <= def.span.end
+                                        {
+                                            if let TokenKind::MacroIdent(n) = &tok.kind {
+                                                let lc = n.to_ascii_lowercase();
+                                                if lc != self_lc && !params_lc.contains(&lc) {
+                                                    used_macros.insert(lc);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                for (key, mac) in project.macros.iter() {
+                    if !used_macros.contains(&key.to_ascii_lowercase()) {
+                        diags.push(LintDiagnostic {
+                            rule: "K005",
+                            severity: "warning",
+                            file: project.config.macros_dir.clone(),
+                            model: None,
+                            message: format!(
+                                "unused-macro: macro `@{}` is defined but never invoked",
+                                mac.name.value
+                            ),
+                        });
+                    }
+                }
+
+                for aud in &project.audits {
+                    let referenced = project.models.iter().any(|m| {
+                        m.def
+                            .header
+                            .audits
+                            .iter()
+                            .any(|e| impact_audit_expr_matches(e, &aud.name.value))
+                    });
+                    if !referenced {
+                        diags.push(LintDiagnostic {
+                            rule: "K006",
+                            severity: "warning",
+                            file: project.config.audits_dir.clone(),
+                            model: None,
+                            message: format!(
+                                "unused-audit: custom audit `{}` is never attached to any model",
+                                aud.name.value
+                            ),
+                        });
+                    }
+                }
+            }
+            Err(errs) => {
+                for e in errs {
+                    diags.push(LintDiagnostic {
+                        rule: "E000",
+                        severity: "error",
+                        file: target_label.clone(),
+                        model: None,
+                        message: e,
+                    });
+                }
+            }
+        }
+    } else {
+        eprintln!("error: `{target_label}` does not exist");
+        process::exit(1);
+    }
+
+    let error_count = diags.iter().filter(|d| d.severity == "error").count();
+    let warning_count = diags.iter().filter(|d| d.severity == "warning").count();
+    let passed = error_count == 0 && (!strict || warning_count == 0);
+
+    if json_output {
+        let diag_arr: Vec<JsonValue> = diags
+            .iter()
+            .map(|d| {
+                let mut obj = BTreeMap::new();
+                obj.insert("rule".to_string(), JsonValue::String(d.rule.to_string()));
+                obj.insert(
+                    "severity".to_string(),
+                    JsonValue::String(d.severity.to_string()),
+                );
+                obj.insert("file".to_string(), JsonValue::String(d.file.clone()));
+                obj.insert(
+                    "model".to_string(),
+                    d.model
+                        .as_deref()
+                        .map_or(JsonValue::Null, |m| JsonValue::String(m.to_string())),
+                );
+                obj.insert("message".to_string(), JsonValue::String(d.message.clone()));
+                JsonValue::Object(obj)
+            })
+            .collect();
+
+        let mut root_obj = BTreeMap::new();
+        root_obj.insert("target".to_string(), JsonValue::String(target_label));
+        root_obj.insert("passed".to_string(), JsonValue::Bool(passed));
+        root_obj.insert("strict".to_string(), JsonValue::Bool(strict));
+        root_obj.insert(
+            "error_count".to_string(),
+            JsonValue::Int(i64::try_from(error_count).unwrap_or(i64::MAX)),
+        );
+        root_obj.insert(
+            "warning_count".to_string(),
+            JsonValue::Int(i64::try_from(warning_count).unwrap_or(i64::MAX)),
+        );
+        root_obj.insert("diagnostics".to_string(), JsonValue::Array(diag_arr));
+        println!("{}", JsonValue::Object(root_obj).to_json_string());
+    } else {
+        let status = if passed { "PASSED" } else { "FAILED" };
+        println!(
+            "Lint {status}: `{target_label}` (errors={error_count}, warnings={warning_count}, strict={strict})"
+        );
+        for d in &diags {
+            println!("  [{}] {} ({}): {}", d.severity, d.rule, d.file, d.message);
+        }
+    }
+
+    if !passed {
+        process::exit(1);
     }
 }

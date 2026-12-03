@@ -2679,6 +2679,128 @@ pub fn call_hierarchy_outgoing_calls(
     out
 }
 
+/// Resolve clickable `textDocument/documentLink` targets for model refs, `@macro` calls, and `SEED` paths.
+#[must_use]
+pub fn document_links(
+    uri: &str,
+    source: &str,
+    workspace_root: Option<&Path>,
+    open_docs: &BTreeMap<String, String>,
+) -> Vec<JsonValue> {
+    let parsed = parse_file(source);
+    let root = resolve_project_root(uri, workspace_root);
+    let files = collect_workspace_sql_files(uri, source, workspace_root, open_docs);
+    let tokens = tokenize(source).tokens;
+
+    let mut macro_uris: BTreeMap<String, String> = BTreeMap::new();
+    for (f_uri, f_src) in &files {
+        for item in parse_file(f_src).value {
+            if let FileItem::Macro(def) = item {
+                macro_uris.insert(def.name.value.to_ascii_lowercase(), f_uri.clone());
+            }
+        }
+    }
+
+    let project = root
+        .as_deref()
+        .and_then(|r| load_project_with_overrides(r, open_docs));
+    let mut model_uris: BTreeMap<String, String> = BTreeMap::new();
+    if let Some(ref proj) = project {
+        for m in &proj.models {
+            model_uris.insert(m.canonical_name.display_fqn(), path_to_uri(&m.path));
+        }
+    }
+    let (def_ml, def_cat, def_sch) = project.as_ref().map_or((None, None, None), |p| {
+        (
+            p.config.default_metalake.as_deref(),
+            p.config.default_catalog.as_deref(),
+            p.config.default_schema.as_deref(),
+        )
+    });
+
+    let mut seen: BTreeSet<(u32, u32)> = BTreeSet::new();
+    let mut links = Vec::new();
+    let mut header_name_spans: BTreeSet<(u32, u32)> = BTreeSet::new();
+
+    // 1. Seed `path '...'` string literals
+    for item in &parsed.value {
+        if let FileItem::Model(m) = item {
+            header_name_spans.insert((m.header.name.span.start, m.header.name.span.end));
+            if matches!(m.header.kind, ModelKind::Seed) {
+                if let Some((_, Expr::String(rel))) = m
+                    .header
+                    .raw_props
+                    .iter()
+                    .find(|(k, _)| k.value.eq_ignore_ascii_case("path"))
+                {
+                    if let Some(ref proj_root) = root {
+                        let seed_path = proj_root.join(rel);
+                        if seed_path.exists() {
+                            for tok in &tokens {
+                                if tok.span.start >= m.header.span.start
+                                    && tok.span.end <= m.header.span.end
+                                {
+                                    if let TokenKind::StringLit(s) = &tok.kind {
+                                        if s == rel && seen.insert((tok.span.start, tok.span.end)) {
+                                            links.push(json_obj(vec![
+                                                ("range", span_to_lsp_range(source, tok.span)),
+                                                ("target", json_str(path_to_uri(&seed_path))),
+                                                (
+                                                    "tooltip",
+                                                    json_str(format!("Open seed file `{rel}`")),
+                                                ),
+                                            ]));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Upstream model table references
+    for dep in extract_file_dependencies(&parsed.value) {
+        if header_name_spans.contains(&(dep.span.start, dep.span.end)) {
+            continue;
+        }
+        if let Some(canon) = CanonicalTableRef::resolve(&dep, def_ml, def_cat, def_sch) {
+            let fqn = canon.display_fqn();
+            if let Some(target_uri) = model_uris.get(&fqn) {
+                if seen.insert((dep.span.start, dep.span.end)) {
+                    links.push(json_obj(vec![
+                        ("range", span_to_lsp_range(source, dep.span)),
+                        ("target", json_str(target_uri)),
+                        ("tooltip", json_str(format!("Open model `{fqn}`"))),
+                    ]));
+                }
+            }
+        }
+    }
+
+    // 3. Macro invocations `@name`
+    for tok in &tokens {
+        if let TokenKind::MacroIdent(name) = &tok.kind {
+            if is_builtin_macro_name(name) {
+                continue;
+            }
+            if let Some(target_uri) = macro_uris.get(&name.to_ascii_lowercase()) {
+                if seen.insert((tok.span.start, tok.span.end)) {
+                    links.push(json_obj(vec![
+                        ("range", span_to_lsp_range(source, tok.span)),
+                        ("target", json_str(target_uri)),
+                        ("tooltip", json_str(format!("Open macro `@{name}`"))),
+                    ]));
+                }
+            }
+        }
+    }
+
+    links
+}
+
 fn hover_markdown(md: &str) -> JsonValue {
     json_obj(vec![(
         "contents",

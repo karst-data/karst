@@ -409,6 +409,10 @@ fn all_dialects_transpile_output_formats_idempotently() {
             SourceDialect::Databricks,
             "SELECT TRY_DIVIDE(a, b), CONTAINS(p, 'x'), DATE_TRUNC('DAY', ts) FROM t;",
         ),
+        (
+            SourceDialect::Sqlite,
+            "SELECT IFNULL(a, 0), TOTAL(amt), STRFTIME('%Y-%m-%d', ts) FROM t;",
+        ),
     ];
 
     for (dialect, sql) in cases {
@@ -748,6 +752,62 @@ WHERE REGEXP_LIKE(code, '^[A-Z]+$') AND path RLIKE '^/api';
     assert!(res.sql.contains("CONCAT(a, '_', b)"));
     assert!(res.sql.contains("code REGEXP '^[A-Z]+$'"));
     assert!(res.sql.contains("path REGEXP '^/api'"));
+    assert!(!res.notes.is_empty());
+
+    assert_clean_doris_parse(&res.sql);
+}
+
+#[test]
+fn sqlite_to_doris_rewrites_and_round_trips() {
+    assert_eq!(SourceDialect::parse("sqlite"), Ok(SourceDialect::Sqlite));
+    assert_eq!(SourceDialect::parse("sqlite3"), Ok(SourceDialect::Sqlite));
+
+    let sqlite_sql = r#"
+CREATE TABLE sqlite_events (
+  id INTEGER NOT NULL,
+  name TEXT,
+  score REAL,
+  raw_bin BLOB,
+  amt NUMERIC,
+  ts DATETIME,
+  code NVARCHAR(32)
+);
+
+SELECT
+  IFNULL(name, 'anon') AS n,
+  IIF(score > 0, 1, 0) AS pos,
+  TOTAL(amt) AS tot_amt,
+  RANDOM() AS rnd,
+  STRFTIME('%Y-%m-%d', ts) AS dt_str,
+  UNIXEPOCH(ts) AS epoch_s,
+  DATETIME('now') AS now_ts,
+  DATE('now') AS cur_dt,
+  JSON_EXTRACT(meta, '$.tier') AS tier,
+  PRINTF('%s:%d', name, id) AS formatted,
+  name || '_' || code AS label
+FROM sqlite_events;
+"#;
+
+    let res = transpile_sql(sqlite_sql, SourceDialect::Sqlite).expect("sqlite transpile succeeds");
+    assert!(res.sql.contains("id BIGINT"));
+    assert!(res.sql.contains("name STRING"));
+    assert!(res.sql.contains("score DOUBLE"));
+    assert!(res.sql.contains("raw_bin VARBINARY"));
+    assert!(res.sql.contains("amt DECIMAL(38, 9)"));
+    assert!(res.sql.contains("ts DATETIME(6)"));
+    assert!(res.sql.contains("code VARCHAR(32)"));
+
+    assert!(res.sql.contains("COALESCE(name, 'anon')"));
+    assert!(res.sql.contains("IF(score > 0, 1, 0)"));
+    assert!(res.sql.contains("COALESCE(SUM(amt), 0)"));
+    assert!(res.sql.contains("RAND()"));
+    assert!(res.sql.contains("DATE_FORMAT(ts, '%Y-%m-%d')"));
+    assert!(res.sql.contains("UNIX_TIMESTAMP(ts)"));
+    assert!(res.sql.contains("NOW()"));
+    assert!(res.sql.contains("CURRENT_DATE()"));
+    assert!(res.sql.contains("JSON_EXTRACT_STRING(meta, '$.tier')"));
+    assert!(res.sql.contains("FORMAT('%s:%d', name, id)"));
+    assert!(res.sql.contains("CONCAT(name, '_', code)"));
     assert!(!res.notes.is_empty());
 
     assert_clean_doris_parse(&res.sql);

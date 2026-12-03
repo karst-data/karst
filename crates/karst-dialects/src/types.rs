@@ -243,6 +243,21 @@ pub fn map_type_to_doris(raw: &str, source: SourceDialect) -> Option<String> {
         }
     }
 
+    if source == SourceDialect::Sqlite {
+        if let Some(p) = upper
+            .strip_prefix("NVARCHAR(")
+            .and_then(|s| s.strip_suffix(')'))
+        {
+            return Some(format!("VARCHAR({})", p.trim()));
+        }
+        if let Some(p) = upper
+            .strip_prefix("CHARACTER(")
+            .and_then(|s| s.strip_suffix(')'))
+        {
+            return Some(format!("CHAR({})", p.trim()));
+        }
+    }
+
     if let Some(params) = upper
         .strip_prefix("NUMERIC(")
         .or_else(|| upper.strip_prefix("BIGNUMERIC("))
@@ -410,6 +425,15 @@ pub fn map_type_to_doris(raw: &str, source: SourceDialect) -> Option<String> {
             "TIMESTAMP" | "TIMESTAMP_NTZ" => Some("DATETIME(6)"),
             "BINARY" => Some("VARBINARY"),
             "VARIANT" => Some("JSON"),
+            _ => None,
+        },
+        SourceDialect::Sqlite => match upper.as_str() {
+            "INTEGER" => Some("BIGINT"),
+            "TEXT" | "CLOB" => Some("STRING"),
+            "REAL" => Some("DOUBLE"),
+            "BLOB" => Some("VARBINARY"),
+            "NUMERIC" => Some("DECIMAL(38, 9)"),
+            "DATETIME" | "TIMESTAMP" => Some("DATETIME(6)"),
             _ => None,
         },
         SourceDialect::Doris => None,
