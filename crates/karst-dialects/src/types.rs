@@ -209,6 +209,40 @@ pub fn map_type_to_doris(raw: &str, source: SourceDialect) -> Option<String> {
         }
     }
 
+    if source == SourceDialect::Oracle {
+        if let Some(inner) = upper
+            .strip_prefix("VARCHAR2(")
+            .or_else(|| upper.strip_prefix("NVARCHAR2("))
+            .and_then(|s| s.strip_suffix(')'))
+        {
+            let clean = inner
+                .trim()
+                .strip_suffix(" CHAR")
+                .or_else(|| inner.trim().strip_suffix(" BYTE"))
+                .unwrap_or(inner)
+                .trim();
+            return Some(format!("VARCHAR({clean})"));
+        }
+        if upper.starts_with("RAW(") && upper.ends_with(')') {
+            return Some("VARBINARY".to_string());
+        }
+        if let Some(params) = upper
+            .strip_prefix("NUMBER(")
+            .and_then(|s| s.strip_suffix(')'))
+        {
+            if !params.contains(',') {
+                let prec = params.trim().parse::<u32>().unwrap_or(38);
+                if prec <= 9 {
+                    return Some("INT".to_string());
+                }
+                if prec <= 18 {
+                    return Some("BIGINT".to_string());
+                }
+                return Some(format!("DECIMAL({prec}, 0)"));
+            }
+        }
+    }
+
     if let Some(params) = upper
         .strip_prefix("NUMERIC(")
         .or_else(|| upper.strip_prefix("BIGNUMERIC("))
@@ -351,6 +385,21 @@ pub fn map_type_to_doris(raw: &str, source: SourceDialect) -> Option<String> {
             "MONEY" | "SMALLMONEY" => Some("DECIMAL(19, 4)"),
             "REAL" => Some("FLOAT"),
             "IMAGE" | "BINARY" | "ROWVERSION" => Some("VARBINARY"),
+            _ => None,
+        },
+        SourceDialect::Oracle => match upper.as_str() {
+            "NUMBER" => Some("DECIMAL(38, 9)"),
+            "PLS_INTEGER" | "BINARY_INTEGER" => Some("INT"),
+            "BINARY_FLOAT" => Some("FLOAT"),
+            "BINARY_DOUBLE" => Some("DOUBLE"),
+            "VARCHAR2" | "NVARCHAR2" | "CLOB" | "NCLOB" | "LONG" | "ROWID" | "UROWID" => {
+                Some("STRING")
+            }
+            "BLOB" | "RAW" | "LONG RAW" | "BFILE" => Some("VARBINARY"),
+            "DATE"
+            | "TIMESTAMP"
+            | "TIMESTAMP WITH TIME ZONE"
+            | "TIMESTAMP WITH LOCAL TIME ZONE" => Some("DATETIME(6)"),
             _ => None,
         },
         SourceDialect::Doris => None,

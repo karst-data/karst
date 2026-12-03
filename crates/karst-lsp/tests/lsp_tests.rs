@@ -1018,3 +1018,105 @@ fn lsp_selection_range_expands_from_token_to_parens_cte_model_and_document() {
         "expected >= 4 nested selection ranges (token -> paren -> CTE/query -> doc), got {depth}"
     );
 }
+
+#[test]
+fn lsp_code_lens_annotates_models_macros_and_audits_with_reference_counts() {
+    let root = fs::canonicalize(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/lakehouse"),
+    )
+    .unwrap();
+    let root_uri = path_to_uri(&root);
+
+    let silver_path = root.join("models/silver_orders.sql");
+    let silver_uri = path_to_uri(&silver_path);
+    let silver_src = fs::read_to_string(&silver_path).unwrap();
+
+    let math_path = root.join("macros/math.sql");
+    let math_uri = path_to_uri(&math_path);
+    let math_src = fs::read_to_string(&math_path).unwrap();
+
+    let audit_path = root.join("audits/positive_revenue.sql");
+    let audit_uri = path_to_uri(&audit_path);
+    let audit_src = fs::read_to_string(&audit_path).unwrap();
+
+    let mut srv = LspServer::new();
+    let init_out = srv.handle_message(&format!(
+        r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"rootUri":"{root_uri}","capabilities":{{}}}}}}"#
+    ));
+    let init_json = parse_json(&init_out[0]).expect("parse initialize");
+    assert!(
+        init_json
+            .get("result")
+            .and_then(|r| r.get("capabilities"))
+            .and_then(|c| c.get("codeLensProvider"))
+            .is_some(),
+        "expected codeLensProvider capability: {init_json:?}"
+    );
+
+    for (u, s) in [
+        (&silver_uri, &silver_src),
+        (&math_uri, &math_src),
+        (&audit_uri, &audit_src),
+    ] {
+        srv.handle_message(&format!(
+            r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"{u}","languageId":"sql","version":1,"text":{}}}}}}}"#,
+            JsonValue::String(s.clone()).to_json_string()
+        ));
+    }
+
+    // 1. Model codeLens on `models/silver_orders.sql`
+    let model_out = srv.handle_message(&format!(
+        r#"{{"jsonrpc":"2.0","id":2,"method":"textDocument/codeLens","params":{{"textDocument":{{"uri":"{silver_uri}"}}}}}}"#
+    ));
+    let model_resp = parse_json(&model_out[0]).unwrap();
+    let model_lenses = model_resp
+        .get("result")
+        .and_then(JsonValue::as_array)
+        .expect("model codeLens array");
+    assert_eq!(model_lenses.len(), 1);
+    let model_title = model_lenses[0]
+        .get("command")
+        .and_then(|c| c.get("title"))
+        .and_then(JsonValue::as_str)
+        .expect("model lens title");
+    assert!(model_title.starts_with("Model ("), "got {model_title}");
+    assert!(model_title.contains("1 reference"), "got {model_title}");
+    assert!(model_title.contains("columns"), "got {model_title}");
+    assert!(model_lenses[0].get("range").is_some());
+
+    // 2. Macro codeLens on `macros/math.sql`
+    let macro_out = srv.handle_message(&format!(
+        r#"{{"jsonrpc":"2.0","id":3,"method":"textDocument/codeLens","params":{{"textDocument":{{"uri":"{math_uri}"}}}}}}"#
+    ));
+    let macro_resp = parse_json(&macro_out[0]).unwrap();
+    let macro_lenses = macro_resp
+        .get("result")
+        .and_then(JsonValue::as_array)
+        .expect("macro codeLens array");
+    assert_eq!(macro_lenses.len(), 1);
+    let macro_title = macro_lenses[0]
+        .get("command")
+        .and_then(|c| c.get("title"))
+        .and_then(JsonValue::as_str)
+        .expect("macro lens title");
+    assert!(macro_title.starts_with("Macro"), "got {macro_title}");
+    assert!(macro_title.contains("1 reference"), "got {macro_title}");
+
+    // 3. Audit codeLens on `audits/positive_revenue.sql`
+    let audit_out = srv.handle_message(&format!(
+        r#"{{"jsonrpc":"2.0","id":4,"method":"textDocument/codeLens","params":{{"textDocument":{{"uri":"{audit_uri}"}}}}}}"#
+    ));
+    let audit_resp = parse_json(&audit_out[0]).unwrap();
+    let audit_lenses = audit_resp
+        .get("result")
+        .and_then(JsonValue::as_array)
+        .expect("audit codeLens array");
+    assert_eq!(audit_lenses.len(), 1);
+    let audit_title = audit_lenses[0]
+        .get("command")
+        .and_then(|c| c.get("title"))
+        .and_then(JsonValue::as_str)
+        .expect("audit lens title");
+    assert!(audit_title.starts_with("Audit"), "got {audit_title}");
+    assert!(audit_title.contains("reference"), "got {audit_title}");
+}

@@ -8,6 +8,7 @@ use crate::clickhouse::ClickHousePass;
 use crate::dialect::{RewriteNote, RewritePass, SourceDialect, TranspileResult};
 use crate::duckdb::DuckDbPass;
 use crate::mysql::MySqlPass;
+use crate::oracle::OraclePass;
 use crate::postgres::PostgresPass;
 use crate::redshift::RedshiftPass;
 use crate::snowflake::SnowflakePass;
@@ -65,6 +66,10 @@ impl TranspilePipeline {
             }
             SourceDialect::TSql => {
                 passes.push(Box::new(TSqlPass));
+                passes.push(Box::new(TypeMappingPass { source }));
+            }
+            SourceDialect::Oracle => {
+                passes.push(Box::new(OraclePass));
                 passes.push(Box::new(TypeMappingPass { source }));
             }
         }

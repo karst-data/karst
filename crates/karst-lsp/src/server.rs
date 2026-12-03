@@ -7,10 +7,10 @@ use std::path::PathBuf;
 use karst_catalog_gravitino::{parse_json, JsonValue};
 
 use crate::analysis::{
-    code_actions, complete_at, compute_diagnostics, document_highlights, document_symbols,
-    find_references, folding_ranges, format_document, goto_definition, hover_at, inlay_hints,
-    prepare_rename, rename_symbol, selection_ranges, semantic_tokens_full, signature_help,
-    workspace_symbols, SEMANTIC_TOKEN_TYPES,
+    code_actions, code_lenses, complete_at, compute_diagnostics, document_highlights,
+    document_symbols, find_references, folding_ranges, format_document, goto_definition, hover_at,
+    inlay_hints, prepare_rename, rename_symbol, selection_ranges, semantic_tokens_full,
+    signature_help, workspace_symbols, SEMANTIC_TOKEN_TYPES,
 };
 use crate::protocol::{
     json_arr, json_bool, json_int, json_obj, json_str, jsonrpc_error, jsonrpc_notification,
@@ -94,6 +94,10 @@ impl LspServer {
                     ("inlayHintProvider", json_bool(true)),
                     ("documentHighlightProvider", json_bool(true)),
                     ("selectionRangeProvider", json_bool(true)),
+                    (
+                        "codeLensProvider",
+                        json_obj(vec![("resolveProvider", json_bool(false))]),
+                    ),
                     (
                         "semanticTokensProvider",
                         json_obj(vec![
@@ -579,6 +583,22 @@ impl LspServer {
                     .map(|src| selection_ranges(src, &positions))
                     .unwrap_or_default();
                 vec![jsonrpc_response(req_id, json_arr(ranges))]
+            }
+            "textDocument/codeLens" => {
+                let Some(req_id) = id else {
+                    return Vec::new();
+                };
+                let uri = params
+                    .and_then(|p| p.get("textDocument"))
+                    .and_then(|td| td.get("uri"))
+                    .and_then(JsonValue::as_str);
+                let lenses = uri
+                    .and_then(|u| self.open_docs.get(u).map(|src| (u, src)))
+                    .map(|(u, src)| {
+                        code_lenses(u, src, self.workspace_root.as_deref(), &self.open_docs)
+                    })
+                    .unwrap_or_default();
+                vec![jsonrpc_response(req_id, json_arr(lenses))]
             }
             other => id.map_or_else(Vec::new, |req_id| {
                 vec![jsonrpc_error(

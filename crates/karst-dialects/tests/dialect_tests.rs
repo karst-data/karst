@@ -401,6 +401,10 @@ fn all_dialects_transpile_output_formats_idempotently() {
             SourceDialect::TSql,
             "SELECT ISNULL(a, 0), IIF(ok, 1, 0), DATETRUNC(day, ts) FROM t;",
         ),
+        (
+            SourceDialect::Oracle,
+            "SELECT NVL(a, 0), DECODE(s, 1, 'a', 'b'), TRUNC(ts, 'DAY') FROM t;",
+        ),
     ];
 
     for (dialect, sql) in cases {
@@ -587,6 +591,80 @@ FROM tsql_events;
     assert!(res.sql.contains("DATE_TRUNC(ts, 'day')"));
     assert!(res.sql.contains("JSON_EXTRACT_STRING(meta, '$.tier')"));
     assert!(res.sql.contains("UUID()"));
+    assert!(!res.notes.is_empty());
+
+    assert_clean_doris_parse(&res.sql);
+}
+
+#[test]
+fn oracle_to_doris_rewrites_and_round_trips() {
+    assert_eq!(SourceDialect::parse("oracle"), Ok(SourceDialect::Oracle));
+    assert_eq!(SourceDialect::parse("ora"), Ok(SourceDialect::Oracle));
+    assert_eq!(SourceDialect::parse("plsql"), Ok(SourceDialect::Oracle));
+
+    let ora_sql = r#"
+CREATE TABLE ora_events (
+  small_num NUMBER(9) NOT NULL,
+  big_num NUMBER(18) NOT NULL,
+  amount NUMBER(12, 2) NULL,
+  unbounded_num NUMBER NULL,
+  label VARCHAR2(64 CHAR) NOT NULL,
+  alt_label NVARCHAR2(32 BYTE) NULL,
+  notes CLOB NULL,
+  raw_id RAW(16) NOT NULL,
+  score BINARY_DOUBLE NULL,
+  created_at DATE NOT NULL
+);
+
+SELECT
+  NVL(a, 0) AS nvl_a,
+  NVL2(b, 'yes', 'no') AS nvl2_b,
+  DECODE(status, 1, 'open', 2, 'closed', 'other') AS status_lbl,
+  SYSDATE() AS sys_dt,
+  SYSTIMESTAMP() AS sys_ts,
+  SYS_GUID() AS guid,
+  TO_CHAR(ts, '%Y-%m-%d') AS fmt_ts,
+  TO_CHAR(n) AS str_n,
+  TO_NUMBER(s) AS num_s,
+  TO_DATE(d, '%Y-%m-%d') AS parsed_dt,
+  LISTAGG(tag, ',') AS all_tags,
+  ADD_MONTHS(ts, 3) AS plus_3m,
+  TRUNC(ts, 'DAY') AS day_bucket,
+  TRUNC(val, 2) AS num_trunc,
+  first_name || ' ' || last_name AS full_name
+FROM dual
+WHERE REGEXP_LIKE(code, '^[A-Z]+$');
+"#;
+
+    let res = transpile_sql(ora_sql, SourceDialect::Oracle).expect("oracle transpile succeeds");
+    assert!(res.sql.contains("small_num INT"));
+    assert!(res.sql.contains("big_num BIGINT"));
+    assert!(res.sql.contains("amount DECIMAL(12, 2)"));
+    assert!(res.sql.contains("unbounded_num DECIMAL(38, 9)"));
+    assert!(res.sql.contains("label VARCHAR(64)"));
+    assert!(res.sql.contains("alt_label VARCHAR(32)"));
+    assert!(res.sql.contains("notes STRING"));
+    assert!(res.sql.contains("raw_id VARBINARY"));
+    assert!(res.sql.contains("score DOUBLE"));
+    assert!(res.sql.contains("created_at DATETIME(6)"));
+
+    assert!(res.sql.contains("COALESCE(a, 0)"));
+    assert!(res.sql.contains("IF(b IS NOT NULL, 'yes', 'no')"));
+    assert!(res.sql.contains(
+        "CASE WHEN status <=> 1 THEN 'open' WHEN status <=> 2 THEN 'closed' ELSE 'other' END"
+    ));
+    assert!(res.sql.contains("NOW()"));
+    assert!(res.sql.contains("UUID()"));
+    assert!(res.sql.contains("DATE_FORMAT(ts, '%Y-%m-%d')"));
+    assert!(res.sql.contains("CAST(n AS STRING)"));
+    assert!(res.sql.contains("CAST(s AS DOUBLE)"));
+    assert!(res.sql.contains("STR_TO_DATE(d, '%Y-%m-%d')"));
+    assert!(res.sql.contains("GROUP_CONCAT(tag, ',')"));
+    assert!(res.sql.contains("DATE_ADD(ts, INTERVAL 3 MONTH)"));
+    assert!(res.sql.contains("DATE_TRUNC(ts, 'day')"));
+    assert!(res.sql.contains("TRUNC(val, 2)"));
+    assert!(res.sql.contains("CONCAT(first_name, ' ', last_name)"));
+    assert!(res.sql.contains("code REGEXP '^[A-Z]+$'"));
     assert!(!res.notes.is_empty());
 
     assert_clean_doris_parse(&res.sql);

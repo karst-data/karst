@@ -10,7 +10,9 @@ use karst_core::{
     LoadedProject, MacroContext, ProjectLineage,
 };
 use karst_semantics::{extract_file_dependencies, CanonicalTableRef};
-use karst_syntax::ast::{FileItem, MacroDef, ModelKind, Query, SelectItem, SetExpr, Statement};
+use karst_syntax::ast::{
+    Expr, FileItem, MacroDef, ModelKind, Query, SelectItem, SetExpr, Statement,
+};
 use karst_syntax::lexer::tokenize;
 use karst_syntax::token::{Keyword, TokenKind, TriviaKind, TriviaStore};
 use karst_syntax::{format_file, format_sql, parse_file, Severity, Span};
@@ -2023,6 +2025,167 @@ pub fn selection_ranges(source: &str, positions: &[(u32, u32)]) -> Vec<JsonValue
     }
 
     results
+}
+
+fn pluralize(count: usize, singular: &str, plural: &str) -> String {
+    if count == 1 {
+        format!("1 {singular}")
+    } else {
+        format!("{count} {plural}")
+    }
+}
+
+fn audit_expr_matches(expr: &Expr, audit_name: &str) -> bool {
+    match expr {
+        Expr::Function { name, .. } => name
+            .parts
+            .last()
+            .is_some_and(|p| p.value.eq_ignore_ascii_case(audit_name)),
+        Expr::Ident(id) => id.value.eq_ignore_ascii_case(audit_name),
+        Expr::CompoundIdent(parts) => parts
+            .last()
+            .is_some_and(|p| p.value.eq_ignore_ascii_case(audit_name)),
+        _ => false,
+    }
+}
+
+/// Compute `textDocument/codeLens` annotations above `MODEL`, `MACRO`, and `AUDIT` declarations.
+#[must_use]
+pub fn code_lenses(
+    uri: &str,
+    source: &str,
+    workspace_root: Option<&Path>,
+    open_docs: &BTreeMap<String, String>,
+) -> Vec<JsonValue> {
+    let parsed = parse_file(source);
+    let has_decl = parsed.value.iter().any(|item| {
+        matches!(
+            item,
+            FileItem::Model(_) | FileItem::Macro(_) | FileItem::Audit(_)
+        )
+    });
+    if !has_decl {
+        return Vec::new();
+    }
+
+    let files = collect_workspace_sql_files(uri, source, workspace_root, open_docs);
+    let parsed_files: Vec<(&str, &str, Vec<FileItem>)> = files
+        .iter()
+        .map(|(u, s)| (u.as_str(), s.as_str(), parse_file(s).value))
+        .collect();
+
+    let project = resolve_project_root(uri, workspace_root)
+        .and_then(|root| load_project_with_overrides(&root, open_docs));
+    let lineage = project
+        .as_ref()
+        .and_then(|p| compute_lineage_for_project(p, &p.config.default_env));
+    let (def_ml, def_cat, def_sch) = project.as_ref().map_or((None, None, None), |p| {
+        (
+            p.config.default_metalake.as_deref(),
+            p.config.default_catalog.as_deref(),
+            p.config.default_schema.as_deref(),
+        )
+    });
+
+    let mut out = Vec::new();
+    for item in &parsed.value {
+        match item {
+            FileItem::Model(m) => {
+                let kind_lbl = model_kind_label(&m.header.kind);
+                let canon = CanonicalTableRef::resolve(&m.header.name, def_ml, def_cat, def_sch);
+
+                let ref_count = canon.as_ref().map_or(0, |target_cn| {
+                    let mut count = 0usize;
+                    for (_, _, fitems) in &parsed_files {
+                        for dep in extract_file_dependencies(fitems) {
+                            if dep.span != m.header.name.span
+                                && CanonicalTableRef::resolve(&dep, def_ml, def_cat, def_sch)
+                                    .as_ref()
+                                    == Some(target_cn)
+                            {
+                                count += 1;
+                            }
+                        }
+                    }
+                    count
+                });
+
+                let col_count = canon
+                    .as_ref()
+                    .and_then(|cn| lineage.as_ref().and_then(|l| l.models.get(cn)))
+                    .map(|ml| ml.columns.len());
+
+                let mut title = format!(
+                    "Model ({kind_lbl}) • {}",
+                    pluralize(ref_count, "reference", "references")
+                );
+                if let Some(cols) = col_count {
+                    title.push_str(&format!(" • {}", pluralize(cols, "column", "columns")));
+                }
+
+                out.push(json_obj(vec![
+                    ("range", span_to_lsp_range(source, m.header.name.span)),
+                    (
+                        "command",
+                        json_obj(vec![("title", json_str(title)), ("command", json_str(""))]),
+                    ),
+                ]));
+            }
+            FileItem::Macro(mac) => {
+                let mut ref_count = 0usize;
+                for file_src in files.values() {
+                    for tok in tokenize(file_src).tokens {
+                        if let TokenKind::MacroIdent(name) = tok.kind {
+                            if name.eq_ignore_ascii_case(&mac.name.value) {
+                                ref_count += 1;
+                            }
+                        }
+                    }
+                }
+                let title = format!(
+                    "Macro • {}",
+                    pluralize(ref_count, "reference", "references")
+                );
+                out.push(json_obj(vec![
+                    ("range", span_to_lsp_range(source, mac.name.span)),
+                    (
+                        "command",
+                        json_obj(vec![("title", json_str(title)), ("command", json_str(""))]),
+                    ),
+                ]));
+            }
+            FileItem::Audit(aud) => {
+                let mut ref_count = 0usize;
+                for (_, _, fitems) in &parsed_files {
+                    for fitem in fitems {
+                        if let FileItem::Model(m) = fitem {
+                            if m.header
+                                .audits
+                                .iter()
+                                .any(|e| audit_expr_matches(e, &aud.name.value))
+                            {
+                                ref_count += 1;
+                            }
+                        }
+                    }
+                }
+                let title = format!(
+                    "Audit • {}",
+                    pluralize(ref_count, "reference", "references")
+                );
+                out.push(json_obj(vec![
+                    ("range", span_to_lsp_range(source, aud.name.span)),
+                    (
+                        "command",
+                        json_obj(vec![("title", json_str(title)), ("command", json_str(""))]),
+                    ),
+                ]));
+            }
+            FileItem::Statement(_) | FileItem::Error(_) => {}
+        }
+    }
+
+    out
 }
 
 fn hover_markdown(md: &str) -> JsonValue {

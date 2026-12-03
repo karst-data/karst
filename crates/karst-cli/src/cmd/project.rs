@@ -9,10 +9,12 @@ use karst_core::{
     build_dag, build_dry_run_plan, build_dry_run_plan_with_options, build_project_lineage,
     expand_query, expand_query_with_plugins, load_project, trace_column_lineage,
     trace_downstream_column_lineage, validate_bound_output_types, validate_project,
-    ExternalMacroEvaluator, LineageHop, MacroContext, PlanOptions, PlannedModel,
+    ExternalMacroEvaluator, LineageHop, MacroContext, PlanOptions, PlanStep, PlannedModel,
 };
+use karst_exec::{compile_audit_sql, load_project_tests, render_model_test_sql};
 use karst_semantics::{CanonicalTableRef, CatalogProvider};
 use karst_syntax::ast::{ModelKind, StorageSpec};
+use karst_syntax::{format_sql, Severity};
 
 use crate::common::*;
 
@@ -1455,5 +1457,369 @@ pub(crate) fn cmd_inspect(project_dir: &Path, flags: &[String]) {
                 println!("  Expanded SQL:\n{sql}");
             }
         }
+    }
+}
+
+fn check_stage_json(ok: bool, count: usize, errs: &[String], skipped: Option<bool>) -> JsonValue {
+    let mut obj = BTreeMap::new();
+    obj.insert("ok".to_string(), JsonValue::Bool(ok));
+    obj.insert(
+        "count".to_string(),
+        JsonValue::Int(i64::try_from(count).unwrap_or(i64::MAX)),
+    );
+    if let Some(sk) = skipped {
+        obj.insert("skipped".to_string(), JsonValue::Bool(sk));
+    }
+    obj.insert(
+        "errors".to_string(),
+        JsonValue::Array(errs.iter().cloned().map(JsonValue::String).collect()),
+    );
+    JsonValue::Object(obj)
+}
+
+#[allow(clippy::too_many_lines)]
+pub(crate) fn cmd_ci_check(root: &Path, flags: &[String]) {
+    let mut env_override: Option<String> = None;
+    let mut plugin_paths: Vec<String> = Vec::new();
+    let mut check_fmt = false;
+    let mut json_output = false;
+
+    let mut i = 0;
+    while i < flags.len() {
+        match flags[i].as_str() {
+            "--env" => {
+                if let Some(v) = flags.get(i + 1) {
+                    env_override = Some(v.clone());
+                    i += 2;
+                } else {
+                    eprintln!("error: `--env` requires a value");
+                    process::exit(2);
+                }
+            }
+            "--plugin" => {
+                if let Some(v) = flags.get(i + 1) {
+                    plugin_paths.push(v.clone());
+                    i += 2;
+                } else {
+                    eprintln!("error: `--plugin` requires a file path");
+                    process::exit(2);
+                }
+            }
+            "--check-fmt" => {
+                check_fmt = true;
+                i += 1;
+            }
+            "--json" => {
+                json_output = true;
+                i += 1;
+            }
+            other => {
+                eprintln!("error: unknown flag `{other}`");
+                process::exit(2);
+            }
+        }
+    }
+
+    let mut val_errors: Vec<String> = Vec::new();
+    let mut test_errors: Vec<String> = Vec::new();
+    let mut audit_errors: Vec<String> = Vec::new();
+    let mut fmt_errors: Vec<String> = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
+
+    let mut project = match load_project(root) {
+        Ok(p) => p,
+        Err(errs) => {
+            let proj_label = root
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("project");
+            let env_label = env_override.as_deref().unwrap_or("dev");
+            val_errors.extend(errs);
+            if json_output {
+                let mut checks = BTreeMap::new();
+                checks.insert(
+                    "validate".to_string(),
+                    check_stage_json(false, 0, &val_errors, None),
+                );
+                checks.insert(
+                    "test_render".to_string(),
+                    check_stage_json(false, 0, &[], None),
+                );
+                checks.insert(
+                    "audit_render".to_string(),
+                    check_stage_json(false, 0, &[], None),
+                );
+                checks.insert(
+                    "fmt".to_string(),
+                    check_stage_json(!check_fmt, 0, &[], Some(!check_fmt)),
+                );
+                let mut root_obj = BTreeMap::new();
+                root_obj.insert(
+                    "project".to_string(),
+                    JsonValue::String(proj_label.to_string()),
+                );
+                root_obj.insert("env".to_string(), JsonValue::String(env_label.to_string()));
+                root_obj.insert("passed".to_string(), JsonValue::Bool(false));
+                root_obj.insert("checks".to_string(), JsonValue::Object(checks));
+                root_obj.insert("warnings".to_string(), JsonValue::Array(Vec::new()));
+                root_obj.insert(
+                    "errors".to_string(),
+                    JsonValue::Array(val_errors.iter().cloned().map(JsonValue::String).collect()),
+                );
+                println!("{}", JsonValue::Object(root_obj).to_json_string());
+            } else {
+                println!("CI Check FAILED: project `{proj_label}` (env={env_label})");
+                println!("  [FAIL] validate (failed to load project)");
+                for e in &val_errors {
+                    eprintln!("  error: {e}");
+                }
+            }
+            process::exit(1);
+        }
+    };
+
+    let env_name = env_override.unwrap_or_else(|| project.config.default_env.clone());
+    let plugin_set = load_plugin_set(&plugin_paths, &mut project, &env_name);
+    let plugin_eval = plugin_set
+        .as_ref()
+        .map(|s| s as &dyn ExternalMacroEvaluator);
+
+    // 1. Validate project (DAG, macro expansion, lineage, types, model rules, optional plugins)
+    let models_count = project.models.len();
+    match build_dag(&project) {
+        Ok(dag) => {
+            let mut expanded_queries = BTreeMap::new();
+            for m in &project.models {
+                if let Some(q) = &m.def.query {
+                    let ctx =
+                        MacroContext::default_for_env(&env_name, &m.canonical_name.display_fqn());
+                    match expand_query_with_plugins(q, &project.macros, &ctx, plugin_eval) {
+                        Ok((eq, _, _)) => {
+                            expanded_queries.insert(m.canonical_name.clone(), eq);
+                        }
+                        Err(errs) => val_errors.extend(errs),
+                    }
+                }
+            }
+            let lineage = build_project_lineage(&project, &dag, &expanded_queries);
+            for (model_ref, mod_lin) in &lineage.models {
+                for w in &mod_lin.warnings {
+                    warnings.push(format!("{}: {w}", model_ref.display_fqn()));
+                }
+            }
+            val_errors.extend(validate_bound_output_types(&project, &lineage));
+        }
+        Err(errs) => val_errors.extend(errs),
+    }
+    val_errors.extend(validate_project(&project));
+
+    // Build plan once for plugin linting + audit SQL compilation
+    let plan_ctx = MacroContext::default_for_env(&env_name, "");
+    let compiled_plan = build_dry_run_plan_with_options(
+        &project,
+        &env_name,
+        &plan_ctx,
+        plugin_eval,
+        &PlanOptions::default(),
+    );
+    if let Some(ref set) = plugin_set {
+        match &compiled_plan {
+            Ok(plan) => match set.lint_all(plan) {
+                Ok(diags) => {
+                    for d in diags {
+                        let sev = d.severity.to_ascii_uppercase();
+                        let model = d
+                            .model
+                            .as_deref()
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("<plan>");
+                        let msg = format!("[plugin:{sev}] {model}: {}", d.message);
+                        if sev == "ERROR" {
+                            val_errors.push(msg);
+                        } else {
+                            warnings.push(msg);
+                        }
+                    }
+                }
+                Err(e) => val_errors.push(format!("plugin lint error: {e}")),
+            },
+            Err(errs) => val_errors.extend(errs.iter().cloned()),
+        }
+    }
+
+    // 2. Render unit tests
+    let mut tests_count = 0usize;
+    match load_project_tests(root) {
+        Ok(specs) => {
+            tests_count = specs.len();
+            for spec in &specs {
+                if let Err(e) = render_model_test_sql(&project, spec) {
+                    test_errors.push(format!("test `{}` ({}): {e}", spec.name, spec.model));
+                }
+            }
+        }
+        Err(errs) => test_errors.extend(errs),
+    }
+
+    // 3. Compile audit SQL checks
+    let mut audits_count = 0usize;
+    match &compiled_plan {
+        Ok(plan) => {
+            let target_by_model: BTreeMap<&str, &str> = plan
+                .models
+                .iter()
+                .filter_map(|pm| {
+                    pm.physical_targets
+                        .first()
+                        .map(|pt| (pm.name.as_str(), pt.table_fqn.as_str()))
+                })
+                .collect();
+            for step in &plan.steps {
+                if let PlanStep::RunAudit {
+                    model, audit_expr, ..
+                } = step
+                {
+                    audits_count += 1;
+                    let target_table = target_by_model
+                        .get(model.as_str())
+                        .copied()
+                        .unwrap_or(model.as_str());
+                    if let Err(e) = compile_audit_sql(target_table, audit_expr, &project.audits) {
+                        audit_errors.push(format!("audit `{model}` ({audit_expr}): {e}"));
+                    }
+                }
+            }
+        }
+        Err(errs) => audit_errors.extend(errs.iter().cloned()),
+    }
+
+    // 4. Optional formatting check across models/macros/audits
+    let mut fmt_count = 0usize;
+    if check_fmt {
+        let mut files = Vec::new();
+        for rel in [
+            &project.config.models_dir,
+            &project.config.macros_dir,
+            &project.config.audits_dir,
+        ] {
+            let dir = root.join(rel);
+            if dir.exists() {
+                collect_sql_files_recursive(&dir, &mut files);
+            }
+        }
+        files.sort();
+        files.dedup();
+        fmt_count = files.len();
+        for file in &files {
+            let rel_disp = file
+                .strip_prefix(root)
+                .unwrap_or(file)
+                .display()
+                .to_string();
+            match fs::read_to_string(file) {
+                Ok(src) => {
+                    let formatted = format_sql(&src);
+                    if formatted
+                        .diagnostics
+                        .iter()
+                        .any(|d| d.severity == Severity::Error)
+                    {
+                        fmt_errors.push(format!("{rel_disp}: parse error during format check"));
+                    } else if formatted.value != src {
+                        fmt_errors.push(format!("{rel_disp}: needs formatting"));
+                    }
+                }
+                Err(e) => fmt_errors.push(format!("{rel_disp}: {e}")),
+            }
+        }
+    }
+
+    let mut all_errors = Vec::new();
+    all_errors.extend(val_errors.iter().cloned());
+    all_errors.extend(test_errors.iter().cloned());
+    all_errors.extend(audit_errors.iter().cloned());
+    all_errors.extend(fmt_errors.iter().cloned());
+    let passed = all_errors.is_empty();
+
+    if json_output {
+        let mut checks = BTreeMap::new();
+        checks.insert(
+            "validate".to_string(),
+            check_stage_json(val_errors.is_empty(), models_count, &val_errors, None),
+        );
+        checks.insert(
+            "test_render".to_string(),
+            check_stage_json(test_errors.is_empty(), tests_count, &test_errors, None),
+        );
+        checks.insert(
+            "audit_render".to_string(),
+            check_stage_json(audit_errors.is_empty(), audits_count, &audit_errors, None),
+        );
+        checks.insert(
+            "fmt".to_string(),
+            check_stage_json(
+                !check_fmt || fmt_errors.is_empty(),
+                fmt_count,
+                &fmt_errors,
+                Some(!check_fmt),
+            ),
+        );
+
+        let mut root_obj = BTreeMap::new();
+        root_obj.insert(
+            "project".to_string(),
+            JsonValue::String(project.config.project_name),
+        );
+        root_obj.insert("env".to_string(), JsonValue::String(env_name));
+        root_obj.insert("passed".to_string(), JsonValue::Bool(passed));
+        root_obj.insert("checks".to_string(), JsonValue::Object(checks));
+        root_obj.insert(
+            "warnings".to_string(),
+            JsonValue::Array(warnings.iter().cloned().map(JsonValue::String).collect()),
+        );
+        root_obj.insert(
+            "errors".to_string(),
+            JsonValue::Array(all_errors.iter().cloned().map(JsonValue::String).collect()),
+        );
+        println!("{}", JsonValue::Object(root_obj).to_json_string());
+    } else {
+        let status_word = if passed { "PASSED" } else { "FAILED" };
+        println!(
+            "CI Check {status_word}: project `{}` (env={env_name}, warnings={}, errors={})",
+            project.config.project_name,
+            warnings.len(),
+            all_errors.len(),
+        );
+        let mark = |ok: bool| if ok { "PASS" } else { "FAIL" };
+        println!(
+            "  [{}] validate ({models_count} model(s))",
+            mark(val_errors.is_empty())
+        );
+        println!(
+            "  [{}] test_render ({tests_count} test(s))",
+            mark(test_errors.is_empty())
+        );
+        println!(
+            "  [{}] audit_render ({audits_count} audit(s))",
+            mark(audit_errors.is_empty())
+        );
+        if check_fmt {
+            println!(
+                "  [{}] fmt ({fmt_count} file(s))",
+                mark(fmt_errors.is_empty())
+            );
+        } else {
+            println!("  [SKIP] fmt (pass --check-fmt to enable)");
+        }
+        for w in &warnings {
+            println!("  warning: {w}");
+        }
+        for e in &all_errors {
+            eprintln!("  error: {e}");
+        }
+    }
+
+    if !passed {
+        process::exit(1);
     }
 }
