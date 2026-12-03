@@ -12,7 +12,7 @@ use karst_core::{
 use karst_semantics::{extract_file_dependencies, CanonicalTableRef};
 use karst_syntax::ast::{FileItem, MacroDef, ModelKind, Query, SelectItem, SetExpr, Statement};
 use karst_syntax::lexer::tokenize;
-use karst_syntax::token::{TokenKind, TriviaKind, TriviaStore};
+use karst_syntax::token::{Keyword, TokenKind, TriviaKind, TriviaStore};
 use karst_syntax::{format_file, format_sql, parse_file, Severity, Span};
 
 use crate::protocol::{
@@ -1752,6 +1752,89 @@ pub fn inlay_hints(
         }
     }
 
+    out
+}
+
+fn token_ident_name(kind: &TokenKind) -> Option<&str> {
+    match kind {
+        TokenKind::Ident(s) => Some(s.as_str()),
+        TokenKind::QuotedIdent { value, .. } => Some(value.as_str()),
+        _ => None,
+    }
+}
+
+/// Highlight all occurrences of the symbol (macro or identifier/CTE) under the cursor.
+#[must_use]
+pub fn document_highlights(source: &str, line: u32, character: u32) -> Vec<JsonValue> {
+    let lex = tokenize(source);
+    let tokens = &lex.tokens;
+    let offset = lsp_pos_to_offset(source, line, character) as u32;
+
+    let cur_idx = tokens
+        .iter()
+        .position(|t| t.span.start <= offset && offset < t.span.end)
+        .or_else(|| {
+            tokens
+                .iter()
+                .position(|t| t.span.end == offset && t.span.start < t.span.end)
+        });
+    let Some(cur_idx) = cur_idx else {
+        return Vec::new();
+    };
+
+    let (is_macro, target): (bool, String) = match &tokens[cur_idx].kind {
+        TokenKind::MacroIdent(name) => (true, name.clone()),
+        kind => {
+            let Some(name) = token_ident_name(kind) else {
+                return Vec::new();
+            };
+            let after_macro_kw = cur_idx > 0
+                && matches!(tokens[cur_idx - 1].kind, TokenKind::Keyword(Keyword::Macro));
+            (after_macro_kw, name.to_string())
+        }
+    };
+
+    let mut out = Vec::new();
+    for (idx, tok) in tokens.iter().enumerate() {
+        let is_macro_kw =
+            idx > 0 && matches!(tokens[idx - 1].kind, TokenKind::Keyword(Keyword::Macro));
+        if is_macro {
+            let kind = match &tok.kind {
+                TokenKind::MacroIdent(n) if n.eq_ignore_ascii_case(&target) => Some(2),
+                k if is_macro_kw
+                    && token_ident_name(k).is_some_and(|n| n.eq_ignore_ascii_case(&target)) =>
+                {
+                    Some(3)
+                }
+                _ => None,
+            };
+            if let Some(k) = kind {
+                out.push(json_obj(vec![
+                    ("range", span_to_lsp_range(source, tok.span)),
+                    ("kind", json_int(k)),
+                ]));
+            }
+        } else if !is_macro_kw {
+            if let Some(name) = token_ident_name(&tok.kind) {
+                if name.eq_ignore_ascii_case(&target) {
+                    let after_as =
+                        idx > 0 && matches!(tokens[idx - 1].kind, TokenKind::Keyword(Keyword::As));
+                    let cte_def = matches!(
+                        tokens.get(idx + 1).map(|t| &t.kind),
+                        Some(TokenKind::Keyword(Keyword::As))
+                    ) && matches!(
+                        tokens.get(idx + 2).map(|t| &t.kind),
+                        Some(TokenKind::LParen)
+                    );
+                    let kind = if after_as || cte_def { 3 } else { 2 };
+                    out.push(json_obj(vec![
+                        ("range", span_to_lsp_range(source, tok.span)),
+                        ("kind", json_int(kind)),
+                    ]));
+                }
+            }
+        }
+    }
     out
 }
 

@@ -393,6 +393,10 @@ fn all_dialects_transpile_output_formats_idempotently() {
             SourceDialect::MySql,
             "SELECT IFNULL(a, 0), JSON_UNQUOTE(JSON_EXTRACT(meta, '$.k')), LCASE(name) FROM t;",
         ),
+        (
+            SourceDialect::Redshift,
+            "SELECT NVL(a, 'x'), GETDATE(), JSON_EXTRACT_PATH_TEXT(meta, 'plan') FROM t;",
+        ),
     ];
 
     for (dialect, sql) in cases {
@@ -455,6 +459,67 @@ WHERE REGEXP_LIKE(path, '^/api');
     assert!(res.sql.contains("CURRENT_DATE()"));
     assert!(res.sql.contains("NOW()"));
     assert!(res.sql.contains("path REGEXP '^/api'"));
+    assert!(!res.notes.is_empty());
+
+    assert_clean_doris_parse(&res.sql);
+}
+
+#[test]
+fn redshift_to_doris_rewrites_and_round_trips() {
+    assert_eq!(
+        SourceDialect::parse("redshift"),
+        Ok(SourceDialect::Redshift)
+    );
+    assert_eq!(SourceDialect::parse("rs"), Ok(SourceDialect::Redshift));
+
+    let rs_sql = r#"
+CREATE TABLE rs_events (
+  meta SUPER NULL,
+  notes VARCHAR(MAX) NULL,
+  small_id INT2 NOT NULL,
+  big_id INT8 NOT NULL,
+  ts TIMESTAMPTZ NOT NULL,
+  raw VARBYTE NULL
+);
+
+SELECT
+  NVL(region, 'US') AS rgn,
+  NVL2(deleted_at, 'deleted', 'active') AS state,
+  GETDATE() AS now_ts,
+  LEN(path) AS path_len,
+  CHARINDEX('/v1', path) AS pos,
+  LISTAGG(tag, ',') AS all_tags,
+  DATE_TRUNC('day', ts) AS dt,
+  DATEADD(day, 7, ts) AS next_week,
+  DATEDIFF(day, start_dt, end_dt) AS diff_days,
+  DATEDIFF(hour, start_dt, end_dt) AS diff_hours,
+  JSON_EXTRACT_PATH_TEXT(meta, 'user', 'tier') AS tier,
+  first_name || last_name AS full_name
+FROM rs_events;
+"#;
+
+    let res = transpile_sql(rs_sql, SourceDialect::Redshift).expect("redshift transpile succeeds");
+    assert!(res.sql.contains("meta JSON"));
+    assert!(res.sql.contains("notes STRING"));
+    assert!(res.sql.contains("small_id SMALLINT"));
+    assert!(res.sql.contains("big_id BIGINT"));
+    assert!(res.sql.contains("ts DATETIME(6)"));
+    assert!(res.sql.contains("raw VARBINARY"));
+
+    assert!(res.sql.contains("COALESCE(region, 'US')"));
+    assert!(res
+        .sql
+        .contains("IF(deleted_at IS NOT NULL, 'deleted', 'active')"));
+    assert!(res.sql.contains("NOW()"));
+    assert!(res.sql.contains("LENGTH(path)"));
+    assert!(res.sql.contains("LOCATE('/v1', path)"));
+    assert!(res.sql.contains("GROUP_CONCAT(tag, ',')"));
+    assert!(res.sql.contains("DATE_TRUNC(ts, 'day')"));
+    assert!(res.sql.contains("DATE_ADD(ts, INTERVAL 7 DAY)"));
+    assert!(res.sql.contains("DATEDIFF(end_dt, start_dt)"));
+    assert!(res.sql.contains("TIMESTAMPDIFF(HOUR, start_dt, end_dt)"));
+    assert!(res.sql.contains("JSON_EXTRACT_STRING(meta, '$.user.tier')"));
+    assert!(res.sql.contains("CONCAT(first_name, last_name)"));
     assert!(!res.notes.is_empty());
 
     assert_clean_doris_parse(&res.sql);

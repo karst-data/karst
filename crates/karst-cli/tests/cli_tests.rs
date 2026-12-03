@@ -2408,3 +2408,158 @@ fn cli_mysql_transpile_and_lsp_folding_inlay_hints() {
         parse_json(&raw).unwrap_or_else(|e| panic!("invalid JSON in {rel}: {e}"));
     }
 }
+
+#[test]
+fn cli_redshift_transpile_explain_and_lsp_document_highlight() {
+    let dir = TempDir::new("phase4t");
+    let rs_file = dir.path().join("redshift.sql");
+    fs::write(
+        &rs_file,
+        "SELECT NVL(a, 0), GETDATE(), CHARINDEX('x', s), JSON_EXTRACT_PATH_TEXT(meta, 'a', 'b'), CAST(m AS SUPER) FROM tbl;",
+    )
+    .expect("write redshift.sql");
+
+    let transpile_out = run_karst(&[
+        "transpile",
+        rs_file.to_str().unwrap(),
+        "--from",
+        "redshift",
+        "--explain",
+    ]);
+    assert!(
+        transpile_out.status.success(),
+        "redshift transpile failed: {}",
+        stderr_str(&transpile_out)
+    );
+    let transpiled = stdout_str(&transpile_out);
+    assert!(
+        transpiled.contains("COALESCE")
+            && transpiled.contains("NOW()")
+            && transpiled.contains("LOCATE")
+            && transpiled.contains("JSON_EXTRACT_STRING")
+            && transpiled.contains("$.a.b")
+            && transpiled.contains("AS JSON"),
+        "expected Redshift rewrites in:\n{transpiled}"
+    );
+    assert!(
+        stderr_str(&transpile_out).contains("redshift"),
+        "expected redshift provenance in:\n{}",
+        stderr_str(&transpile_out)
+    );
+
+    let lakehouse = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/lakehouse");
+    let explain_json_out = run_karst(&["explain", lakehouse.to_str().unwrap(), "--json"]);
+    assert!(
+        explain_json_out.status.success(),
+        "karst explain --json failed: {}",
+        stderr_str(&explain_json_out)
+    );
+    let explain_json = parse_json(&stdout_str(&explain_json_out)).expect("parse explain JSON");
+    assert_eq!(
+        explain_json.get("project").and_then(JsonValue::as_str),
+        Some("lakehouse")
+    );
+    assert!(
+        explain_json
+            .get("step_count")
+            .and_then(JsonValue::as_i64)
+            .unwrap_or(0)
+            > 0
+    );
+    assert!(
+        explain_json
+            .get("critical_path_depth")
+            .and_then(JsonValue::as_i64)
+            .unwrap_or(0)
+            > 0
+    );
+    let steps = explain_json
+        .get("steps")
+        .and_then(JsonValue::as_array)
+        .expect("steps array");
+    assert!(!steps.is_empty());
+    assert!(steps[0]
+        .get("step_id")
+        .and_then(JsonValue::as_str)
+        .is_some());
+    assert!(steps[0]
+        .get("step_kind")
+        .and_then(JsonValue::as_str)
+        .is_some());
+    assert!(steps[0]
+        .get("task_queue")
+        .and_then(JsonValue::as_str)
+        .is_some());
+    assert!(steps[0]
+        .get("retry_safe")
+        .and_then(JsonValue::as_bool)
+        .is_some());
+    assert!(steps[0]
+        .get("depends_on")
+        .and_then(JsonValue::as_array)
+        .is_some());
+
+    let explain_txt_out = run_karst(&[
+        "explain",
+        lakehouse.to_str().unwrap(),
+        "--select",
+        "+orders_daily_mv",
+    ]);
+    assert!(
+        explain_txt_out.status.success(),
+        "karst explain text failed: {}",
+        stderr_str(&explain_txt_out)
+    );
+    let explain_txt = stdout_str(&explain_txt_out);
+    assert!(
+        explain_txt.contains("Explain Plan:") && explain_txt.contains("orders_daily_mv"),
+        "expected Explain Plan summary in:\n{explain_txt}"
+    );
+
+    let uri = "file:///cli_hl.sql";
+    let lsp_payload = format!(
+        "{}{}{}{}{}",
+        frame_lsp(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{}}}"#),
+        frame_lsp(&format!(
+            r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"{uri}","languageId":"sql","version":1,"text":"WITH cte AS (SELECT a FROM t) SELECT a FROM cte;"}}}}}}"#
+        )),
+        frame_lsp(&format!(
+            r#"{{"jsonrpc":"2.0","id":2,"method":"textDocument/documentHighlight","params":{{"textDocument":{{"uri":"{uri}"}},"position":{{"line":0,"character":6}}}}}}"#
+        )),
+        frame_lsp(r#"{"jsonrpc":"2.0","id":3,"method":"shutdown","params":null}"#),
+        frame_lsp(r#"{"jsonrpc":"2.0","method":"exit","params":null}"#),
+    );
+    let mut child = Command::new(karst_bin())
+        .arg("lsp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn karst lsp");
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(lsp_payload.as_bytes())
+        .expect("write lsp payload");
+    let lsp_out = child.wait_with_output().expect("wait karst lsp");
+    assert!(
+        lsp_out.status.success(),
+        "karst lsp failed: {}",
+        stderr_str(&lsp_out)
+    );
+    let mut reader = std::io::BufReader::new(std::io::Cursor::new(lsp_out.stdout));
+    let mut found_hl = false;
+    while let Some(msg) = read_lsp_message(&mut reader).expect("read lsp message") {
+        let json = parse_json(&msg).expect("parse lsp json");
+        if json.get("id").and_then(JsonValue::as_i64) == Some(2) {
+            let hls = json
+                .get("result")
+                .and_then(JsonValue::as_array)
+                .expect("documentHighlight array");
+            assert_eq!(hls.len(), 2, "expected 2 cte highlights in {hls:?}");
+            found_hl = true;
+        }
+    }
+    assert!(found_hl, "expected id=2 documentHighlight response");
+}

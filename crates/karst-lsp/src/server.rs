@@ -7,9 +7,10 @@ use std::path::PathBuf;
 use karst_catalog_gravitino::{parse_json, JsonValue};
 
 use crate::analysis::{
-    code_actions, complete_at, compute_diagnostics, document_symbols, find_references,
-    folding_ranges, format_document, goto_definition, hover_at, inlay_hints, prepare_rename,
-    rename_symbol, semantic_tokens_full, signature_help, workspace_symbols, SEMANTIC_TOKEN_TYPES,
+    code_actions, complete_at, compute_diagnostics, document_highlights, document_symbols,
+    find_references, folding_ranges, format_document, goto_definition, hover_at, inlay_hints,
+    prepare_rename, rename_symbol, semantic_tokens_full, signature_help, workspace_symbols,
+    SEMANTIC_TOKEN_TYPES,
 };
 use crate::protocol::{
     json_arr, json_bool, json_int, json_obj, json_str, jsonrpc_error, jsonrpc_notification,
@@ -91,6 +92,7 @@ impl LspServer {
                     ("workspaceSymbolProvider", json_bool(true)),
                     ("foldingRangeProvider", json_bool(true)),
                     ("inlayHintProvider", json_bool(true)),
+                    ("documentHighlightProvider", json_bool(true)),
                     (
                         "semanticTokensProvider",
                         json_obj(vec![
@@ -529,6 +531,20 @@ impl LspServer {
                     })
                     .unwrap_or_default();
                 vec![jsonrpc_response(req_id, json_arr(hints))]
+            }
+            "textDocument/documentHighlight" => {
+                let Some(req_id) = id else {
+                    return Vec::new();
+                };
+                let Some((uri, line, character)) = extract_text_pos(params) else {
+                    return vec![jsonrpc_response(req_id, json_arr(Vec::new()))];
+                };
+                let highlights = self
+                    .open_docs
+                    .get(&uri)
+                    .map(|src| document_highlights(src, line, character))
+                    .unwrap_or_default();
+                vec![jsonrpc_response(req_id, json_arr(highlights))]
             }
             other => id.map_or_else(Vec::new, |req_id| {
                 vec![jsonrpc_error(

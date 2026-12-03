@@ -878,3 +878,78 @@ FROM t;";
         .iter()
         .all(|h| h.get("kind").and_then(JsonValue::as_i64) == Some(2)));
 }
+
+#[test]
+fn lsp_document_highlight_matches_macros_ctes_and_columns() {
+    let uri = "file:///highlight_4t.sql";
+    let src = "MACRO dbl(x) AS @x * 2;\nWITH base AS (SELECT id, @dbl(id) AS d FROM src)\nSELECT id, d, @dbl(d) FROM base;";
+
+    let mut srv = LspServer::new();
+    let init_out = srv.handle_message(
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{}}}"#,
+    );
+    let init_json = parse_json(&init_out[0]).expect("parse initialize");
+    assert_eq!(
+        init_json
+            .get("result")
+            .and_then(|r| r.get("capabilities"))
+            .and_then(|c| c.get("documentHighlightProvider"))
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+
+    srv.handle_message(&format!(
+        r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"{uri}","languageId":"sql","version":1,"text":{}}}}}}}"#,
+        JsonValue::String(src.to_string()).to_json_string()
+    ));
+
+    // 1. Macro `@dbl` on line 1 -> 1 Write (`MACRO dbl`) + 2 Reads (`@dbl`)
+    let line1 = src.lines().nth(1).unwrap();
+    let col_dbl = line1.find("@dbl").unwrap() + 1;
+    let out1 = srv.handle_message(&format!(
+        r#"{{"jsonrpc":"2.0","id":2,"method":"textDocument/documentHighlight","params":{{"textDocument":{{"uri":"{uri}"}},"position":{{"line":1,"character":{col_dbl}}}}}}}"#
+    ));
+    let r1 = parse_json(&out1[0]).unwrap();
+    let hl1 = r1
+        .get("result")
+        .and_then(JsonValue::as_array)
+        .expect("macro highlights");
+    assert_eq!(hl1.len(), 3, "expected 3 highlights for @dbl: {hl1:?}");
+    assert_eq!(
+        hl1.iter()
+            .filter(|h| h.get("kind").and_then(JsonValue::as_i64) == Some(3))
+            .count(),
+        1
+    );
+    assert_eq!(
+        hl1.iter()
+            .filter(|h| h.get("kind").and_then(JsonValue::as_i64) == Some(2))
+            .count(),
+        2
+    );
+
+    // 2. CTE `base` on line 1 -> 1 Write (`WITH base AS (`) + 1 Read (`FROM base`)
+    let col_base = line1.find("base").unwrap() + 1;
+    let out2 = srv.handle_message(&format!(
+        r#"{{"jsonrpc":"2.0","id":3,"method":"textDocument/documentHighlight","params":{{"textDocument":{{"uri":"{uri}"}},"position":{{"line":1,"character":{col_base}}}}}}}"#
+    ));
+    let r2 = parse_json(&out2[0]).unwrap();
+    let hl2 = r2
+        .get("result")
+        .and_then(JsonValue::as_array)
+        .expect("base highlights");
+    assert_eq!(hl2.len(), 2, "expected 2 highlights for base: {hl2:?}");
+    assert_eq!(hl2[0].get("kind").and_then(JsonValue::as_i64), Some(3));
+    assert_eq!(hl2[1].get("kind").and_then(JsonValue::as_i64), Some(2));
+
+    // 3. Keyword `SELECT` -> empty highlights
+    let out3 = srv.handle_message(&format!(
+        r#"{{"jsonrpc":"2.0","id":4,"method":"textDocument/documentHighlight","params":{{"textDocument":{{"uri":"{uri}"}},"position":{{"line":2,"character":2}}}}}}"#
+    ));
+    let r3 = parse_json(&out3[0]).unwrap();
+    let hl3 = r3
+        .get("result")
+        .and_then(JsonValue::as_array)
+        .expect("keyword highlights");
+    assert!(hl3.is_empty());
+}

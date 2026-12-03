@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::process;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -10,9 +10,9 @@ use karst_core::{
     ExternalMacroEvaluator, MacroContext, PlanOptions, PlanStep,
 };
 use karst_exec::{
-    compile_audit_sql, execute_plan_locally, load_project_tests, populate_online_alters_live,
-    populate_state_plan_options, query_attribution_comment, render_model_test_sql, run_audit,
-    run_model_test, EnvStrategyKind, ExecutionConfig, StepStatus,
+    compile_audit_sql, execute_plan_locally, extract_temporal_step_requests, load_project_tests,
+    populate_online_alters_live, populate_state_plan_options, query_attribution_comment,
+    render_model_test_sql, run_audit, run_model_test, EnvStrategyKind, ExecutionConfig, StepStatus,
 };
 use karst_semantics::{classify_model_diff, ModelSnapshotSummary, StorageTarget};
 use karst_state::{open_state_store, EnvBindingRecord};
@@ -1107,4 +1107,348 @@ pub(crate) fn cmd_audit(root: &Path, flags: &[String]) {
     if failures > 0 {
         process::exit(1);
     }
+}
+
+fn plan_step_deps(step: &PlanStep) -> (&str, &[String]) {
+    match step {
+        PlanStep::CreatePhysicalTable {
+            step_id,
+            depends_on,
+            ..
+        }
+        | PlanStep::AlterPhysicalTable {
+            step_id,
+            depends_on,
+            ..
+        }
+        | PlanStep::OffloadHotToCold {
+            step_id,
+            depends_on,
+            ..
+        }
+        | PlanStep::RefreshMaterializedView {
+            step_id,
+            depends_on,
+            ..
+        }
+        | PlanStep::RunAudit {
+            step_id,
+            depends_on,
+            ..
+        }
+        | PlanStep::LoadSeed {
+            step_id,
+            depends_on,
+            ..
+        }
+        | PlanStep::PromoteEnvironment {
+            step_id,
+            depends_on,
+            ..
+        }
+        | PlanStep::EvictHotPartitions {
+            step_id,
+            depends_on,
+            ..
+        } => (step_id.as_str(), depends_on.as_slice()),
+        PlanStep::RunFullRefresh(s) => (s.step_id.as_str(), s.depends_on.as_slice()),
+        PlanStep::RunIntervalBatch(s) => (s.step_id.as_str(), s.depends_on.as_slice()),
+    }
+}
+
+pub(crate) fn cmd_explain(root: &Path, flags: &[String]) {
+    let project = match load_project(root) {
+        Ok(p) => p,
+        Err(errs) => {
+            for e in errs {
+                eprintln!("{e}");
+            }
+            process::exit(1);
+        }
+    };
+
+    let mut env_name = project.config.default_env.clone();
+    let mut state_path: Option<String> = None;
+    let mut model_selectors: Vec<String> = Vec::new();
+    let mut cutoff_override: Option<String> = None;
+    let mut restate = false;
+    let mut task_queue = "karst-env-apply".to_string();
+    let mut json_output = false;
+    let mut ctx = MacroContext::default_for_env(&env_name, "");
+
+    let mut i = 0;
+    while i < flags.len() {
+        match flags[i].as_str() {
+            "--env" => {
+                if let Some(v) = flags.get(i + 1) {
+                    env_name = v.clone();
+                    ctx.env = env_name.clone();
+                    i += 2;
+                } else {
+                    eprintln!("error: `--env` requires a value");
+                    process::exit(2);
+                }
+            }
+            "--select" => {
+                if let Some(v) = flags.get(i + 1) {
+                    model_selectors.push(v.clone());
+                    i += 2;
+                } else {
+                    eprintln!("error: `--select` requires a selector value");
+                    process::exit(2);
+                }
+            }
+            "--state" => {
+                if let Some(v) = flags.get(i + 1) {
+                    state_path = Some(v.clone());
+                    i += 2;
+                } else {
+                    eprintln!("error: `--state` requires a value");
+                    process::exit(2);
+                }
+            }
+            "--start" => {
+                if let Some(v) = flags.get(i + 1) {
+                    ctx.start_ts = v.clone();
+                    ctx.start_ds = v.chars().take(10).collect();
+                    i += 2;
+                } else {
+                    eprintln!("error: `--start` requires a value");
+                    process::exit(2);
+                }
+            }
+            "--end" => {
+                if let Some(v) = flags.get(i + 1) {
+                    ctx.end_ts = v.clone();
+                    ctx.end_ds = v.chars().take(10).collect();
+                    i += 2;
+                } else {
+                    eprintln!("error: `--end` requires a value");
+                    process::exit(2);
+                }
+            }
+            "--cutoff" => {
+                if let Some(v) = flags.get(i + 1) {
+                    cutoff_override = Some(v.clone());
+                    i += 2;
+                } else {
+                    eprintln!("error: `--cutoff` requires a timestamp");
+                    process::exit(2);
+                }
+            }
+            "--task-queue" => {
+                if let Some(v) = flags.get(i + 1) {
+                    task_queue = v.clone();
+                    i += 2;
+                } else {
+                    eprintln!("error: `--task-queue` requires a queue name");
+                    process::exit(2);
+                }
+            }
+            "--restate" => {
+                restate = true;
+                i += 1;
+            }
+            "--json" => {
+                json_output = true;
+                i += 1;
+            }
+            other => {
+                eprintln!("error: unknown flag `{other}`");
+                process::exit(2);
+            }
+        }
+    }
+
+    let mut plan_opts = PlanOptions {
+        model_selectors,
+        ..PlanOptions::default()
+    };
+    let opened_store = state_path.as_deref().map(|spec| {
+        open_state_store(spec).unwrap_or_else(|e| {
+            eprintln!("state error: {e}");
+            process::exit(1);
+        })
+    });
+    let mut expected_env_epoch = 0i64;
+    if let Some(ref store) = opened_store {
+        if let Err(e) = populate_state_plan_options(
+            &project,
+            &env_name,
+            &ctx,
+            None,
+            store.as_ref(),
+            restate,
+            &mut plan_opts,
+        ) {
+            eprintln!("plan state error: {e}");
+            process::exit(1);
+        }
+        expected_env_epoch = store
+            .get_environment(&env_name)
+            .ok()
+            .flatten()
+            .map_or(0, |r| r.env_epoch);
+    }
+    if let Some(ref c) = cutoff_override {
+        plan_opts.view_cutoffs.insert("*".to_string(), c.clone());
+    }
+    let cutoff = cutoff_override.unwrap_or_else(|| ctx.end_ts.clone());
+
+    let plan = match build_dry_run_plan_with_options(&project, &env_name, &ctx, None, &plan_opts) {
+        Ok(p) => p,
+        Err(errs) => {
+            for e in errs {
+                eprintln!("explain plan error: {e}");
+            }
+            process::exit(1);
+        }
+    };
+
+    let deps_by_step: BTreeMap<&str, &[String]> = plan.steps.iter().map(plan_step_deps).collect();
+    let mut depths: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut max_depth = 0usize;
+    for step in &plan.steps {
+        let (sid, deps) = plan_step_deps(step);
+        let d = deps
+            .iter()
+            .filter_map(|dep| depths.get(dep.as_str()).copied())
+            .max()
+            .unwrap_or(0)
+            + 1;
+        depths.insert(sid, d);
+        if d > max_depth {
+            max_depth = d;
+        }
+    }
+
+    let doris_profile = project
+        .config
+        .environments
+        .get(&env_name)
+        .and_then(|e| e.doris_profile.clone());
+    let workflow_id = format!("env-apply-{env_name}");
+    let reqs = extract_temporal_step_requests(
+        &project,
+        &plan,
+        &workflow_id,
+        expected_env_epoch,
+        &cutoff,
+        &task_queue,
+        doris_profile.as_deref(),
+    );
+
+    let mut kind_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut queues: BTreeSet<String> = BTreeSet::new();
+    let mut non_retry_safe_count = 0usize;
+    for r in &reqs {
+        *kind_counts.entry(r.step_kind.clone()).or_default() += 1;
+        queues.insert(r.task_queue.clone());
+        if !r.retry_safe {
+            non_retry_safe_count += 1;
+        }
+    }
+
+    if json_output {
+        let mut kind_obj = BTreeMap::new();
+        for (k, v) in &kind_counts {
+            kind_obj.insert(k.clone(), JsonValue::Int(*v as i64));
+        }
+        let step_objs: Vec<JsonValue> = reqs
+            .iter()
+            .enumerate()
+            .map(|(idx, r)| {
+                let deps: Vec<JsonValue> = deps_by_step
+                    .get(r.step_id.as_str())
+                    .copied()
+                    .unwrap_or(&[])
+                    .iter()
+                    .cloned()
+                    .map(JsonValue::String)
+                    .collect();
+                let mut so = BTreeMap::new();
+                so.insert("index".to_string(), JsonValue::Int(idx as i64));
+                so.insert("step_id".to_string(), JsonValue::String(r.step_id.clone()));
+                so.insert(
+                    "step_kind".to_string(),
+                    JsonValue::String(r.step_kind.clone()),
+                );
+                so.insert("model".to_string(), JsonValue::String(r.model.clone()));
+                so.insert(
+                    "task_queue".to_string(),
+                    JsonValue::String(r.task_queue.clone()),
+                );
+                so.insert(
+                    "write_semantics".to_string(),
+                    JsonValue::String(r.write_semantics.clone()),
+                );
+                so.insert("retry_safe".to_string(), JsonValue::Bool(r.retry_safe));
+                so.insert(
+                    "physical_table".to_string(),
+                    r.physical_table
+                        .as_deref()
+                        .map_or(JsonValue::Null, |t| JsonValue::String(t.to_string())),
+                );
+                so.insert("depends_on".to_string(), JsonValue::Array(deps));
+                JsonValue::Object(so)
+            })
+            .collect();
+
+        let mut root_obj = BTreeMap::new();
+        root_obj.insert(
+            "project".to_string(),
+            JsonValue::String(project.config.project_name),
+        );
+        root_obj.insert("env".to_string(), JsonValue::String(env_name));
+        root_obj.insert("plan_id".to_string(), JsonValue::String(plan.plan_id));
+        root_obj.insert(
+            "model_count".to_string(),
+            JsonValue::Int(plan.models.len() as i64),
+        );
+        root_obj.insert("step_count".to_string(), JsonValue::Int(reqs.len() as i64));
+        root_obj.insert(
+            "non_retry_safe_count".to_string(),
+            JsonValue::Int(non_retry_safe_count as i64),
+        );
+        root_obj.insert(
+            "critical_path_depth".to_string(),
+            JsonValue::Int(max_depth as i64),
+        );
+        root_obj.insert(
+            "task_queues".to_string(),
+            JsonValue::Array(queues.into_iter().map(JsonValue::String).collect()),
+        );
+        root_obj.insert("step_kind_counts".to_string(), JsonValue::Object(kind_obj));
+        root_obj.insert("steps".to_string(), JsonValue::Array(step_objs));
+        println!("{}", JsonValue::Object(root_obj).to_json_string());
+        return;
+    }
+
+    println!(
+        "Explain Plan: {} (env={env_name}, models={}, steps={}, critical_path={max_depth}, non_retry_safe={non_retry_safe_count})",
+        project.config.project_name,
+        plan.models.len(),
+        reqs.len(),
+    );
+    let q_list: Vec<String> = queues.into_iter().collect();
+    println!("Task queues: {}", q_list.join(", "));
+    let kc: Vec<String> = kind_counts
+        .into_iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect();
+    println!("Step kinds: {}", kc.join(", "));
+    for (idx, r) in reqs.iter().enumerate() {
+        let deps = deps_by_step.get(r.step_id.as_str()).copied().unwrap_or(&[]);
+        println!(
+            "  [{idx}] {} ({}) model={} queue={} semantics={} retry_safe={} deps=[{}]",
+            r.step_id,
+            r.step_kind,
+            r.model,
+            r.task_queue,
+            r.write_semantics,
+            r.retry_safe,
+            deps.join(", ")
+        );
+    }
+    let _ = project.macros.len();
 }

@@ -172,6 +172,15 @@ pub fn map_type_to_doris(raw: &str, source: SourceDialect) -> Option<String> {
         }
     }
 
+    if source == SourceDialect::Redshift {
+        if upper == "VARCHAR(MAX)" {
+            return Some("STRING".to_string());
+        }
+        if upper.starts_with("CHARACTER VARYING(") && upper.ends_with(')') {
+            return Some("STRING".to_string());
+        }
+    }
+
     if let Some(params) = upper
         .strip_prefix("NUMERIC(")
         .or_else(|| upper.strip_prefix("BIGNUMERIC("))
@@ -286,6 +295,23 @@ pub fn map_type_to_doris(raw: &str, source: SourceDialect) -> Option<String> {
             "REAL" => Some("DOUBLE"),
             "TIMESTAMP" => Some("DATETIME(6)"),
             "YEAR" => Some("SMALLINT"),
+            _ => None,
+        },
+        SourceDialect::Redshift => match upper.as_str() {
+            "SUPER" => Some("JSON"),
+            "BPCHAR" | "TEXT" | "VARCHAR" | "CHARACTER VARYING" => Some("STRING"),
+            "INT2" => Some("SMALLINT"),
+            "INT4" | "INTEGER" => Some("INT"),
+            "INT8" => Some("BIGINT"),
+            "FLOAT4" | "REAL" => Some("FLOAT"),
+            "FLOAT8" | "DOUBLE PRECISION" => Some("DOUBLE"),
+            "BOOL" => Some("BOOLEAN"),
+            "TIMESTAMPTZ"
+            | "TIMESTAMP"
+            | "TIMESTAMP WITH TIME ZONE"
+            | "TIMESTAMP WITHOUT TIME ZONE" => Some("DATETIME(6)"),
+            "VARBYTE" => Some("VARBINARY"),
+            "GEOMETRY" | "GEOGRAPHY" | "HLLSKETCH" => Some("STRING"),
             _ => None,
         },
         SourceDialect::Doris => None,

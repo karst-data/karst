@@ -10,14 +10,14 @@ A pure-Rust (`edition = "2021"`, zero external crates.io dependencies) SQL compi
 | --- | --- |
 | `karst-syntax` | Pure-Rust SQL lexer, parser, AST, and formatter supporting `.ksql` annotations, multi-dialect syntax, and postfix `::TYPE` casts |
 | `karst-semantics` | Logical type system, schema binding, column-level lineage tracing, and semantic validation |
-| `karst-dialects` | Multi-dialect transpiler (`spark`, `hive`, `postgres`, `trino`, `snowflake`, `bigquery`, `clickhouse`, `duckdb`, `mysql` -> Apache Doris 4.x) |
+| `karst-dialects` | Multi-dialect transpiler (`spark`, `hive`, `postgres`, `trino`, `snowflake`, `bigquery`, `clickhouse`, `duckdb`, `mysql`, `redshift` -> Apache Doris 4.x) |
 | `karst-core` | Project loader, macro expansion (`expand_query_with_plugins`), SHA-256 content-addressed fingerprinting, DAG construction, and topological execution planning |
 | `karst-state` | `StateStore` trait with `SqliteStateStore` and pure-Rust PostgreSQL Wire Protocol v3.0 `PostgresStateStore` (`BEGIN`/`FOR UPDATE` concurrency control, watermarks, epoch fencing) |
 | `karst-catalog-gravitino` | Apache Gravitino & Iceberg REST catalog client and `catalog-sync` metadata synchronization |
 | `karst-adapter-doris` | Apache Doris 4.x DDL/DML SQL rendering, `drift` detection against live DDL, and execution helpers |
 | `karst-exec` | `LocalExecutor` step runner, data quality audit execution, and CTE unit test runner |
 | `karst-wasm` | Pure-Rust WASM 1.0 interpreter, ABI v1 host bindings (`WasmPlugin`, `WasmPluginSet`), Tier-1 plan linting (`lint_plan`), and Tier-2 macro evaluation (`eval_macro`) |
-| `karst-lsp` | Pure-Rust Language Server Protocol server over stdio (diagnostics, formatting, hover, go-to-definition, completion, documentSymbol, references, prepareRename, rename, workspaceSymbol, codeAction, semanticTokens, signatureHelp, foldingRange, inlayHint) |
+| `karst-lsp` | Pure-Rust Language Server Protocol server over stdio (diagnostics, formatting, hover, go-to-definition, completion, documentSymbol, references, prepareRename, rename, workspaceSymbol, codeAction, semanticTokens, signatureHelp, foldingRange, inlayHint, documentHighlight) |
 | `karst-cli` | `karst` CLI binary exposing compilation, planning, execution, transpilation, LSP, and plugin subcommands |
 
 ### Temporal Orchestrator (`temporal/go/`)
@@ -50,6 +50,7 @@ cargo run -q -p karst-cli -- docs examples/lakehouse [--select <sel>] [--format 
 cargo run -q -p karst-cli -- inspect examples/lakehouse [--model <name>] [--env <env>] [--json]
 cargo run -q -p karst-cli -- validate examples/lakehouse [--env prod] [--plugin /path/to/plugin.wasm] [--json]
 cargo run -q -p karst-cli -- plan examples/lakehouse [--state karst.db] [--select silver.orders+] [--live-ddl-dir ddls/] [--restate]
+cargo run -q -p karst-cli -- explain examples/lakehouse [--select <sel>] [--state karst.db] [--json]
 cargo run -q -p karst-cli -- plan examples/lakehouse --plugin /path/to/plugin.wasm
 cargo run -q -p karst-cli -- lineage examples/lakehouse <model>.<column> [--upstream | --downstream | --both] [--json]
 cargo run -q -p karst-cli -- render examples/lakehouse [--state karst.db] [--select <sel>] [--live-ddl-dir ddls/]
@@ -71,7 +72,7 @@ cargo run -q -p karst-cli -- catalog-sync --gravitino <url> --metalake <ml> --ca
 cargo run -q -p karst-cli -- drift examples/lakehouse --model <name> <--live-ddl <sql_file> | --doris-host <h>>
 cargo run -q -p karst-cli -- stream-load data.csv --database <db> --table <tbl> --fe-host <h> [--dry-run]
 cargo run -q -p karst-cli -- fmt examples/lakehouse/models [--check | --write]
-cargo run -q -p karst-cli -- transpile query.sql --from <postgres|spark|hive|trino|snowflake|bigquery|clickhouse|duckdb|mysql|doris> --explain
+cargo run -q -p karst-cli -- transpile query.sql --from <postgres|spark|hive|trino|snowflake|bigquery|clickhouse|duckdb|mysql|redshift|doris> --explain
 cargo run -q -p karst-cli -- migrate legacy_sql_dir/ --from snowflake --out migrated_dir/ [--dry-run] [--json]
 cargo run -q -p karst-cli -- plugin inspect /path/to/plugin.wasm
 cargo run -q -p karst-cli -- export-steps examples/lakehouse --env prod --state karst.db [--select <sel>] [--live-ddl-dir ddls/] --workflow-id env-apply-prod

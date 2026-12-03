@@ -9,6 +9,7 @@ use crate::dialect::{RewriteNote, RewritePass, SourceDialect, TranspileResult};
 use crate::duckdb::DuckDbPass;
 use crate::mysql::MySqlPass;
 use crate::postgres::PostgresPass;
+use crate::redshift::RedshiftPass;
 use crate::snowflake::SnowflakePass;
 use crate::spark_hive::SparkHivePass;
 use crate::trino::TrinoPass;
@@ -55,6 +56,10 @@ impl TranspilePipeline {
             }
             SourceDialect::MySql => {
                 passes.push(Box::new(MySqlPass));
+                passes.push(Box::new(TypeMappingPass { source }));
+            }
+            SourceDialect::Redshift => {
+                passes.push(Box::new(RedshiftPass));
                 passes.push(Box::new(TypeMappingPass { source }));
             }
         }
