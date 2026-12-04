@@ -3906,3 +3906,149 @@ ALTER TABLE internal.tenant_${TENANT_SLUG}.notes ADD COLUMN body STRING NULL;
     );
     assert!(test_sql.contains("MRN-001"), "got {test_sql}");
 }
+
+#[test]
+fn cli_phase5e_unified_ddl_atlas_proto_catalog_sync() {
+    let tmp = TempDir::new("karst_phase5e");
+    let ddl_dir = tmp.path().join("ddl");
+    let hcl_dir = tmp.path().join("hcl");
+    let proto_dir = tmp.path().join("proto");
+    let proj_dir = tmp.path().join("proj");
+    fs::create_dir_all(&ddl_dir).unwrap();
+    fs::create_dir_all(&hcl_dir).unwrap();
+    fs::create_dir_all(&proto_dir).unwrap();
+    fs::create_dir_all(proj_dir.join("models")).unwrap();
+
+    fs::write(
+        ddl_dir.join("01_rollup.sql"),
+        r#"
+CREATE EXTERNAL CATALOG IF NOT EXISTS azra_lake PROPERTIES ("type" = "iceberg");
+CREATE TABLE IF NOT EXISTS azra_lake.terminology.icd10_codes (
+  code VARCHAR(32) NOT NULL,
+  description VARCHAR(512) NULL
+);
+UPDATE azra_lake.terminology.icd10_codes SET description = 'x' WHERE code NOT LIKE 'Z%';
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        hcl_dir.join("schema.hcl"),
+        r#"
+schema "tenant" {}
+table "tenantservice__entitlements" {
+  schema = schema.tenant
+  column "singleton" {
+    type = boolean
+    null = false
+  }
+  column "tier" {
+    type = text
+    null = false
+  }
+}
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        proto_dir.join("patient_notes.proto"),
+        r#"
+syntax = "proto3";
+package azra.clinical.v1;
+
+message PatientNoteRecord {
+  option (azra.common.v1.table_meta) = {
+    table_name: "patient_notes"
+    database_scope: LAKEHOUSE_DATABASE_SCOPE_TENANT
+    sync_tier: LAKEHOUSE_SYNC_TIER_WHOLE_TABLE
+    writer_service: "hl7-ingest-worker"
+  };
+  string patient_id = 1 [(azra.common.v1.column_meta) = {
+    doris_type: "VARCHAR(64)"
+    iceberg_type: "STRING"
+    nullable: false
+  }];
+  string primary_icd10_code = 2 [(azra.common.v1.column_meta) = {
+    doris_type: "VARCHAR(32)"
+    iceberg_type: "STRING"
+  }];
+}
+"#,
+    )
+    .unwrap();
+
+    let catalog_path = proj_dir.join("catalog.toml");
+    let sync_out = run_karst(&[
+        "catalog-sync",
+        "--ddl-dir",
+        ddl_dir.to_str().unwrap(),
+        "--atlas-hcl-dir",
+        hcl_dir.to_str().unwrap(),
+        "--proto-dir",
+        proto_dir.to_str().unwrap(),
+        "--var",
+        "TENANT_SLUG=acme",
+        "--out",
+        catalog_path.to_str().unwrap(),
+    ]);
+    assert!(
+        sync_out.status.success(),
+        "unified catalog-sync failed: stderr={}",
+        stderr_str(&sync_out)
+    );
+
+    let catalog_toml = fs::read_to_string(&catalog_path).unwrap();
+    assert!(catalog_toml.contains("storage = \"doris_internal\""));
+    assert!(catalog_toml.contains("storage = \"iceberg\""));
+    assert!(catalog_toml.contains("storage = \"jdbc\""));
+    assert!(catalog_toml.contains("azra_lake.terminology.icd10_codes"));
+    assert!(catalog_toml.contains("internal.tenant_acme.patient_notes"));
+    assert!(catalog_toml.contains("clinical_oltp.tenant_acme.tenantservice__entitlements"));
+
+    fs::write(
+        proj_dir.join("karst.toml"),
+        r#"
+name = "unified_azra"
+default_catalog = "internal"
+catalog_file = "catalog.toml"
+
+[vars]
+TENANT_SLUG = "acme"
+TENANT_BUCKETS = "8"
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        proj_dir.join("models/patient_notes_enriched.ksql"),
+        r#"
+MODEL (
+  name internal.tenant_${TENANT_SLUG}.patient_notes_enriched,
+  kind FULL,
+  storage DORIS (
+    key DUPLICATE (patient_id),
+    distributed_by HASH(patient_id) BUCKETS ${TENANT_BUCKETS}
+  )
+);
+
+SELECT
+  n.patient_id,
+  i.description AS icd_desc,
+  e.tier AS entitlement_tier
+FROM internal.tenant_${TENANT_SLUG}.patient_notes AS n
+LEFT JOIN azra_lake.terminology.icd10_codes AS i
+  ON n.primary_icd10_code = i.code
+CROSS JOIN clinical_oltp.tenant_${TENANT_SLUG}.tenantservice__entitlements AS e;
+"#,
+    )
+    .unwrap();
+
+    let val_out = run_karst(&["validate", proj_dir.to_str().unwrap(), "--json"]);
+    assert!(
+        val_out.status.success(),
+        "karst validate across doris+iceberg+jdbc failed: stderr={}\nstdout={}",
+        stderr_str(&val_out),
+        stdout_str(&val_out)
+    );
+}

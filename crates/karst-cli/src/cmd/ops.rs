@@ -12,12 +12,15 @@ use karst_adapter_doris::{
 use karst_catalog_gravitino::{GravitinoClient, HttpAuth, JsonValue};
 use karst_core::{
     build_dry_run_plan, build_dry_run_plan_with_options, load_project_with_vars,
-    render_catalog_toml, ExternalMacroEvaluator, MacroContext, PlanOptions,
+    render_catalog_toml, sync_catalog_from_atlas_hcl_dirs, sync_catalog_from_proto_dirs,
+    AtlasHclSyncOptions, ExternalMacroEvaluator, MacroContext, PlanOptions,
+    ProtoCatalogSyncOptions,
 };
 use karst_exec::{
     cancel_temporal_step, execute_temporal_step, extract_temporal_step_requests,
     populate_state_plan_options, TemporalStepRequest,
 };
+use karst_semantics::{CatalogSnapshot, StorageKind};
 use karst_state::open_state_store;
 use karst_syntax::ast::StorageSpec;
 
@@ -26,6 +29,8 @@ use crate::common::*;
 pub(crate) fn cmd_catalog_sync(flags: &[String]) {
     let mut gravitino_url: Option<String> = None;
     let mut ddl_dirs: Vec<String> = Vec::new();
+    let mut atlas_hcl_dirs: Vec<String> = Vec::new();
+    let mut proto_dirs: Vec<String> = Vec::new();
     let mut vars: BTreeMap<String, String> = BTreeMap::new();
     let mut metalake: Option<String> = None;
     let mut catalog: Option<String> = None;
@@ -33,6 +38,7 @@ pub(crate) fn cmd_catalog_sync(flags: &[String]) {
     let mut iceberg_url: Option<String> = None;
     let mut iceberg_prefix: Option<String> = None;
     let mut iceberg_catalogs: BTreeSet<String> = BTreeSet::new();
+    let mut jdbc_catalog: Option<String> = None;
     let mut user: Option<String> = None;
     let mut token: Option<String> = None;
     let mut out_path: Option<String> = None;
@@ -60,6 +66,14 @@ pub(crate) fn cmd_catalog_sync(flags: &[String]) {
                 ddl_dirs.push(next_val());
                 i += 2;
             }
+            "--atlas-hcl-dir" => {
+                atlas_hcl_dirs.push(next_val());
+                i += 2;
+            }
+            "--proto-dir" => {
+                proto_dirs.push(next_val());
+                i += 2;
+            }
             "--var" => {
                 let pair = next_val();
                 parse_var_arg(&pair, &mut vars);
@@ -67,6 +81,10 @@ pub(crate) fn cmd_catalog_sync(flags: &[String]) {
             }
             "--iceberg-catalog" => {
                 iceberg_catalogs.insert(next_val().to_ascii_lowercase());
+                i += 2;
+            }
+            "--jdbc-catalog" => {
+                jdbc_catalog = Some(next_val().to_ascii_lowercase());
                 i += 2;
             }
             "--metalake" => {
@@ -108,28 +126,84 @@ pub(crate) fn cmd_catalog_sync(flags: &[String]) {
         }
     }
 
-    if !ddl_dirs.is_empty() && (gravitino_url.is_some() || doris.host.is_some()) {
-        eprintln!("error: `--ddl-dir` cannot be combined with `--gravitino` or `--doris-host`");
+    let has_offline = !ddl_dirs.is_empty() || !atlas_hcl_dirs.is_empty() || !proto_dirs.is_empty();
+    if has_offline && (gravitino_url.is_some() || doris.host.is_some()) {
+        eprintln!(
+            "error: `--ddl-dir`, `--atlas-hcl-dir`, and `--proto-dir` cannot be combined with `--gravitino` or `--doris-host`"
+        );
         process::exit(2);
     }
 
-    let (snapshot, scope_label) = if !ddl_dirs.is_empty() {
-        let cat = catalog.as_deref().unwrap_or("internal");
-        let opts = DdlCatalogSyncOptions {
-            default_metalake: metalake.clone(),
-            default_catalog: Some(cat.to_string()),
-            default_schema: schema.clone(),
-            iceberg_catalogs,
-        };
-        let path_refs: Vec<&Path> = ddl_dirs.iter().map(Path::new).collect();
-        let snap = sync_catalog_from_ddl_dirs_with_options(&path_refs, &vars, &opts)
-            .unwrap_or_else(|errs| {
-                for e in errs {
-                    eprintln!("ddl catalog-sync error: {e}");
-                }
-                process::exit(1);
-            });
-        (snap, ddl_dirs.join(", "))
+    let (snapshot, scope_label) = if has_offline {
+        let mut merged = CatalogSnapshot::default();
+        let mut labels = Vec::new();
+        let doris_cat = catalog.as_deref().unwrap_or("internal").to_string();
+
+        if !proto_dirs.is_empty() {
+            let ice_cat = iceberg_catalogs
+                .iter()
+                .next()
+                .cloned()
+                .unwrap_or_else(|| "azra_lake".to_string());
+            let proto_opts = ProtoCatalogSyncOptions {
+                default_metalake: metalake.clone(),
+                doris_catalog: doris_cat.clone(),
+                iceberg_catalog: ice_cat,
+                default_schema: schema.clone(),
+            };
+            let path_refs: Vec<&Path> = proto_dirs.iter().map(Path::new).collect();
+            let snap = sync_catalog_from_proto_dirs(&path_refs, &vars, &proto_opts).unwrap_or_else(
+                |errs| {
+                    for e in errs {
+                        eprintln!("proto catalog-sync error: {e}");
+                    }
+                    process::exit(1);
+                },
+            );
+            merged.tables.extend(snap.tables);
+            labels.extend(proto_dirs.iter().cloned());
+        }
+
+        if !ddl_dirs.is_empty() {
+            let opts = DdlCatalogSyncOptions {
+                default_metalake: metalake.clone(),
+                default_catalog: Some(doris_cat.clone()),
+                default_schema: schema.clone(),
+                iceberg_catalogs,
+            };
+            let path_refs: Vec<&Path> = ddl_dirs.iter().map(Path::new).collect();
+            let snap = sync_catalog_from_ddl_dirs_with_options(&path_refs, &vars, &opts)
+                .unwrap_or_else(|errs| {
+                    for e in errs {
+                        eprintln!("ddl catalog-sync error: {e}");
+                    }
+                    process::exit(1);
+                });
+            merged.tables.extend(snap.tables);
+            labels.extend(ddl_dirs.iter().cloned());
+        }
+
+        if !atlas_hcl_dirs.is_empty() {
+            let hcl_opts = AtlasHclSyncOptions {
+                default_metalake: metalake.clone(),
+                default_catalog: Some(jdbc_catalog.unwrap_or_else(|| "clinical_oltp".to_string())),
+                default_schema: schema.clone(),
+                tenant_schema_prefix: None,
+                storage: StorageKind::Jdbc,
+            };
+            let path_refs: Vec<&Path> = atlas_hcl_dirs.iter().map(Path::new).collect();
+            let snap = sync_catalog_from_atlas_hcl_dirs(&path_refs, &vars, &hcl_opts)
+                .unwrap_or_else(|errs| {
+                    for e in errs {
+                        eprintln!("atlas-hcl catalog-sync error: {e}");
+                    }
+                    process::exit(1);
+                });
+            merged.tables.extend(snap.tables);
+            labels.extend(atlas_hcl_dirs.iter().cloned());
+        }
+
+        (merged, labels.join(", "))
     } else if doris.host.is_some() && gravitino_url.is_none() {
         let Some(sch) = schema else {
             eprintln!("error: Doris `catalog-sync` requires `--schema <sch>`");
@@ -152,7 +226,7 @@ pub(crate) fn cmd_catalog_sync(flags: &[String]) {
             (gravitino_url, metalake, catalog, schema)
         else {
             eprintln!(
-                "error: `catalog-sync` requires --ddl-dir <dir>, --doris-host <h> --schema <sch>, or --gravitino <url> --metalake <ml> --catalog <cat> --schema <sch>"
+                "error: `catalog-sync` requires --ddl-dir <dir>, --atlas-hcl-dir <dir>, --proto-dir <dir>, --doris-host <h> --schema <sch>, or --gravitino <url> --metalake <ml> --catalog <cat> --schema <sch>"
             );
             process::exit(2);
         };

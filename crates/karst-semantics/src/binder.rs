@@ -800,8 +800,11 @@ fn infer_binary_op_type(
         | BinaryOperator::And
         | BinaryOperator::Or
         | BinaryOperator::Like
+        | BinaryOperator::NotLike
         | BinaryOperator::Ilike
+        | BinaryOperator::NotIlike
         | BinaryOperator::Regexp
+        | BinaryOperator::NotRegexp
         | BinaryOperator::MatchAny
         | BinaryOperator::MatchAll
         | BinaryOperator::MatchPhrase

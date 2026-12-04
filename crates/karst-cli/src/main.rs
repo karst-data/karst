@@ -239,7 +239,7 @@ fn print_usage() {
            karst expire-env --state <db|postgres://...> --env <env> [--ttl <secs>]\n  \
            karst lineage      <project_dir> <model>.<column> [--upstream | --downstream | --both] [--env <env>] [--var KEY=VAL] [--json]\n  \
            karst render       <project_dir> [--env <env>] [--var KEY=VAL] [--state <db|postgres://...>] [--select <sel>] [--live-ddl-dir <dir>] [--start <ts>] [--end <ts>] [--cutoff <ts>] [--restate]\n  \
-           karst catalog-sync <--gravitino <url> --metalake <ml> --catalog <cat> --schema <sch> | --doris-host <h> --schema <sch> | [--ddl-dir <dir_or_file>]... [--var KEY=VAL] [--iceberg-catalog <name>]> [--out <catalog.toml>]\n  \
+           karst catalog-sync <--gravitino <url> --metalake <ml> --catalog <cat> --schema <sch> | --doris-host <h> --schema <sch> | [--ddl-dir <dir_or_file>]... [--atlas-hcl-dir <dir_or_file>]... [--proto-dir <dir_or_file>]... [--var KEY=VAL] [--iceberg-catalog <name>] [--jdbc-catalog <name>]> [--out <catalog.toml>]\n  \
            karst drift        <project_dir> --model <name> [--env <env>] [--var KEY=VAL] <--live-ddl <sql_file> | --doris-host <h> ...>\n  \
            karst test         <project_dir> [--test <name>] [--env <env>] [--var KEY=VAL] [--render-only | --doris-host <h> ...]\n  \
            karst audit        <project_dir> [--model <name>] [--env <env>] [--var KEY=VAL] [--state <db|postgres://...>] [--json] <--render-only | --dry-run | --doris-host <h> ...>\n  \

@@ -95,6 +95,7 @@ pub fn parse_catalog_toml(source: &str) -> Result<CatalogSnapshot, String> {
             "doris" | "doris_internal" => StorageKind::DorisInternal,
             "hive" => StorageKind::Hive,
             "paimon" => StorageKind::Paimon,
+            "jdbc" | "postgres" | "postgresql" => StorageKind::Jdbc,
             other => return Err(format!("catalog.toml: unknown storage `{other}`")),
         };
 
@@ -137,6 +138,7 @@ pub fn render_catalog_toml(snapshot: &CatalogSnapshot) -> String {
             StorageKind::DorisInternal => "doris_internal",
             StorageKind::Hive => "hive",
             StorageKind::Paimon => "paimon",
+            StorageKind::Jdbc => "jdbc",
         };
         let _ = writeln!(out, "storage = \"{storage_str}\"");
         if let Some(ver) = &meta.upstream_version {

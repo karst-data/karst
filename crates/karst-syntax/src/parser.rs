@@ -749,6 +749,11 @@ impl Parser<'_> {
 
     fn is_admin_create_target(&self) -> bool {
         self.at_keyword(Keyword::Index)
+            || (self.at_keyword(Keyword::External)
+                && !matches!(
+                    self.peek_kind_at(1),
+                    Some(TokenKind::Keyword(Keyword::Table))
+                ))
             || matches!(
                 self.peek_kind(),
                 TokenKind::Ident(s) if matches!(
@@ -846,7 +851,7 @@ impl Parser<'_> {
                 self.peek_kind(),
                 TokenKind::Ident(s) if matches!(
                     s.to_ascii_uppercase().as_str(),
-                    "GRANT" | "REVOKE" | "SET" | "USE" | "SWITCH" | "SHOW" | "KILL" | "TRUNCATE" | "ADMIN"
+                    "GRANT" | "REVOKE" | "SET" | "USE" | "SWITCH" | "SHOW" | "KILL" | "TRUNCATE" | "ADMIN" | "UPDATE" | "DELETE" | "MERGE"
                 )
             )
         {
@@ -1860,6 +1865,25 @@ impl Parser<'_> {
                     continue;
                 }
                 if negated {
+                    let neg_op = if self.eat_keyword(Keyword::Like) {
+                        Some(BinaryOperator::NotLike)
+                    } else if self.eat_keyword(Keyword::Ilike) {
+                        Some(BinaryOperator::NotIlike)
+                    } else if self.eat_keyword(Keyword::Regexp) || self.eat_keyword(Keyword::Rlike)
+                    {
+                        Some(BinaryOperator::NotRegexp)
+                    } else {
+                        None
+                    };
+                    if let Some(op) = neg_op {
+                        let rhs = self.parse_expr_bp(16)?;
+                        lhs = Expr::BinaryOp {
+                            left: Box::new(lhs),
+                            op,
+                            right: Box::new(rhs),
+                        };
+                        continue;
+                    }
                     self.pos = save;
                 }
             }

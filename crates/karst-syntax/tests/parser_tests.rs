@@ -548,3 +548,61 @@ ALTER TABLE internal.bronze.orders ADD COLUMN note STRING NULL;
     assert!(fmt2.diagnostics.is_empty());
     assert_eq!(fmt1.value, fmt2.value);
 }
+
+#[test]
+fn parses_not_like_external_catalog_and_update_from_dml() {
+    let sql = r#"
+CREATE EXTERNAL CATALOG IF NOT EXISTS azra_lake PROPERTIES ("type" = "iceberg");
+
+CREATE EXTERNAL CATALOG IF NOT EXISTS clinical_oltp PROPERTIES ("type" = "jdbc");
+
+UPDATE internal.terminology.snomed_concept_rollup r
+SET active = FALSE
+FROM azra_lake.terminology.active_release ar
+WHERE ar.code_system = 'SNOMED' AND r.code NOT LIKE 'C97%';
+
+DELETE FROM internal.terminology.icd10_concept_rollup
+WHERE description NOT ILIKE '%neoplasm%' AND code NOT REGEXP '^Z[0-9]+';
+
+SELECT
+  (code LIKE 'C%' AND code NOT LIKE 'C97%') AS is_malignant,
+  description NOT ILIKE '%excluded%' AS keep_row
+FROM internal.terminology.icd10_codes;
+"#;
+
+    let parsed = parse_file(sql);
+    assert!(
+        parsed.diagnostics.is_empty(),
+        "unexpected Phase 5E parser diagnostics: {:?}",
+        parsed.diagnostics
+    );
+    assert_eq!(parsed.value.len(), 5);
+    assert!(matches!(
+        parsed.value[0],
+        FileItem::Statement(Statement::AdminDdl { .. })
+    ));
+    assert!(matches!(
+        parsed.value[1],
+        FileItem::Statement(Statement::AdminDdl { .. })
+    ));
+    assert!(matches!(
+        parsed.value[2],
+        FileItem::Statement(Statement::AdminDdl { .. })
+    ));
+    assert!(matches!(
+        parsed.value[3],
+        FileItem::Statement(Statement::AdminDdl { .. })
+    ));
+    assert!(matches!(
+        parsed.value[4],
+        FileItem::Statement(Statement::Query(_))
+    ));
+
+    let fmt1 = format_sql(sql);
+    assert!(fmt1.diagnostics.is_empty());
+    assert!(fmt1.value.contains("NOT LIKE"));
+    assert!(fmt1.value.contains("NOT ILIKE"));
+    let fmt2 = format_sql(&fmt1.value);
+    assert!(fmt2.diagnostics.is_empty());
+    assert_eq!(fmt1.value, fmt2.value);
+}

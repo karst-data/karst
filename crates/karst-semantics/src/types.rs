@@ -87,7 +87,13 @@ pub fn parse_data_type(raw: &str) -> Option<DataType> {
     let trimmed = raw.trim();
     let upper = trimmed.to_ascii_uppercase();
 
+    if let Some(inner) = upper.strip_suffix("[]") {
+        return parse_data_type(inner).map(|t| DataType::Array(Box::new(t)));
+    }
     if let Some(inner) = strip_delimited(&upper, "ARRAY<", ">") {
+        return parse_data_type(inner).map(|t| DataType::Array(Box::new(t)));
+    }
+    if let Some(inner) = strip_delimited(&upper, "LIST<", ">") {
         return parse_data_type(inner).map(|t| DataType::Array(Box::new(t)));
     }
     if let Some(inner) = strip_delimited(&upper, "MAP<", ">") {
@@ -107,13 +113,13 @@ pub fn parse_data_type(raw: &str) -> Option<DataType> {
     match base {
         "BOOLEAN" | "BOOL" => Some(DataType::Boolean),
         "TINYINT" | "BYTE" => Some(DataType::TinyInt),
-        "SMALLINT" | "SHORT" => Some(DataType::SmallInt),
-        "INT" | "INTEGER" => Some(DataType::Int),
-        "BIGINT" | "LONG" => Some(DataType::BigInt),
+        "SMALLINT" | "SHORT" | "SMALLSERIAL" => Some(DataType::SmallInt),
+        "INT" | "INTEGER" | "SERIAL" => Some(DataType::Int),
+        "BIGINT" | "LONG" | "BIGSERIAL" => Some(DataType::BigInt),
         "LARGEINT" => Some(DataType::LargeInt),
-        "FLOAT" => Some(DataType::Float),
-        "DOUBLE" => Some(DataType::Double),
-        "DECIMAL" | "DECIMALV3" => {
+        "FLOAT" | "REAL" => Some(DataType::Float),
+        "DOUBLE" | "DOUBLE PRECISION" => Some(DataType::Double),
+        "DECIMAL" | "DECIMALV3" | "NUMERIC" => {
             let mut nums = params
                 .unwrap_or("10, 0")
                 .split(',')
@@ -122,8 +128,8 @@ pub fn parse_data_type(raw: &str) -> Option<DataType> {
             let scale = nums.next().flatten().unwrap_or(0);
             Some(DataType::Decimal { precision, scale })
         }
-        "STRING" | "TEXT" => Some(DataType::String),
-        "VARCHAR" => {
+        "STRING" | "TEXT" | "UUID" => Some(DataType::String),
+        "VARCHAR" | "CHARACTER VARYING" => {
             let n = params
                 .and_then(|p| p.trim().parse::<u32>().ok())
                 .unwrap_or(65533);
@@ -135,9 +141,9 @@ pub fn parse_data_type(raw: &str) -> Option<DataType> {
                 .unwrap_or(1);
             Some(DataType::Char(n))
         }
-        "BINARY" | "VARBINARY" => Some(DataType::Binary),
+        "BINARY" | "VARBINARY" | "BYTEA" => Some(DataType::Binary),
         "DATE" | "DATEV2" => Some(DataType::Date),
-        "DATETIME" | "DATETIMEV2" | "TIMESTAMP" => {
+        "DATETIME" | "DATETIMEV2" | "TIMESTAMP" | "TIMESTAMP WITHOUT TIME ZONE" => {
             let precision = params
                 .and_then(|p| p.trim().parse::<u8>().ok())
                 .unwrap_or(0);
@@ -146,7 +152,7 @@ pub fn parse_data_type(raw: &str) -> Option<DataType> {
                 tz: TimestampTz::Ntz,
             })
         }
-        "TIMESTAMPTZ" => {
+        "TIMESTAMPTZ" | "TIMESTAMP WITH TIME ZONE" => {
             let precision = params
                 .and_then(|p| p.trim().parse::<u8>().ok())
                 .unwrap_or(6);

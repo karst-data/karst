@@ -1192,3 +1192,217 @@ fn project_vars_precedence_and_tenant_fingerprint_isolation() {
         .iter()
         .any(|s| s.sql.contains("tenant_acme") && s.sql.contains("BUCKETS 16")));
 }
+
+#[test]
+fn atlas_hcl_catalog_sync_parses_pg_tables_and_arrays() {
+    use karst_core::{sync_catalog_from_atlas_hcl_str, AtlasHclSyncOptions};
+    use karst_semantics::{DataType, StorageKind};
+
+    let hcl = r#"
+schema "tenant" {}
+schema "modelregistry" {}
+
+table "tenantservice__entitlements" {
+  schema = schema.tenant
+  column "singleton" {
+    type    = boolean
+    null    = false
+    default = true
+  }
+  column "scopes" {
+    type = sql("text[]")
+    null = false
+  }
+  column "external_id" {
+    type = uuid
+    null = true
+  }
+  primary_key {
+    columns = [column.singleton]
+  }
+  check "one_row" {
+    expr = "singleton"
+  }
+}
+
+table "model_versions" {
+  schema = schema.modelregistry
+  column "program_type_key" {
+    null = false
+    type = text
+  }
+  column "released_at" {
+    null    = false
+    type    = timestamptz
+    default = sql("now()")
+  }
+}
+"#;
+
+    let mut vars = BTreeMap::new();
+    vars.insert("TENANT_SLUG".to_string(), "acme".to_string());
+    let opts = AtlasHclSyncOptions::default();
+    let snap = sync_catalog_from_atlas_hcl_str(hcl, &vars, &opts).expect("atlas hcl parses");
+
+    assert_eq!(snap.tables.len(), 2);
+    let ent_key = CanonicalTableRef {
+        metalake: None,
+        catalog: Some("clinical_oltp".to_string()),
+        schema: Some("tenant_acme".to_string()),
+        table: "tenantservice__entitlements".to_string(),
+    };
+    let ent = snap.tables.get(&ent_key).expect("entitlements table");
+    assert_eq!(ent.storage, StorageKind::Jdbc);
+    assert!(ent.tags.contains("source:atlas_hcl"));
+    assert_eq!(ent.columns.len(), 3);
+    assert_eq!(ent.columns[0].name, "singleton");
+    assert_eq!(ent.columns[0].data_type, DataType::Boolean);
+    assert!(!ent.columns[0].nullable);
+    assert_eq!(ent.columns[1].name, "scopes");
+    assert_eq!(
+        ent.columns[1].data_type,
+        DataType::Array(Box::new(DataType::String))
+    );
+    assert_eq!(ent.columns[2].name, "external_id");
+    assert_eq!(ent.columns[2].data_type, DataType::String);
+    assert!(ent.columns[2].nullable);
+
+    let mv_key = CanonicalTableRef {
+        metalake: None,
+        catalog: Some("clinical_oltp".to_string()),
+        schema: Some("modelregistry".to_string()),
+        table: "model_versions".to_string(),
+    };
+    assert!(snap.tables.contains_key(&mv_key));
+}
+
+#[test]
+fn proto_schema_catalog_sync_flattens_inline_nested_and_emits_dual_catalogs() {
+    use karst_core::{sync_catalog_from_proto_sources, ProtoCatalogSyncOptions};
+    use karst_semantics::{DataType, StorageKind};
+
+    let common_proto = r#"
+syntax = "proto3";
+package azra.clinical.eligibility.v1;
+
+message SkillProvenance {
+  string skill_name = 1 [(azra.common.v1.column_meta) = {
+    doris_type: "VARCHAR(64)"
+    iceberg_type: "STRING"
+  }];
+  optional float skill_confidence = 2 [(azra.common.v1.column_meta) = {
+    doris_type: "FLOAT"
+    iceberg_type: "FLOAT"
+  }];
+}
+"#;
+
+    let table_proto = r#"
+syntax = "proto3";
+package azra.clinical.eligibility.v1;
+
+message EligibilityCriterionResult {
+  option (azra.common.v1.table_meta) = {
+    table_name: "eligibility_criterion_results"
+    database_scope: LAKEHOUSE_DATABASE_SCOPE_TENANT
+    sync_tier: LAKEHOUSE_SYNC_TIER_WHOLE_TABLE
+    partition_by_columns: ["event_month"]
+    writer_service: "eligibility-worker"
+    reader_services: ["cohort-explorer-wk", "shell-bff"]
+  };
+
+  string patient_id = 1 [
+    (buf.validate.field) = { string: { min_len: 1 } },
+    (azra.common.v1.column_meta) = {
+      doris_type: "VARCHAR(64)"
+      iceberg_type: "STRING"
+      nullable: false
+    }
+  ];
+  string subword_count = 2 [(azra.common.v1.column_meta) = {
+    doris_type: "INT"
+    iceberg_type: "INT"
+    column_name: "token_count"
+  }];
+  SkillProvenance skill_provenance = 3 [(azra.common.v1.column_meta) = {
+    inline_nested: true
+  }];
+  string event_month = 4 [(azra.common.v1.column_meta) = {
+    doris_type: "DATEV2"
+    iceberg_type: "DATE"
+    is_partition_key: true
+  }];
+}
+
+message ClinicalConceptSearch {
+  option (azra.common.v1.table_meta) = {
+    table_name: "clinical_concept_search"
+    database_scope: LAKEHOUSE_DATABASE_SCOPE_GLOBAL_TERMINOLOGY_RAG
+    sync_tier: LAKEHOUSE_SYNC_TIER_INTERNAL_ONLY
+  };
+  string concept_id = 1 [(azra.common.v1.column_meta) = {
+    doris_type: "VARCHAR(64)"
+    nullable: false
+  }];
+}
+"#;
+
+    let mut vars = BTreeMap::new();
+    vars.insert("TENANT_SLUG".to_string(), "acme".to_string());
+    let opts = ProtoCatalogSyncOptions::default();
+    let snap = sync_catalog_from_proto_sources(&[common_proto, table_proto], &vars, &opts)
+        .expect("proto sources sync");
+
+    let doris_key = CanonicalTableRef {
+        metalake: None,
+        catalog: Some("internal".to_string()),
+        schema: Some("tenant_acme".to_string()),
+        table: "eligibility_criterion_results".to_string(),
+    };
+    let ice_key = CanonicalTableRef {
+        metalake: None,
+        catalog: Some("azra_lake".to_string()),
+        schema: Some("tenant_acme".to_string()),
+        table: "eligibility_criterion_results".to_string(),
+    };
+    let rag_key = CanonicalTableRef {
+        metalake: None,
+        catalog: Some("internal".to_string()),
+        schema: Some("terminology_rag".to_string()),
+        table: "clinical_concept_search".to_string(),
+    };
+
+    let doris_tbl = snap.tables.get(&doris_key).expect("doris proto table");
+    assert_eq!(doris_tbl.storage, StorageKind::DorisInternal);
+    assert_eq!(doris_tbl.partition_keys, vec!["event_month".to_string()]);
+    assert!(doris_tbl.tags.contains("source:proto"));
+    assert!(doris_tbl.tags.contains("writer:eligibility-worker"));
+    assert!(doris_tbl.tags.contains("reader:cohort-explorer-wk"));
+    let col_names: Vec<&str> = doris_tbl.columns.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(
+        col_names,
+        vec![
+            "patient_id",
+            "token_count",
+            "skill_name",
+            "skill_confidence",
+            "event_month"
+        ]
+    );
+    assert_eq!(doris_tbl.columns[0].data_type, DataType::VarChar(64));
+    assert!(!doris_tbl.columns[0].nullable);
+    assert_eq!(doris_tbl.columns[4].data_type, DataType::Date);
+
+    let ice_tbl = snap.tables.get(&ice_key).expect("iceberg proto table");
+    assert_eq!(ice_tbl.storage, StorageKind::Iceberg);
+    assert_eq!(ice_tbl.columns[0].data_type, DataType::String);
+
+    let rag_tbl = snap.tables.get(&rag_key).expect("rag proto table");
+    assert_eq!(rag_tbl.storage, StorageKind::DorisInternal);
+    assert!(!snap.tables.contains_key(&CanonicalTableRef {
+        metalake: None,
+        catalog: Some("azra_lake".to_string()),
+        schema: Some("terminology_rag".to_string()),
+        table: "clinical_concept_search".to_string(),
+    }));
+}

@@ -323,6 +323,7 @@ pub fn hover_at(
             StorageKind::Iceberg => "iceberg",
             StorageKind::Hive => "hive",
             StorageKind::Paimon => "paimon",
+            StorageKind::Jdbc => "jdbc",
         };
         let mut md = format!(
             "**Catalog Table** `{}` (`{storage_label}`)",
