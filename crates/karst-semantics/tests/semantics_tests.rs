@@ -77,6 +77,50 @@ fn iceberg_lossless_widening_prevents_false_drift() {
         &DataType::Int,
         StorageTarget::DorisInternal
     ));
+    assert!(types_equivalent_for_target(
+        &DataType::Timestamp {
+            precision: 6,
+            tz: TimestampTz::Utc,
+        },
+        &DataType::Timestamp {
+            precision: 0,
+            tz: TimestampTz::Ntz,
+        },
+        target
+    ));
+    assert!(types_equivalent_for_target(
+        &DataType::Timestamp {
+            precision: 6,
+            tz: TimestampTz::Utc,
+        },
+        &DataType::Timestamp {
+            precision: 6,
+            tz: TimestampTz::Ntz,
+        },
+        target
+    ));
+    assert!(!types_equivalent_for_target(
+        &DataType::Timestamp {
+            precision: 6,
+            tz: TimestampTz::Utc,
+        },
+        &DataType::Timestamp {
+            precision: 3,
+            tz: TimestampTz::Ntz,
+        },
+        target
+    ));
+    assert!(!types_equivalent_for_target(
+        &DataType::Timestamp {
+            precision: 6,
+            tz: TimestampTz::Utc,
+        },
+        &DataType::Timestamp {
+            precision: 6,
+            tz: TimestampTz::Ntz,
+        },
+        StorageTarget::DorisInternal
+    ));
 }
 
 #[test]

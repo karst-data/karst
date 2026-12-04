@@ -1634,3 +1634,97 @@ fn contract_drift_detects_missing_tables_type_mismatches_and_iceberg_widening() 
     assert!(json.contains("\"has_breaking_drift\": true"));
     assert!(json.contains("\"missing_columns\": [\"age\"]"));
 }
+
+#[test]
+fn proto_schema_infers_proto3_timestamp_date_nullability_and_buf_required() {
+    use karst_core::{sync_catalog_from_proto_sources, ProtoCatalogSyncOptions};
+
+    let proto = r#"
+syntax = "proto3";
+package azra.clinical.v1;
+
+message EventTimingRecord {
+  option (azra.common.v1.table_meta) = {
+    table_name: "event_timing_records"
+    database_scope: LAKEHOUSE_DATABASE_SCOPE_TENANT
+    sync_tier: LAKEHOUSE_SYNC_TIER_WHOLE_TABLE
+    unique_key_columns: ["patient_id", "event_date"]
+  };
+
+  string patient_id = 1 [(azra.common.v1.column_meta) = {
+    doris_type: "VARCHAR(64)"
+    iceberg_type: "STRING"
+  }];
+  google.type.Date event_date = 2 [(azra.common.v1.column_meta) = {
+    doris_type: "DATEV2"
+    iceberg_type: "DATE"
+  }];
+  google.type.Date optional_followup_date = 3 [(azra.common.v1.column_meta) = {
+    doris_type: "DATEV2"
+    iceberg_type: "DATE"
+  }];
+  google.protobuf.Timestamp observed_at = 4 [(azra.common.v1.column_meta) = {
+    doris_type: "DATETIMEV2(6)"
+    iceberg_type: "TIMESTAMPTZ"
+  }];
+  google.protobuf.Timestamp ingested_at = 5 [
+    (buf.validate.field).required = true,
+    (azra.common.v1.column_meta) = {
+      doris_type: "DATETIMEV2(6)"
+      iceberg_type: "TIMESTAMPTZ"
+    }
+  ];
+  google.protobuf.Timestamp recorded_at = 6 [
+    (buf.validate.field) = { required: true },
+    (azra.common.v1.column_meta) = {
+      doris_type: "DATETIMEV2(6)"
+      iceberg_type: "TIMESTAMPTZ"
+    }
+  ];
+  google.type.Date key_date = 7 [(azra.common.v1.column_meta) = {
+    doris_type: "DATEV2"
+    iceberg_type: "DATE"
+    is_unique_key: true
+  }];
+  optional string note = 8 [(azra.common.v1.column_meta) = {
+    doris_type: "VARCHAR(128)"
+    iceberg_type: "STRING"
+  }];
+  google.protobuf.Timestamp forced_non_null = 9 [(azra.common.v1.column_meta) = {
+    doris_type: "DATETIMEV2(6)"
+    iceberg_type: "TIMESTAMPTZ"
+    nullable: false
+  }];
+}
+"#;
+
+    let mut vars = BTreeMap::new();
+    vars.insert("TENANT_SLUG".to_string(), "acme".to_string());
+    let opts = ProtoCatalogSyncOptions::default();
+    let snap = sync_catalog_from_proto_sources(&[proto], &vars, &opts).expect("proto parses");
+
+    let doris_key = CanonicalTableRef {
+        metalake: None,
+        catalog: Some("internal".to_string()),
+        schema: Some("tenant_acme".to_string()),
+        table: "event_timing_records".to_string(),
+    };
+    let tbl = snap.tables.get(&doris_key).expect("event_timing_records");
+    let null_of = |name: &str| {
+        tbl.columns
+            .iter()
+            .find(|c| c.name == name)
+            .unwrap()
+            .nullable
+    };
+
+    assert!(!null_of("patient_id"));
+    assert!(!null_of("event_date"));
+    assert!(null_of("optional_followup_date"));
+    assert!(null_of("observed_at"));
+    assert!(!null_of("ingested_at"));
+    assert!(!null_of("recorded_at"));
+    assert!(!null_of("key_date"));
+    assert!(null_of("note"));
+    assert!(!null_of("forced_non_null"));
+}

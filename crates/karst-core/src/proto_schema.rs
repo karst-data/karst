@@ -191,6 +191,7 @@ struct TableMetaSpec {
     table_name: String,
     database_scope: String,
     sync_tier: String,
+    unique_key_columns: Vec<String>,
     partition_by_columns: Vec<String>,
     writer_service: String,
     reader_services: Vec<String>,
@@ -204,6 +205,7 @@ struct ColumnMetaSpec {
     nullable: Option<bool>,
     inline_nested: bool,
     is_partition_key: bool,
+    is_unique_key: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -213,6 +215,7 @@ struct ParsedField {
     is_optional: bool,
     is_repeated: bool,
     is_map: bool,
+    is_buf_required: bool,
     column_meta: Option<ColumnMetaSpec>,
 }
 
@@ -376,6 +379,10 @@ impl ProtoParser {
                                 spec.writer_service = s;
                             }
                         }
+                        "unique_key_columns" => {
+                            spec.unique_key_columns
+                                .extend(self.read_textproto_strings()?);
+                        }
                         "partition_by_columns" => {
                             spec.partition_by_columns
                                 .extend(self.read_textproto_strings()?);
@@ -431,6 +438,11 @@ impl ProtoParser {
                         "is_partition_key" => {
                             if let Some(v) = self.read_textproto_strings()?.into_iter().next() {
                                 spec.is_partition_key = v.eq_ignore_ascii_case("true");
+                            }
+                        }
+                        "is_unique_key" => {
+                            if let Some(v) = self.read_textproto_strings()?.into_iter().next() {
+                                spec.is_unique_key = v.eq_ignore_ascii_case("true");
                             }
                         }
                         _ => self.skip_textproto_value()?,
@@ -512,11 +524,47 @@ impl ProtoParser {
         }
     }
 
-    fn parse_field_options(&mut self) -> Result<Option<ColumnMetaSpec>, String> {
+    fn parse_buf_validate_required_block(&mut self) -> Result<bool, String> {
+        if !self.eat(&ProtoTok::LBrace) {
+            return Err("expected `{` for `buf.validate.field`".to_string());
+        }
+        let mut required = false;
+        let mut depth = 1usize;
+        while depth > 0 {
+            match self.peek().cloned() {
+                Some(ProtoTok::LBrace) => {
+                    depth += 1;
+                    self.next();
+                }
+                Some(ProtoTok::RBrace) => {
+                    depth -= 1;
+                    self.next();
+                }
+                Some(ProtoTok::Ident(k)) if depth == 1 && k == "required" => {
+                    self.next();
+                    let _ = self.eat(&ProtoTok::Colon);
+                    if let Some(ProtoTok::Ident(v)) = self.peek() {
+                        if v.eq_ignore_ascii_case("true") {
+                            required = true;
+                        }
+                        self.next();
+                    }
+                }
+                Some(_) => {
+                    self.next();
+                }
+                None => return Err("unexpected EOF in `buf.validate.field`".to_string()),
+            }
+        }
+        Ok(required)
+    }
+
+    fn parse_field_options(&mut self) -> Result<(Option<ColumnMetaSpec>, bool), String> {
         if !self.eat(&ProtoTok::LBracket) {
-            return Ok(None);
+            return Ok((None, false));
         }
         let mut found = None;
+        let mut is_buf_required = false;
         while !matches!(self.peek(), Some(ProtoTok::RBracket) | None) {
             if self.eat(&ProtoTok::Comma) {
                 continue;
@@ -524,8 +572,22 @@ impl ProtoParser {
             let opt_name = self.parse_option_name();
             if self.eat(&ProtoTok::Eq) {
                 let is_col_meta = opt_name == "column_meta" || opt_name.ends_with(".column_meta");
+                let is_validate_block =
+                    opt_name == "buf.validate.field" || opt_name.ends_with(".buf.validate.field");
+                let is_validate_required = opt_name == "buf.validate.field.required"
+                    || opt_name.ends_with(".buf.validate.field.required");
                 if is_col_meta && matches!(self.peek(), Some(ProtoTok::LBrace)) {
                     found = Some(self.parse_column_meta_block()?);
+                } else if is_validate_block && matches!(self.peek(), Some(ProtoTok::LBrace)) {
+                    if self.parse_buf_validate_required_block()? {
+                        is_buf_required = true;
+                    }
+                } else if is_validate_required {
+                    if matches!(self.peek(), Some(ProtoTok::Ident(v)) if v.eq_ignore_ascii_case("true"))
+                    {
+                        is_buf_required = true;
+                    }
+                    self.skip_option_rhs_until_comma_or_rbracket();
                 } else {
                     self.skip_option_rhs_until_comma_or_rbracket();
                 }
@@ -534,7 +596,7 @@ impl ProtoParser {
             }
         }
         self.eat(&ProtoTok::RBracket);
-        Ok(found)
+        Ok((found, is_buf_required))
     }
 
     fn parse_message_body(
@@ -675,10 +737,10 @@ impl ProtoParser {
         // consume tag number
         let _ = self.next();
 
-        let column_meta = if matches!(self.peek(), Some(ProtoTok::LBracket)) {
+        let (column_meta, is_buf_required) = if matches!(self.peek(), Some(ProtoTok::LBracket)) {
             self.parse_field_options()?
         } else {
-            None
+            (None, false)
         };
         let _ = self.eat(&ProtoTok::Semi);
 
@@ -688,6 +750,7 @@ impl ProtoParser {
             is_optional,
             is_repeated,
             is_map,
+            is_buf_required,
             column_meta,
         }))
     }
@@ -787,34 +850,31 @@ fn resolve_message_ref<'a>(
     }
 }
 
+struct ColumnCollectCtx<'a> {
+    messages: &'a BTreeMap<String, ParsedMessage>,
+    for_iceberg: bool,
+    unique_keys: &'a BTreeSet<String>,
+    visited: BTreeSet<String>,
+    columns: Vec<ColumnMeta>,
+    partition_keys: Vec<String>,
+}
+
 fn collect_resolved_columns(
     msg: &ParsedMessage,
-    messages: &BTreeMap<String, ParsedMessage>,
-    for_iceberg: bool,
     include_unannotated_scalars: bool,
-    visited: &mut BTreeSet<String>,
-    out_cols: &mut Vec<ColumnMeta>,
-    out_partition_keys: &mut Vec<String>,
+    ctx: &mut ColumnCollectCtx<'_>,
 ) {
-    if !visited.insert(msg.fqn.clone()) {
+    if !ctx.visited.insert(msg.fqn.clone()) {
         return;
     }
 
     for field in &msg.fields {
         if let Some(cm) = &field.column_meta {
             if cm.inline_nested {
-                if let Some(nested) = resolve_message_ref(messages, msg, &field.field_type) {
+                if let Some(nested) = resolve_message_ref(ctx.messages, msg, &field.field_type) {
                     let include_nested_unannotated =
                         !nested.fields.iter().any(|f| f.column_meta.is_some());
-                    collect_resolved_columns(
-                        nested,
-                        messages,
-                        for_iceberg,
-                        include_nested_unannotated,
-                        visited,
-                        out_cols,
-                        out_partition_keys,
-                    );
+                    collect_resolved_columns(nested, include_nested_unannotated, ctx);
                 }
                 continue;
             }
@@ -829,14 +889,25 @@ fn collect_resolved_columns(
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| field.name.clone());
 
+        let is_unique = field.column_meta.as_ref().is_some_and(|c| c.is_unique_key)
+            || ctx.unique_keys.contains(&col_name.to_ascii_lowercase());
+        let is_message_type = matches!(
+            field.field_type.as_str(),
+            "google.protobuf.Timestamp" | "Timestamp" | "google.type.Date" | "Date"
+        );
+        let inferred_nullable = if is_message_type {
+            !is_unique && !field.is_buf_required
+        } else {
+            field.is_optional && !is_unique
+        };
         let nullable = field
             .column_meta
             .as_ref()
             .and_then(|c| c.nullable)
-            .unwrap_or(field.is_optional);
+            .unwrap_or(inferred_nullable);
 
         let preferred_str = field.column_meta.as_ref().and_then(|c| {
-            if for_iceberg {
+            if ctx.for_iceberg {
                 c.iceberg_type.as_deref().or(c.doris_type.as_deref())
             } else {
                 c.doris_type.as_deref().or(c.iceberg_type.as_deref())
@@ -851,12 +922,12 @@ fn collect_resolved_columns(
             .column_meta
             .as_ref()
             .is_some_and(|c| c.is_partition_key)
-            && !out_partition_keys.contains(&col_name)
+            && !ctx.partition_keys.contains(&col_name)
         {
-            out_partition_keys.push(col_name.clone());
+            ctx.partition_keys.push(col_name.clone());
         }
 
-        out_cols.push(ColumnMeta {
+        ctx.columns.push(ColumnMeta {
             name: col_name,
             data_type,
             nullable,
@@ -865,7 +936,7 @@ fn collect_resolved_columns(
         });
     }
 
-    visited.remove(&msg.fqn);
+    ctx.visited.remove(&msg.fqn);
 }
 
 fn target_catalogs_for_scope(
@@ -998,22 +1069,26 @@ pub fn sync_catalog_from_proto_sources(
             tags.insert(format!("sync_tier:{}", tmeta.sync_tier.trim()));
         }
 
+        let unique_keys: BTreeSet<String> = tmeta
+            .unique_key_columns
+            .iter()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .collect();
+
         let targets =
             target_catalogs_for_scope(&tmeta.database_scope, &tmeta.sync_tier, vars, options);
         for (catalog, schema, storage) in targets {
-            let for_iceberg = storage == StorageKind::Iceberg;
-            let mut columns = Vec::new();
-            let mut partition_keys = tmeta.partition_by_columns.clone();
-            let mut visited = BTreeSet::new();
-            collect_resolved_columns(
-                msg,
-                &messages,
-                for_iceberg,
-                include_unannotated,
-                &mut visited,
-                &mut columns,
-                &mut partition_keys,
-            );
+            let mut ctx = ColumnCollectCtx {
+                messages: &messages,
+                for_iceberg: storage == StorageKind::Iceberg,
+                unique_keys: &unique_keys,
+                visited: BTreeSet::new(),
+                columns: Vec::new(),
+                partition_keys: tmeta.partition_by_columns.clone(),
+            };
+            collect_resolved_columns(msg, include_unannotated, &mut ctx);
+            let columns = ctx.columns;
+            let partition_keys = ctx.partition_keys;
 
             let canonical = CanonicalTableRef {
                 metalake: metalake.clone(),
