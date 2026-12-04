@@ -1,0 +1,71 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            install_deps: sudo apt-get update && sudo apt-get install -y libsqlite3-dev pkg-config
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            install_deps: sudo apt-get update && sudo apt-get install -y libsqlite3-dev pkg-config
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            install_deps: ""
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install system SQLite dependencies
+        if: matrix.install_deps != ''
+        run: ${{ matrix.install_deps }}
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+      - name: Build standalone karst binary
+        run: cargo build --release --locked -p karst-cli
+      - name: Package release archive
+        shell: bash
+        run: |
+          mkdir -p dist
+          cp target/release/karst dist/karst
+          tar -C dist -czf "karst-${{ matrix.target }}.tar.gz" karst
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum "karst-${{ matrix.target }}.tar.gz" > "karst-${{ matrix.target }}.tar.gz.sha256"
+          else
+            shasum -a 256 "karst-${{ matrix.target }}.tar.gz" > "karst-${{ matrix.target }}.tar.gz.sha256"
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: karst-${{ matrix.target }}
+          path: |
+            karst-${{ matrix.target }}.tar.gz
+            karst-${{ matrix.target }}.tar.gz.sha256
+
+  release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Combine checksums
+        run: cat artifacts/*.sha256 > artifacts/checksums.txt
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            artifacts/*.tar.gz
+            artifacts/checksums.txt

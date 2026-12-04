@@ -30,9 +30,27 @@ Reference Go SDK worker package wrapping Karst's `export-steps` / `exec-step` co
 
 See [temporal/go/README.md](temporal/go/README.md) for usage details.
 
+## Install & Build
+
+Install the standalone `karst` binary onto your `$PATH` (no `cargo run` needed):
+
+```sh
+# Install via Nix profile (recommended)
+nix profile install github:karst-data/karst
+# Or from a local checkout:
+nix profile install .
+
+# Build locally into ./result/bin/karst or run ephemeral via Nix
+nix build
+nix run . -- --help
+
+# Or install via Cargo inside the Nix dev shell
+nix develop -c cargo install --path crates/karst-cli --locked
+```
+
 ## Quickstart
 
-Run builds, checks, and tests inside the Nix development shell:
+Run builds, checks, and tests inside the Nix development shell (which puts `target/release` and `target/debug` on `PATH`):
 
 ```sh
 nix develop -c cargo test --workspace
@@ -43,50 +61,51 @@ nix build
 ### Common CLI Commands
 
 ```sh
+# All commands below run with `karst` on PATH (or substitute `cargo run -q -p karst-cli -- ...` before installing).
 # Scaffold a project, inspect model DAG (full or subgraph), plan, and trace column lineage
 # See also `examples/multi_tenant/` for `[vars]` and `[environments.<env>.vars]` templating.
-cargo run -q -p karst-cli -- init my_project
-cargo run -q -p karst-cli -- dag examples/lakehouse [--select +orders_daily_mv] [--env <env>] [--var KEY=VAL] [--dot | --json]
-cargo run -q -p karst-cli -- docs examples/lakehouse [--select <sel>] [--env <env>] [--var KEY=VAL] [--format <md|json>] [--out catalog.md]
-cargo run -q -p karst-cli -- inspect examples/lakehouse [--model <name>] [--env <env>] [--var KEY=VAL] [--json]
-cargo run -q -p karst-cli -- validate examples/lakehouse [--env prod] [--var KEY=VAL] [--plugin /path/to/plugin.wasm] [--json]
-cargo run -q -p karst-cli -- ci-check examples/lakehouse [--env prod] [--var KEY=VAL] [--plugin /path/to/plugin.wasm] [--check-fmt] [--json]
-cargo run -q -p karst-cli -- impact examples/lakehouse --changed macros/math.sql [--env prod] [--var KEY=VAL] [--json]
-cargo run -q -p karst-cli -- lint examples/lakehouse [--doris-policy] [--forbid-types jsonb,variant] [--env <env>] [--var KEY=VAL] [--strict] [--json]
-cargo run -q -p karst-cli -- stats examples/lakehouse [--env prod] [--var KEY=VAL] [--json]
-cargo run -q -p karst-cli -- plan examples/lakehouse [--state karst.db] [--env <env>] [--var KEY=VAL] [--select silver.orders+] [--live-ddl-dir ddls/] [--restate]
-cargo run -q -p karst-cli -- explain examples/lakehouse [--select <sel>] [--state karst.db] [--env <env>] [--var KEY=VAL] [--json]
-cargo run -q -p karst-cli -- plan examples/lakehouse --plugin /path/to/plugin.wasm
-cargo run -q -p karst-cli -- lineage examples/lakehouse <model>.<column> [--upstream | --downstream | --both] [--env <env>] [--var KEY=VAL] [--json]
-cargo run -q -p karst-cli -- render examples/lakehouse [--state karst.db] [--env <env>] [--var KEY=VAL] [--select <sel>] [--live-ddl-dir ddls/]
+karst init my_project
+karst dag examples/lakehouse [--select +orders_daily_mv] [--env <env>] [--var KEY=VAL] [--dot | --json]
+karst docs examples/lakehouse [--select <sel>] [--env <env>] [--var KEY=VAL] [--format <md|json>] [--out catalog.md]
+karst inspect examples/lakehouse [--model <name>] [--env <env>] [--var KEY=VAL] [--json]
+karst validate examples/lakehouse [--env prod] [--var KEY=VAL] [--plugin /path/to/plugin.wasm] [--json]
+karst ci-check examples/lakehouse [--env prod] [--var KEY=VAL] [--plugin /path/to/plugin.wasm] [--check-fmt] [--json]
+karst impact examples/lakehouse --changed macros/math.sql [--env prod] [--var KEY=VAL] [--json]
+karst lint examples/lakehouse [--doris-policy] [--forbid-types jsonb,variant] [--env <env>] [--var KEY=VAL] [--strict] [--json]
+karst stats examples/lakehouse [--env prod] [--var KEY=VAL] [--json]
+karst plan examples/lakehouse [--state karst.db] [--env <env>] [--var KEY=VAL] [--select silver.orders+] [--live-ddl-dir ddls/] [--restate]
+karst explain examples/lakehouse [--select <sel>] [--state karst.db] [--env <env>] [--var KEY=VAL] [--json]
+karst plan examples/lakehouse --plugin /path/to/plugin.wasm
+karst lineage examples/lakehouse <model>.<column> [--upstream | --downstream | --both] [--env <env>] [--var KEY=VAL] [--json]
+karst render examples/lakehouse [--state karst.db] [--env <env>] [--var KEY=VAL] [--select <sel>] [--live-ddl-dir ddls/]
 
 # Execute, apply (with optional TTL, subgraph selection, online-alter, or restate), inspect, rollback, and GC
-cargo run -q -p karst-cli -- apply examples/lakehouse --state karst.db [--env pr_42 --ttl 3600] [--select <sel>] [--live-ddl-dir ddls/] [--restate] --dry-run
-cargo run -q -p karst-cli -- status --state postgres://postgres:secret@127.0.0.1:5432/karst --env prod
-cargo run -q -p karst-cli -- envs --state karst.db
-cargo run -q -p karst-cli -- diff --state karst.db --from prod --to pr_99 [--json]
-cargo run -q -p karst-cli -- table-diff --source prod.orders --target pr_99.orders --key order_id [--columns amount,status] <--render-only | --dry-run> [--json]
-cargo run -q -p karst-cli -- history --state karst.db --env prod --limit 20
-cargo run -q -p karst-cli -- rollback --state karst.db --env pr_42 --dry-run
-cargo run -q -p karst-cli -- expire-env --state karst.db --env pr_42
-cargo run -q -p karst-cli -- gc --state karst.db --keep-recent 3 --dry-run
-cargo run -q -p karst-cli -- test examples/lakehouse [--env <env>] [--var KEY=VAL] --render-only
-cargo run -q -p karst-cli -- audit examples/lakehouse [--model <name>] [--env <env>] [--var KEY=VAL] [--state karst.db] <--render-only | --dry-run | --doris-host <h>> [--json]
+karst apply examples/lakehouse --state karst.db [--env pr_42 --ttl 3600] [--select <sel>] [--live-ddl-dir ddls/] [--restate] --dry-run
+karst status --state postgres://postgres:secret@127.0.0.1:5432/karst --env prod
+karst envs --state karst.db
+karst diff --state karst.db --from prod --to pr_99 [--json]
+karst table-diff --source prod.orders --target pr_99.orders --key order_id [--columns amount,status] <--render-only | --dry-run> [--json]
+karst history --state karst.db --env prod --limit 20
+karst rollback --state karst.db --env pr_42 --dry-run
+karst expire-env --state karst.db --env pr_42
+karst gc --state karst.db --keep-recent 3 --dry-run
+karst test examples/lakehouse [--env <env>] [--var KEY=VAL] --render-only
+karst audit examples/lakehouse [--model <name>] [--env <env>] [--var KEY=VAL] [--state karst.db] <--render-only | --dry-run | --doris-host <h>> [--json]
 
 # Catalog sync (Gravitino, live Doris, or offline DDL/Atlas HCL/Proto dirs), drift, Stream Load, dialects, Temporal steps, and WASM plugins
-cargo run -q -p karst-cli -- catalog-sync --gravitino <url> --metalake <ml> --catalog <cat> --schema <sch>
-cargo run -q -p karst-cli -- catalog-sync [--ddl-dir platform_ddl/]... [--atlas-hcl-dir schemas/]... [--proto-dir proto/]... --var TENANT_SLUG=acme --var TENANT_BUCKETS=8 [--iceberg-catalog azra_lake] [--jdbc-catalog clinical_oltp] --out catalog.toml
-cargo run -q -p karst-cli -- drift examples/lakehouse --model <name> [--env <env>] [--var KEY=VAL] <--live-ddl <sql_file> | --doris-host <h> | --proto-dir <dir> | --atlas-hcl-dir <dir> | --contract-catalog <toml>> [--strict] [--json]
-cargo run -q -p karst-cli -- drift --proto-dir proto/ --ddl-dir ddls/ --var TENANT_SLUG=acme [--strict] [--json]
-cargo run -q -p karst-cli -- stream-load data.csv --database <db> --table <tbl> --fe-host <h> [--dry-run]
-cargo run -q -p karst-cli -- fmt examples/lakehouse/models [--check | --write]
-cargo run -q -p karst-cli -- transpile query.sql --from <postgres|spark|hive|trino|snowflake|bigquery|clickhouse|duckdb|mysql|redshift|tsql|oracle|databricks|sqlite|starrocks|doris> --explain
-cargo run -q -p karst-cli -- migrate legacy_sql_dir/ --from snowflake --out migrated_dir/ [--dry-run] [--json]
-cargo run -q -p karst-cli -- plugin inspect /path/to/plugin.wasm
-cargo run -q -p karst-cli -- export-steps examples/lakehouse --env prod --state karst.db [--select <sel>] [--live-ddl-dir ddls/] --workflow-id env-apply-prod
-cargo run -q -p karst-cli -- exec-step --payload step.json [--project examples/lakehouse] --dry-run
-cargo run -q -p karst-cli -- cancel-step --connection-id 42 --dry-run
-cargo run -q -p karst-cli -- lsp
+karst catalog-sync --gravitino <url> --metalake <ml> --catalog <cat> --schema <sch>
+karst catalog-sync [--ddl-dir platform_ddl/]... [--atlas-hcl-dir schemas/]... [--proto-dir proto/]... --var TENANT_SLUG=acme --var TENANT_BUCKETS=8 [--iceberg-catalog azra_lake] [--jdbc-catalog clinical_oltp] --out catalog.toml
+karst drift examples/lakehouse --model <name> [--env <env>] [--var KEY=VAL] <--live-ddl <sql_file> | --doris-host <h> | --proto-dir <dir> | --atlas-hcl-dir <dir> | --contract-catalog <toml>> [--strict] [--json]
+karst drift --proto-dir proto/ --ddl-dir ddls/ --var TENANT_SLUG=acme [--strict] [--json]
+karst stream-load data.csv --database <db> --table <tbl> --fe-host <h> [--dry-run]
+karst fmt examples/lakehouse/models [--check | --write]
+karst transpile query.sql --from <postgres|spark|hive|trino|snowflake|bigquery|clickhouse|duckdb|mysql|redshift|tsql|oracle|databricks|sqlite|starrocks|doris> --explain
+karst migrate legacy_sql_dir/ --from snowflake --out migrated_dir/ [--dry-run] [--json]
+karst plugin inspect /path/to/plugin.wasm
+karst export-steps examples/lakehouse --env prod --state karst.db [--select <sel>] [--live-ddl-dir ddls/] --workflow-id env-apply-prod
+karst exec-step --payload step.json [--project examples/lakehouse] --dry-run
+karst cancel-step --connection-id 42 --dry-run
+karst lsp
 ```
 
 ### Editor Integration
