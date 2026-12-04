@@ -1406,3 +1406,231 @@ message ClinicalConceptSearch {
         table: "clinical_concept_search".to_string(),
     }));
 }
+
+#[test]
+fn contract_drift_detects_missing_tables_type_mismatches_and_iceberg_widening() {
+    use karst_core::{diff_catalog_snapshots, diff_table_against_contract};
+    use karst_semantics::{ColumnMeta, DataType, StorageKind, TableMeta};
+    use std::collections::BTreeSet;
+
+    let mut expected = CatalogSnapshot::default();
+    let mut actual = CatalogSnapshot::default();
+
+    // 1. Iceberg lossless widening: SmallInt/VarChar vs Int/String should be clean
+    let ice_ref = CanonicalTableRef {
+        metalake: None,
+        catalog: Some("azra_lake".to_string()),
+        schema: Some("tenant_acme".to_string()),
+        table: "events".to_string(),
+    };
+    expected.tables.insert(
+        ice_ref.clone(),
+        TableMeta {
+            table: ice_ref.clone(),
+            storage: StorageKind::Iceberg,
+            columns: vec![
+                ColumnMeta {
+                    name: "id".to_string(),
+                    data_type: DataType::VarChar(64),
+                    nullable: false,
+                    comment: None,
+                    field_id: None,
+                },
+                ColumnMeta {
+                    name: "sev".to_string(),
+                    data_type: DataType::SmallInt,
+                    nullable: true,
+                    comment: None,
+                    field_id: None,
+                },
+            ],
+            partition_keys: Vec::new(),
+            properties: BTreeMap::new(),
+            tags: BTreeSet::new(),
+            upstream_version: None,
+        },
+    );
+    actual.tables.insert(
+        ice_ref.clone(),
+        TableMeta {
+            table: ice_ref,
+            storage: StorageKind::Iceberg,
+            columns: vec![
+                ColumnMeta {
+                    name: "id".to_string(),
+                    data_type: DataType::String,
+                    nullable: false,
+                    comment: None,
+                    field_id: None,
+                },
+                ColumnMeta {
+                    name: "sev".to_string(),
+                    data_type: DataType::Int,
+                    nullable: true,
+                    comment: None,
+                    field_id: None,
+                },
+            ],
+            partition_keys: Vec::new(),
+            properties: BTreeMap::new(),
+            tags: BTreeSet::new(),
+            upstream_version: None,
+        },
+    );
+
+    // 2. Doris table with missing column and type mismatch
+    let doris_ref = CanonicalTableRef {
+        metalake: None,
+        catalog: Some("internal".to_string()),
+        schema: Some("tenant_acme".to_string()),
+        table: "patients".to_string(),
+    };
+    expected.tables.insert(
+        doris_ref.clone(),
+        TableMeta {
+            table: doris_ref.clone(),
+            storage: StorageKind::DorisInternal,
+            columns: vec![
+                ColumnMeta {
+                    name: "patient_id".to_string(),
+                    data_type: DataType::VarChar(64),
+                    nullable: false,
+                    comment: None,
+                    field_id: None,
+                },
+                ColumnMeta {
+                    name: "age".to_string(),
+                    data_type: DataType::Int,
+                    nullable: true,
+                    comment: None,
+                    field_id: None,
+                },
+            ],
+            partition_keys: Vec::new(),
+            properties: BTreeMap::new(),
+            tags: BTreeSet::new(),
+            upstream_version: None,
+        },
+    );
+    actual.tables.insert(
+        doris_ref.clone(),
+        TableMeta {
+            table: doris_ref,
+            storage: StorageKind::DorisInternal,
+            columns: vec![
+                ColumnMeta {
+                    name: "patient_id".to_string(),
+                    data_type: DataType::BigInt,
+                    nullable: false,
+                    comment: None,
+                    field_id: None,
+                },
+                ColumnMeta {
+                    name: "extra_note".to_string(),
+                    data_type: DataType::String,
+                    nullable: true,
+                    comment: None,
+                    field_id: None,
+                },
+            ],
+            partition_keys: Vec::new(),
+            properties: BTreeMap::new(),
+            tags: BTreeSet::new(),
+            upstream_version: None,
+        },
+    );
+
+    // 3. Missing table in actual & extra table in actual
+    let missing_ref = CanonicalTableRef {
+        metalake: None,
+        catalog: Some("internal".to_string()),
+        schema: Some("tenant_acme".to_string()),
+        table: "absent_tbl".to_string(),
+    };
+    expected.tables.insert(
+        missing_ref.clone(),
+        TableMeta {
+            table: missing_ref,
+            storage: StorageKind::DorisInternal,
+            columns: Vec::new(),
+            partition_keys: Vec::new(),
+            properties: BTreeMap::new(),
+            tags: BTreeSet::new(),
+            upstream_version: None,
+        },
+    );
+    let extra_ref = CanonicalTableRef {
+        metalake: None,
+        catalog: Some("internal".to_string()),
+        schema: Some("tenant_acme".to_string()),
+        table: "scratch_tbl".to_string(),
+    };
+    actual.tables.insert(
+        extra_ref.clone(),
+        TableMeta {
+            table: extra_ref,
+            storage: StorageKind::DorisInternal,
+            columns: Vec::new(),
+            partition_keys: Vec::new(),
+            properties: BTreeMap::new(),
+            tags: BTreeSet::new(),
+            upstream_version: None,
+        },
+    );
+
+    let report = diff_catalog_snapshots(&expected, &actual);
+    assert_eq!(report.matched_tables, 1);
+    assert!(report.has_breaking_drift());
+    assert!(!report.is_clean());
+    assert_eq!(
+        report.missing_tables,
+        vec!["internal.tenant_acme.absent_tbl".to_string()]
+    );
+    assert_eq!(
+        report.extra_tables,
+        vec!["internal.tenant_acme.scratch_tbl".to_string()]
+    );
+    assert_eq!(report.table_diffs.len(), 1);
+    let td = &report.table_diffs[0];
+    assert_eq!(td.table, "internal.tenant_acme.patients");
+    assert_eq!(td.missing_columns, vec!["age".to_string()]);
+    assert_eq!(td.extra_columns, vec!["extra_note".to_string()]);
+    assert_eq!(td.type_mismatches.len(), 1);
+    assert_eq!(td.type_mismatches[0].column, "patient_id");
+
+    // Non-breaking diff check (extra column + nullability mismatch only -> has_breaking_drift == false)
+    let non_breaking = diff_table_against_contract(
+        "t",
+        StorageKind::DorisInternal,
+        &[ColumnMeta {
+            name: "id".to_string(),
+            data_type: DataType::Int,
+            nullable: false,
+            comment: None,
+            field_id: None,
+        }],
+        &[
+            ColumnMeta {
+                name: "id".to_string(),
+                data_type: DataType::Int,
+                nullable: true,
+                comment: None,
+                field_id: None,
+            },
+            ColumnMeta {
+                name: "note".to_string(),
+                data_type: DataType::String,
+                nullable: true,
+                comment: None,
+                field_id: None,
+            },
+        ],
+    );
+    assert!(!non_breaking.is_empty());
+    assert!(!non_breaking.has_breaking_drift());
+
+    let json = report.to_json();
+    assert!(json.contains("\"matched_tables\": 1"));
+    assert!(json.contains("\"has_breaking_drift\": true"));
+    assert!(json.contains("\"missing_columns\": [\"age\"]"));
+}

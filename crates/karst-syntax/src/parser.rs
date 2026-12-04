@@ -1326,6 +1326,16 @@ impl Parser<'_> {
                     type_parts.push(")".to_string());
                     self.advance();
                 }
+                TokenKind::Lt => {
+                    depth += 1;
+                    type_parts.push("<".to_string());
+                    self.advance();
+                }
+                TokenKind::Gt => {
+                    depth = depth.saturating_sub(1);
+                    type_parts.push(">".to_string());
+                    self.advance();
+                }
                 _ => {
                     type_parts.push(self.token_raw_text());
                     self.advance();
@@ -2810,10 +2820,13 @@ fn format_type_tokens(parts: &[String]) -> String {
             && p != ")"
             && p != "["
             && p != "]"
+            && p != "<"
+            && p != ">"
             && p != ","
             && p != "."
             && !parts[i - 1].ends_with('(')
             && !parts[i - 1].ends_with('[')
+            && !parts[i - 1].ends_with('<')
             && !parts[i - 1].ends_with('.')
         {
             out.push(' ');

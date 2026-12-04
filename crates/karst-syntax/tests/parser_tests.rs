@@ -606,3 +606,21 @@ FROM internal.terminology.icd10_codes;
     assert!(fmt2.diagnostics.is_empty());
     assert_eq!(fmt1.value, fmt2.value);
 }
+
+#[test]
+fn parses_generic_array_and_map_column_types_without_spaces() {
+    let sql = "CREATE TABLE t (embedding ARRAY<FLOAT> NOT NULL, tags ARRAY<VARCHAR(32)> NULL, attrs MAP<STRING, INT> NULL);";
+    let parsed = parse_file(sql);
+    assert!(
+        parsed.diagnostics.is_empty(),
+        "unexpected generic column type diagnostics: {:?}",
+        parsed.diagnostics
+    );
+    let FileItem::Statement(Statement::CreateTable(ct)) = &parsed.value[0] else {
+        panic!("expected CREATE TABLE");
+    };
+    assert_eq!(ct.columns.len(), 3);
+    assert_eq!(ct.columns[0].data_type, "ARRAY<FLOAT>");
+    assert_eq!(ct.columns[1].data_type, "ARRAY<VARCHAR(32)>");
+    assert_eq!(ct.columns[2].data_type, "MAP<STRING, INT>");
+}

@@ -1,6 +1,6 @@
 # karst Architecture RFC
 
-**Status:** Phases 1–4 Implemented (11 pure-Rust crates, zero crates.io dependencies)  
+**Status:** Phases 1–5 Implemented (11 pure-Rust crates, zero crates.io dependencies)  
 **Target Engines:** Apache Doris 4.x+ (Nereids) & Apache Iceberg (via Apache Gravitino)  
 **Orchestration:** Temporal (`EnvApplyWorkflow`, `EnvGcWorkflow`) + local `LocalExecutor`
 
@@ -29,12 +29,12 @@ SQL text
 Tokens + Byte Spans + TriviaStore + First-Class `/*+ ... */` Hints
   │
   ▼  [2. Pure Syntax Parser]  (karst-syntax)
-Surface AST + Diagnostics (non-fatal error recovery, zero I/O, LSP-ready)
+Surface AST + Diagnostics (non-fatal error recovery, Doris 4.x admin/cluster DDL, multi-tenant `${VAR}` templates, zero I/O, LSP-ready)
   │
   ▼  [3. Semantic Binder]  (karst-semantics)
 Resolved HIR (4-part TableRef, CatalogProvider, SELECT * expansion, canonical DataType, column lineage)
   │
-  ▼  [4. Composable Dialect Rewrite Passes]  (karst-dialects: Spark, Hive, Postgres, Trino, Snowflake, BigQuery, ClickHouse, DuckDB -> Doris 4.x)
+  ▼  [4. Composable Dialect Rewrite Passes]  (karst-dialects: Spark, Hive, Postgres, Trino, Snowflake, BigQuery, ClickHouse, DuckDB, MySQL, Redshift, T-SQL, Oracle, Databricks, SQLite, StarRocks -> Doris 4.x)
 Target-Normalized AST (date tokens, indexing, types, nulls)
   │
   ▼  [5. Unparser / Formatter]  (karst-syntax)
@@ -142,8 +142,15 @@ Every `TableRef` resolves via configured defaults in `karst.toml` to `(metalake?
 5. `PUT /api/metalakes/{ml}/catalogs/{cat}/schemas/{sch}/tables/{tbl}` (two-way metadata push-back on promotion)
 6. `GET /iceberg/v1/{prefix}/namespaces/{ns}/tables/{tbl}` (Iceberg `current-snapshot-id`, branches/tags, Iceberg field IDs)
 
-### Frozen `CatalogSnapshot`
+### Frozen `CatalogSnapshot` & Multi-Source Offline Contracts
 At the start of `plan`, `CatalogProvider` (`GravitinoCatalog`, `DorisCatalog`, or `StaticCatalog`) resolves all referenced external tables into a serializable `CatalogSnapshot`. All downstream binding, `SELECT *` expansion, hashing, and diffing run 100% offline against that frozen snapshot.
+
+`karst catalog-sync` can populate `catalog.toml` from live Gravitino/Doris or offline across:
+- `--ddl-dir` (repeatable): Doris 4.x & Iceberg SQL / `atlas-doris` migrations (`${VAR}` interpolated, external Iceberg catalog detection)
+- `--atlas-hcl-dir` (repeatable): Pure-Rust Atlas PostgreSQL `schema.hcl` importer (`StorageKind::Jdbc`, array/PG types, tenant schema rewriting)
+- `--proto-dir` (repeatable): Pure-Rust Protobuf contract importer parsing `(azra.common.v1.table_meta)` & `(azra.common.v1.column_meta)` with cross-file `inline_nested: true` flattening and scope-aware Doris/Iceberg emission
+
+`karst drift` validates both live/offline Doris physical DDL (`--live-ddl` / `--doris-host`) and schema contract drift (`--proto-dir`, `--atlas-hcl-dir`, `--contract-catalog` against `.ksql` models or `--ddl-dir` migrations with `--strict` and `--json`).
 
 ### Pluggable `VirtualEnvStrategy`
 - `DorisViewEnv` (v0 default): Physical hashed tables (`mesh__<schema>.<model>__<hash>`) exposed via Doris views (`CREATE OR REPLACE VIEW`). Works uniformly for Doris internal, Iceberg, and `HYBRID_TIERED` (`UNION ALL` with `view_cutoff_ts`).
@@ -195,4 +202,5 @@ Identical schema across local SQLite and production Postgres via `karst-state` (
 1. **Phase 1 — Compiler & Dry-Run Planner:** `karst-syntax` (Doris 4.x + Iceberg + `@macro` lexer/parser/formatter with non-fatal diagnostics), `karst-semantics` (4-part refs, type/drift guards, hint classification, CTE-aware dependencies, lineage), `karst-cli` (`parse`, `fmt`, `deps`, `check`, dry-run `plan`).
 2. **Phase 2 — Live Doris + Gravitino Engine:** `karst-catalog-gravitino`, `karst-catalog-doris`, `karst-state` (SQLite/Postgres), `karst-adapter-doris` (MySQL wire, Stream Load, `SHOW ALTER TABLE` polling, `KILL QUERY`), `DorisViewEnv`, `HYBRID_TIERED` + `MTMV`, CTE-injected `karst test`, `LocalExecutor` + Temporal step runner.
 3. **Phase 3 — WASM Plugins, Lakehouse Native Envs & Migration Dialects:** `karst-wasm` (pure-Rust WASM 1.0 ABI v1), `IcebergBranchWapEnv` / `IcebergViewEnv`, and composable source dialect rewrite passes (`Spark/Hive/Postgres/Trino/Snowflake/BigQuery/ClickHouse/DuckDB → Doris`) in `karst-dialects`.
-4. **Phase 4 — `SCD_TYPE_2` & Watermark Enforcement, Language Server, Lifecycle & Online Operations:** `SCD_TYPE_2` lifecycle rendering, watermark-aware `HYBRID_TIERED` backfill splitting & `EvictHotPartitions`, PostgreSQL Wire `StateStore` (`postgres://`), pure-Rust `karst-lsp` (`diagnostics`, `formatting`, `hover`, `definition`, `completion`, `documentSymbol`, `references`, `prepareRename`/`rename`, `workspaceSymbol`, `codeAction`, `semanticTokens`, `signatureHelp`), live Doris catalog sync (`karst-adapter-doris`), Gravitino promotion push-back, RFC 4180 CSV seeds (`karst init`), virtual env `envs`/`history`/`rollback`/`expire-env`/`--ttl`, state-aware incremental batching (`batch_size`, `lookback`, `--restate`), `--select` subgraph filtering with epoch-fenced `export-steps`, online `ALTER TABLE` auto-planning & `SHOW ALTER TABLE COLUMN` polling, stateful Temporal `PromoteEnvironment` & Go `ExportStepsActivity`, self-contained Temporal custom audits, `stream-load` CLI, downstream column lineage, standalone `audit`, `diff`, `docs`, `validate`, `migrate`, `inspect`, directory-aware `fmt`, full multi-dialect suite (`spark`, `hive`, `postgres`, `trino`, `snowflake`, `bigquery`, `clickhouse`, `duckdb`), and end-to-end CLI binary test coverage.
+4. **Phase 4 — `SCD_TYPE_2` & Watermark Enforcement, Language Server, Lifecycle & Online Operations:** `SCD_TYPE_2` lifecycle rendering, watermark-aware `HYBRID_TIERED` backfill splitting & `EvictHotPartitions`, PostgreSQL Wire `StateStore` (`postgres://`), pure-Rust `karst-lsp` (`diagnostics`, `formatting`, `hover`, `definition`, `completion`, `documentSymbol`, `references`, `prepareRename`/`rename`, `workspaceSymbol`, `codeAction`, `semanticTokens`, `signatureHelp`, `foldingRange`, `inlayHint`, `documentHighlight`, `selectionRange`, `codeLens`, `callHierarchy`, `documentLink`, `linkedEditingRange`), live Doris catalog sync (`karst-adapter-doris`), Gravitino promotion push-back, RFC 4180 CSV seeds (`karst init`), virtual env `envs`/`history`/`rollback`/`expire-env`/`--ttl`, state-aware incremental batching (`batch_size`, `lookback`, `--restate`), `--select` subgraph filtering with epoch-fenced `export-steps`, online `ALTER TABLE` auto-planning & `SHOW ALTER TABLE COLUMN` polling, stateful Temporal `PromoteEnvironment` & Go `ExportStepsActivity`, self-contained Temporal custom audits, `stream-load` CLI, downstream column lineage, standalone `audit`, `diff`, `table-diff`, `docs`, `validate`, `ci-check`, `impact`, `lint`, `stats`, `explain`, `migrate`, `inspect`, directory-aware `fmt`, full multi-dialect suite (`spark`, `hive`, `postgres`, `trino`, `snowflake`, `bigquery`, `clickhouse`, `duckdb`, `mysql`, `redshift`, `tsql`, `oracle`, `databricks`, `sqlite`, `starrocks`), Nix package output, VS Code/Neovim editor integrations, and end-to-end CLI binary test coverage.
+5. **Phase 5 — Multi-Tenant Templates, Doris 4.x/Iceberg Parity, Atlas HCL & Protobuf Contract Sync/Drift:** `${VAR}` template interpolation (`karst.toml` `[vars]`, `[environments.<env>.vars]`, `--var KEY=VAL`, `examples/multi_tenant/`, Temporal Go `Vars`), Doris 4.x admin/cluster DDL & user/host specs, Iceberg/rollup SQL parity (`NOT LIKE`/`NOT ILIKE`/`NOT REGEXP`, `CREATE EXTERNAL CATALOG`, `UPDATE`/`DELETE`/`MERGE`), `atlas-doris`/ADR-0008 `lint --doris-policy` (`K007`) & drift checks (`ANN` index, immutable `sequence_col`/`storage_vault_name`/`colocate_with`), `karst-exec` `${VAR}` CTE unit-test & `--live-ddl-dir` support, LSP `${VAR}`/catalog hover & completion, `StorageKind::Jdbc`, unified offline `catalog-sync` across `--ddl-dir`/`--atlas-hcl-dir`/`--proto-dir`, and contract-aware `karst drift` comparing Protobuf/Atlas HCL/`catalog.toml` contracts against `.ksql` models and `--ddl-dir` migrations.

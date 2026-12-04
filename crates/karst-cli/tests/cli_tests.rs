@@ -4052,3 +4052,227 @@ CROSS JOIN clinical_oltp.tenant_${TENANT_SLUG}.tenantservice__entitlements AS e;
         stdout_str(&val_out)
     );
 }
+
+#[test]
+fn cli_phase5f_contract_drift_proto_vs_ddl_and_model_vs_contract() {
+    let tmp = TempDir::new("karst_phase5f_drift");
+    let proto_dir = tmp.path().join("proto");
+    let ddl_clean = tmp.path().join("ddl_clean");
+    let ddl_drifted = tmp.path().join("ddl_drifted");
+    let proj_dir = tmp.path().join("proj");
+    fs::create_dir_all(&proto_dir).unwrap();
+    fs::create_dir_all(&ddl_clean).unwrap();
+    fs::create_dir_all(&ddl_drifted).unwrap();
+    fs::create_dir_all(proj_dir.join("models")).unwrap();
+
+    fs::write(
+        proto_dir.join("records.proto"),
+        r#"
+syntax = "proto3";
+package azra.clinical.v1;
+
+message PatientScoreRecord {
+  option (azra.common.v1.table_meta) = {
+    table_name: "patient_scores"
+    database_scope: LAKEHOUSE_DATABASE_SCOPE_TENANT
+    sync_tier: LAKEHOUSE_SYNC_TIER_WHOLE_TABLE
+  };
+  string patient_id = 1 [(azra.common.v1.column_meta) = {
+    doris_type: "VARCHAR(64)"
+    iceberg_type: "STRING"
+    nullable: false
+  }];
+  int32 score = 2 [(azra.common.v1.column_meta) = {
+    doris_type: "INT"
+    iceberg_type: "INT"
+    nullable: false
+  }];
+}
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        ddl_clean.join("01_patient_scores.sql"),
+        r#"
+CREATE TABLE IF NOT EXISTS internal.tenant_${TENANT_SLUG}.patient_scores (
+  patient_id VARCHAR(64) NOT NULL,
+  score INT NOT NULL
+) ENGINE=OLAP
+UNIQUE KEY(patient_id)
+DISTRIBUTED BY HASH(patient_id) BUCKETS 8;
+
+CREATE TABLE IF NOT EXISTS azra_lake.tenant_${TENANT_SLUG}.patient_scores (
+  patient_id STRING NOT NULL,
+  score INT NOT NULL
+);
+"#,
+    )
+    .unwrap();
+
+    // 1. Clean `--proto-dir` vs `--ddl-dir --json` exits 0 and matches both catalogs
+    let clean_out = run_karst(&[
+        "drift",
+        "--proto-dir",
+        proto_dir.to_str().unwrap(),
+        "--ddl-dir",
+        ddl_clean.to_str().unwrap(),
+        "--var",
+        "TENANT_SLUG=acme",
+        "--json",
+    ]);
+    assert!(
+        clean_out.status.success(),
+        "clean contract drift failed: stderr={}\nstdout={}",
+        stderr_str(&clean_out),
+        stdout_str(&clean_out)
+    );
+    let clean_json = parse_json(&stdout_str(&clean_out)).expect("clean drift json");
+    assert_eq!(
+        clean_json.get("matched_tables").and_then(JsonValue::as_i64),
+        Some(2)
+    );
+    assert_eq!(
+        clean_json.get("is_clean").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        clean_json
+            .get("has_breaking_drift")
+            .and_then(JsonValue::as_bool),
+        Some(false)
+    );
+
+    // 2. Drifted `--proto-dir` vs `--ddl-dir --json` exits 1 and surfaces type & column diff
+    fs::write(
+        ddl_drifted.join("01_patient_scores.sql"),
+        r#"
+CREATE TABLE IF NOT EXISTS internal.tenant_${TENANT_SLUG}.patient_scores (
+  patient_id VARCHAR(64) NOT NULL
+) ENGINE=OLAP
+UNIQUE KEY(patient_id)
+DISTRIBUTED BY HASH(patient_id) BUCKETS 8;
+
+CREATE TABLE IF NOT EXISTS azra_lake.tenant_${TENANT_SLUG}.patient_scores (
+  patient_id BIGINT NOT NULL,
+  score DOUBLE NOT NULL
+);
+"#,
+    )
+    .unwrap();
+
+    let drifted_out = run_karst(&[
+        "drift",
+        "--proto-dir",
+        proto_dir.to_str().unwrap(),
+        "--ddl-dir",
+        ddl_drifted.to_str().unwrap(),
+        "--var",
+        "TENANT_SLUG=acme",
+        "--json",
+    ]);
+    assert!(
+        !drifted_out.status.success(),
+        "drifted contract should exit non-zero"
+    );
+    let drifted_json = parse_json(&stdout_str(&drifted_out)).expect("drifted json");
+    assert_eq!(
+        drifted_json
+            .get("has_breaking_drift")
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    let diffs = drifted_json
+        .get("table_diffs")
+        .and_then(JsonValue::as_array)
+        .expect("table_diffs array");
+    assert_eq!(diffs.len(), 2);
+
+    // 3. Project model vs `--proto-dir --json`
+    fs::write(
+        proj_dir.join("karst.toml"),
+        r#"
+name = "contract_proj"
+default_catalog = "internal"
+
+[vars]
+TENANT_SLUG = "acme"
+"#,
+    )
+    .unwrap();
+    fs::write(
+        proj_dir.join("models/patient_scores.sql"),
+        r#"
+MODEL (
+  name internal.tenant_${TENANT_SLUG}.patient_scores,
+  kind FULL,
+  storage DORIS (
+    key UNIQUE (patient_id),
+    distributed_by HASH(patient_id) BUCKETS 8
+  )
+);
+
+SELECT
+  CAST('p1' AS VARCHAR(64)) AS patient_id,
+  CAST(42 AS INT) AS score;
+"#,
+    )
+    .unwrap();
+
+    let model_out = run_karst(&[
+        "drift",
+        proj_dir.to_str().unwrap(),
+        "--model",
+        "patient_scores",
+        "--proto-dir",
+        proto_dir.to_str().unwrap(),
+        "--strict",
+        "--json",
+    ]);
+    assert!(
+        model_out.status.success(),
+        "model vs proto drift failed: stderr={}\nstdout={}",
+        stderr_str(&model_out),
+        stdout_str(&model_out)
+    );
+    let model_json = parse_json(&stdout_str(&model_out)).expect("model drift json");
+    assert_eq!(
+        model_json.get("matched_tables").and_then(JsonValue::as_i64),
+        Some(1)
+    );
+
+    // 4. Existing Mode A `--live-ddl --json`
+    let live_ddl = tmp.path().join("live.sql");
+    fs::write(
+        &live_ddl,
+        r#"
+CREATE TABLE internal.tenant_acme.patient_scores (
+  patient_id VARCHAR(64) NOT NULL,
+  score INT NULL
+) ENGINE=OLAP
+UNIQUE KEY(patient_id)
+DISTRIBUTED BY HASH(patient_id) BUCKETS 8;
+"#,
+    )
+    .unwrap();
+    let live_out = run_karst(&[
+        "drift",
+        proj_dir.to_str().unwrap(),
+        "--model",
+        "patient_scores",
+        "--live-ddl",
+        live_ddl.to_str().unwrap(),
+        "--json",
+    ]);
+    assert!(
+        live_out.status.success(),
+        "live-ddl json drift failed: stderr={}\nstdout={}",
+        stderr_str(&live_out),
+        stdout_str(&live_out)
+    );
+    let live_json = parse_json(&stdout_str(&live_out)).expect("live drift json");
+    assert_eq!(
+        live_json.get("status").and_then(JsonValue::as_str),
+        Some("no_drift")
+    );
+}

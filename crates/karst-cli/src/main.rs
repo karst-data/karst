@@ -61,6 +61,10 @@ fn main() {
         cmd_catalog_sync(&args[1..]);
         return;
     }
+    if subcmd == "drift" {
+        cmd_drift(&args[1..]);
+        return;
+    }
     if subcmd == "exec-step" {
         cmd_exec_step(&args[1..]);
         return;
@@ -131,10 +135,6 @@ fn main() {
         }
         "apply" => {
             cmd_apply(Path::new(path), &args[2..]);
-            return;
-        }
-        "drift" => {
-            cmd_drift(Path::new(path), &args[2..]);
             return;
         }
         "test" => {
@@ -240,7 +240,7 @@ fn print_usage() {
            karst lineage      <project_dir> <model>.<column> [--upstream | --downstream | --both] [--env <env>] [--var KEY=VAL] [--json]\n  \
            karst render       <project_dir> [--env <env>] [--var KEY=VAL] [--state <db|postgres://...>] [--select <sel>] [--live-ddl-dir <dir>] [--start <ts>] [--end <ts>] [--cutoff <ts>] [--restate]\n  \
            karst catalog-sync <--gravitino <url> --metalake <ml> --catalog <cat> --schema <sch> | --doris-host <h> --schema <sch> | [--ddl-dir <dir_or_file>]... [--atlas-hcl-dir <dir_or_file>]... [--proto-dir <dir_or_file>]... [--var KEY=VAL] [--iceberg-catalog <name>] [--jdbc-catalog <name>]> [--out <catalog.toml>]\n  \
-           karst drift        <project_dir> --model <name> [--env <env>] [--var KEY=VAL] <--live-ddl <sql_file> | --doris-host <h> ...>\n  \
+           karst drift        (<project_dir> --model <name> [--env <env>] [--var KEY=VAL] <--live-ddl <sql_file> | --doris-host <h> ... | [--proto-dir <dir>]... [--atlas-hcl-dir <dir>]... [--contract-catalog <toml>]> | <--proto-dir <dir> | --atlas-hcl-dir <dir> | --contract-catalog <toml>> <--ddl-dir <dir>>... [--var KEY=VAL]) [--strict] [--json]\n  \
            karst test         <project_dir> [--test <name>] [--env <env>] [--var KEY=VAL] [--render-only | --doris-host <h> ...]\n  \
            karst audit        <project_dir> [--model <name>] [--env <env>] [--var KEY=VAL] [--state <db|postgres://...>] [--json] <--render-only | --dry-run | --doris-host <h> ...>\n  \
            karst export-steps <project_dir> [--env <env>] [--var KEY=VAL] [--state <db|postgres://...>] [--select <sel>] [--live-ddl-dir <dir>] [--start <ts>] [--end <ts>] [--restate] [--evict-hot-before <ts>] [--plugin <file.wasm>] [--workflow-id <id>] [--cutoff <ts>] [--task-queue <q>]\n  \

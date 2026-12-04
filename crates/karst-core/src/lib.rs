@@ -4,6 +4,7 @@
 pub mod atlas_hcl;
 pub mod catalog_file;
 pub mod config;
+pub mod contract_drift;
 pub mod dag;
 pub mod fingerprint;
 pub mod lineage;
@@ -20,6 +21,10 @@ pub use atlas_hcl::{
 };
 pub use catalog_file::{parse_catalog_toml, render_catalog_toml};
 pub use config::{parse_karst_toml, EnvConfig, ProjectConfig};
+pub use contract_drift::{
+    diff_catalog_snapshots, diff_table_against_contract, ColumnNullabilityMismatch,
+    ColumnTypeMismatch, ContractDriftReport, TableContractDiff,
+};
 pub use dag::{build_dag, parse_duration_hours, validate_project, ModelNode, ProjectDag};
 pub use fingerprint::{
     compute_fingerprints, compute_fingerprints_with_plugins, sha256_hex,

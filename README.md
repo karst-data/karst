@@ -76,7 +76,8 @@ cargo run -q -p karst-cli -- audit examples/lakehouse [--model <name>] [--env <e
 # Catalog sync (Gravitino, live Doris, or offline DDL/Atlas HCL/Proto dirs), drift, Stream Load, dialects, Temporal steps, and WASM plugins
 cargo run -q -p karst-cli -- catalog-sync --gravitino <url> --metalake <ml> --catalog <cat> --schema <sch>
 cargo run -q -p karst-cli -- catalog-sync [--ddl-dir platform_ddl/]... [--atlas-hcl-dir schemas/]... [--proto-dir proto/]... --var TENANT_SLUG=acme --var TENANT_BUCKETS=8 [--iceberg-catalog azra_lake] [--jdbc-catalog clinical_oltp] --out catalog.toml
-cargo run -q -p karst-cli -- drift examples/lakehouse --model <name> <--live-ddl <sql_file> | --doris-host <h>>
+cargo run -q -p karst-cli -- drift examples/lakehouse --model <name> [--env <env>] [--var KEY=VAL] <--live-ddl <sql_file> | --doris-host <h> | --proto-dir <dir> | --atlas-hcl-dir <dir> | --contract-catalog <toml>> [--strict] [--json]
+cargo run -q -p karst-cli -- drift --proto-dir proto/ --ddl-dir ddls/ --var TENANT_SLUG=acme [--strict] [--json]
 cargo run -q -p karst-cli -- stream-load data.csv --database <db> --table <tbl> --fe-host <h> [--dry-run]
 cargo run -q -p karst-cli -- fmt examples/lakehouse/models [--check | --write]
 cargo run -q -p karst-cli -- transpile query.sql --from <postgres|spark|hive|trino|snowflake|bigquery|clickhouse|duckdb|mysql|redshift|tsql|oracle|databricks|sqlite|starrocks|doris> --explain
