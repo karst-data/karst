@@ -176,6 +176,7 @@ SELECT @custom_wasm_metric(10) AS metric_val;
             source: model_sql.to_string(),
         }],
         audits: Vec::new(),
+        effective_vars: std::collections::BTreeMap::new(),
     };
 
     let p1 = WasmPlugin::from_bytes(build_static_abi_v1_plugin(

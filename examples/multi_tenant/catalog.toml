@@ -1,0 +1,11 @@
+# Offline multi-tenant catalog snapshot with `${VAR}` placeholders
+
+[[table]]
+name = "internal.tenant_${TENANT_SLUG}.patients"
+storage = "doris_internal"
+columns = "patient_id:VARCHAR(64):not_null, mrn:VARCHAR(64):not_null, patient_status:VARCHAR(32):not_null, updated_at:DATETIME(3):not_null"
+
+[[table]]
+name = "azra_lake.tenant_${TENANT_SLUG}.patients"
+storage = "iceberg"
+columns = "patient_id:VARCHAR(64):not_null, first_name:VARCHAR(128), last_name:VARCHAR(128), updated_at:DATETIME(3):not_null"

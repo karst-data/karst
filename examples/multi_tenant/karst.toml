@@ -1,0 +1,20 @@
+[project]
+name = "multi_tenant_lakehouse"
+default_env = "dev"
+
+[defaults]
+catalog = "internal"
+schema = "tenant_${TENANT_SLUG}"
+
+[vars]
+TENANT_SLUG = "demo"
+TENANT_BUCKETS = "8"
+
+[environments.dev]
+virtual_strategy = "doris_view"
+
+[environments.prod]
+virtual_strategy = "doris_view"
+
+[environments.prod.vars]
+TENANT_BUCKETS = "32"

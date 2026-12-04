@@ -6,8 +6,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use karst_adapter_doris::AlterPollConfig;
 use karst_catalog_gravitino::{GravitinoClient, HttpAuth, JsonValue, PromotionMetadata};
 use karst_core::{
-    build_dry_run_plan, build_dry_run_plan_with_options, load_project, render_plan_sql,
-    ExternalMacroEvaluator, MacroContext, PlanOptions, PlanStep,
+    build_dry_run_plan, build_dry_run_plan_with_options, load_project, load_project_with_vars,
+    render_plan_sql, ExternalMacroEvaluator, MacroContext, PlanOptions, PlanStep,
 };
 use karst_exec::{
     compile_audit_sql, execute_plan_locally, extract_temporal_step_requests, load_project_tests,
@@ -20,23 +20,15 @@ use karst_state::{open_state_store, EnvBindingRecord};
 use crate::common::*;
 
 pub(crate) fn cmd_render(root: &Path, flags: &[String]) {
-    let project = match load_project(root) {
-        Ok(p) => p,
-        Err(errs) => {
-            for e in errs {
-                eprintln!("{e}");
-            }
-            process::exit(1);
-        }
-    };
-
-    let mut env_name = project.config.default_env.clone();
+    let mut env_override: Option<String> = None;
+    let mut vars: BTreeMap<String, String> = BTreeMap::new();
     let mut state_path: Option<String> = None;
     let mut live_ddl_dir: Option<String> = None;
+    let mut start_override: Option<String> = None;
+    let mut end_override: Option<String> = None;
     let mut cutoff_override: Option<String> = None;
     let mut restate = false;
     let mut model_selectors: Vec<String> = Vec::new();
-    let mut ctx = MacroContext::default_for_env(&env_name, "");
 
     let mut i = 0;
     while i < flags.len() {
@@ -49,8 +41,12 @@ pub(crate) fn cmd_render(root: &Path, flags: &[String]) {
         };
         match flag {
             "--env" => {
-                env_name = next_val();
-                ctx.env = env_name.clone();
+                env_override = Some(next_val());
+                i += 2;
+            }
+            "--var" => {
+                let pair = next_val();
+                parse_var_arg(&pair, &mut vars);
                 i += 2;
             }
             "--state" => {
@@ -62,15 +58,11 @@ pub(crate) fn cmd_render(root: &Path, flags: &[String]) {
                 i += 2;
             }
             "--start" => {
-                let v = next_val();
-                ctx.start_ts = v.clone();
-                ctx.start_ds = v.chars().take(10).collect();
+                start_override = Some(next_val());
                 i += 2;
             }
             "--end" => {
-                let v = next_val();
-                ctx.end_ts = v.clone();
-                ctx.end_ds = v.chars().take(10).collect();
+                end_override = Some(next_val());
                 i += 2;
             }
             "--cutoff" => {
@@ -90,6 +82,26 @@ pub(crate) fn cmd_render(root: &Path, flags: &[String]) {
                 process::exit(2);
             }
         }
+    }
+
+    let project = match load_project_with_vars(root, env_override.as_deref(), &vars) {
+        Ok(p) => p,
+        Err(errs) => {
+            for e in errs {
+                eprintln!("{e}");
+            }
+            process::exit(1);
+        }
+    };
+    let env_name = env_override.unwrap_or_else(|| project.config.default_env.clone());
+    let mut ctx = MacroContext::default_for_env(&env_name, "");
+    if let Some(v) = start_override {
+        ctx.start_ts = v.clone();
+        ctx.start_ds = v.chars().take(10).collect();
+    }
+    if let Some(v) = end_override {
+        ctx.end_ts = v.clone();
+        ctx.end_ds = v.chars().take(10).collect();
     }
 
     let mut plan_opts = PlanOptions {
@@ -151,37 +163,37 @@ pub(crate) fn cmd_render(root: &Path, flags: &[String]) {
 }
 
 pub(crate) fn cmd_plan(root: &Path, flags: &[String]) {
-    let mut project = match load_project(root) {
-        Ok(p) => p,
-        Err(errs) => {
-            for e in errs {
-                eprintln!("{e}");
-            }
-            process::exit(1);
-        }
-    };
-
-    let mut env_name = project.config.default_env.clone();
+    let mut env_override: Option<String> = None;
+    let mut vars: BTreeMap<String, String> = BTreeMap::new();
     let mut state_path: Option<String> = None;
     let mut live_ddl_dir: Option<String> = None;
     let mut json_output = false;
     let mut plugin_paths: Vec<String> = Vec::new();
+    let mut start_override: Option<String> = None;
+    let mut end_override: Option<String> = None;
     let mut cutoff_override: Option<String> = None;
     let mut evict_hot_before: Option<String> = None;
     let mut restate = false;
     let mut model_selectors: Vec<String> = Vec::new();
-    let mut ctx = MacroContext::default_for_env(&env_name, "");
 
     let mut i = 0;
     while i < flags.len() {
         match flags[i].as_str() {
             "--env" => {
                 if let Some(v) = flags.get(i + 1) {
-                    env_name = v.clone();
-                    ctx.env = env_name.clone();
+                    env_override = Some(v.clone());
                     i += 2;
                 } else {
                     eprintln!("error: `--env` requires a value");
+                    process::exit(2);
+                }
+            }
+            "--var" => {
+                if let Some(pair) = flags.get(i + 1) {
+                    parse_var_arg(pair, &mut vars);
+                    i += 2;
+                } else {
+                    eprintln!("error: `--var` requires `KEY=VAL`");
                     process::exit(2);
                 }
             }
@@ -196,8 +208,7 @@ pub(crate) fn cmd_plan(root: &Path, flags: &[String]) {
             }
             "--start" => {
                 if let Some(v) = flags.get(i + 1) {
-                    ctx.start_ts = v.clone();
-                    ctx.start_ds = v.chars().take(10).collect();
+                    start_override = Some(v.clone());
                     i += 2;
                 } else {
                     eprintln!("error: `--start` requires a value");
@@ -206,8 +217,7 @@ pub(crate) fn cmd_plan(root: &Path, flags: &[String]) {
             }
             "--end" => {
                 if let Some(v) = flags.get(i + 1) {
-                    ctx.end_ts = v.clone();
-                    ctx.end_ds = v.chars().take(10).collect();
+                    end_override = Some(v.clone());
                     i += 2;
                 } else {
                     eprintln!("error: `--end` requires a value");
@@ -272,6 +282,26 @@ pub(crate) fn cmd_plan(root: &Path, flags: &[String]) {
                 process::exit(2);
             }
         }
+    }
+
+    let mut project = match load_project_with_vars(root, env_override.as_deref(), &vars) {
+        Ok(p) => p,
+        Err(errs) => {
+            for e in errs {
+                eprintln!("{e}");
+            }
+            process::exit(1);
+        }
+    };
+    let env_name = env_override.unwrap_or_else(|| project.config.default_env.clone());
+    let mut ctx = MacroContext::default_for_env(&env_name, "");
+    if let Some(v) = start_override {
+        ctx.start_ts = v.clone();
+        ctx.start_ds = v.chars().take(10).collect();
+    }
+    if let Some(v) = end_override {
+        ctx.end_ts = v.clone();
+        ctx.end_ds = v.chars().take(10).collect();
     }
 
     let plugin_set = load_plugin_set(&plugin_paths, &mut project, &env_name);
@@ -426,21 +456,14 @@ pub(crate) fn cmd_plan(root: &Path, flags: &[String]) {
 }
 
 pub(crate) fn cmd_apply(root: &Path, flags: &[String]) {
-    let project = match load_project(root) {
-        Ok(p) => p,
-        Err(errs) => {
-            for e in errs {
-                eprintln!("{e}");
-            }
-            process::exit(1);
-        }
-    };
-
-    let mut env_name = project.config.default_env.clone();
+    let mut env_override: Option<String> = None;
+    let mut vars: BTreeMap<String, String> = BTreeMap::new();
     let mut state_path: Option<String> = None;
     let mut live_ddl_dir: Option<String> = None;
     let mut online_alter = false;
     let mut dry_run = false;
+    let mut start_override: Option<String> = None;
+    let mut end_override: Option<String> = None;
     let mut cutoff_override: Option<String> = None;
     let mut evict_hot_before: Option<String> = None;
     let mut strategy = EnvStrategyKind::DorisView;
@@ -452,7 +475,6 @@ pub(crate) fn cmd_apply(root: &Path, flags: &[String]) {
     let mut restate = false;
     let mut model_selectors: Vec<String> = Vec::new();
     let mut doris = DorisCliOpts::default();
-    let mut ctx = MacroContext::default_for_env(&env_name, "");
 
     let mut i = 0;
     while i < flags.len() {
@@ -469,8 +491,12 @@ pub(crate) fn cmd_apply(root: &Path, flags: &[String]) {
         }
         match flag {
             "--env" => {
-                env_name = next_val();
-                ctx.env = env_name.clone();
+                env_override = Some(next_val());
+                i += 2;
+            }
+            "--var" => {
+                let pair = next_val();
+                parse_var_arg(&pair, &mut vars);
                 i += 2;
             }
             "--state" => {
@@ -478,15 +504,11 @@ pub(crate) fn cmd_apply(root: &Path, flags: &[String]) {
                 i += 2;
             }
             "--start" => {
-                let v = next_val();
-                ctx.start_ts = v.clone();
-                ctx.start_ds = v.chars().take(10).collect();
+                start_override = Some(next_val());
                 i += 2;
             }
             "--end" => {
-                let v = next_val();
-                ctx.end_ts = v.clone();
-                ctx.end_ds = v.chars().take(10).collect();
+                end_override = Some(next_val());
                 i += 2;
             }
             "--cutoff" => {
@@ -567,6 +589,26 @@ pub(crate) fn cmd_apply(root: &Path, flags: &[String]) {
                 process::exit(2);
             }
         }
+    }
+
+    let project = match load_project_with_vars(root, env_override.as_deref(), &vars) {
+        Ok(p) => p,
+        Err(errs) => {
+            for e in errs {
+                eprintln!("{e}");
+            }
+            process::exit(1);
+        }
+    };
+    let env_name = env_override.unwrap_or_else(|| project.config.default_env.clone());
+    let mut ctx = MacroContext::default_for_env(&env_name, "");
+    if let Some(v) = start_override {
+        ctx.start_ts = v.clone();
+        ctx.start_ds = v.chars().take(10).collect();
+    }
+    if let Some(v) = end_override {
+        ctx.end_ts = v.clone();
+        ctx.end_ds = v.chars().take(10).collect();
     }
 
     if !dry_run && doris.host.is_none() {
@@ -1157,35 +1199,35 @@ fn plan_step_deps(step: &PlanStep) -> (&str, &[String]) {
 }
 
 pub(crate) fn cmd_explain(root: &Path, flags: &[String]) {
-    let project = match load_project(root) {
-        Ok(p) => p,
-        Err(errs) => {
-            for e in errs {
-                eprintln!("{e}");
-            }
-            process::exit(1);
-        }
-    };
-
-    let mut env_name = project.config.default_env.clone();
+    let mut env_override: Option<String> = None;
+    let mut vars: BTreeMap<String, String> = BTreeMap::new();
     let mut state_path: Option<String> = None;
     let mut model_selectors: Vec<String> = Vec::new();
+    let mut start_override: Option<String> = None;
+    let mut end_override: Option<String> = None;
     let mut cutoff_override: Option<String> = None;
     let mut restate = false;
     let mut task_queue = "karst-env-apply".to_string();
     let mut json_output = false;
-    let mut ctx = MacroContext::default_for_env(&env_name, "");
 
     let mut i = 0;
     while i < flags.len() {
         match flags[i].as_str() {
             "--env" => {
                 if let Some(v) = flags.get(i + 1) {
-                    env_name = v.clone();
-                    ctx.env = env_name.clone();
+                    env_override = Some(v.clone());
                     i += 2;
                 } else {
                     eprintln!("error: `--env` requires a value");
+                    process::exit(2);
+                }
+            }
+            "--var" => {
+                if let Some(pair) = flags.get(i + 1) {
+                    parse_var_arg(pair, &mut vars);
+                    i += 2;
+                } else {
+                    eprintln!("error: `--var` requires `KEY=VAL`");
                     process::exit(2);
                 }
             }
@@ -1209,8 +1251,7 @@ pub(crate) fn cmd_explain(root: &Path, flags: &[String]) {
             }
             "--start" => {
                 if let Some(v) = flags.get(i + 1) {
-                    ctx.start_ts = v.clone();
-                    ctx.start_ds = v.chars().take(10).collect();
+                    start_override = Some(v.clone());
                     i += 2;
                 } else {
                     eprintln!("error: `--start` requires a value");
@@ -1219,8 +1260,7 @@ pub(crate) fn cmd_explain(root: &Path, flags: &[String]) {
             }
             "--end" => {
                 if let Some(v) = flags.get(i + 1) {
-                    ctx.end_ts = v.clone();
-                    ctx.end_ds = v.chars().take(10).collect();
+                    end_override = Some(v.clone());
                     i += 2;
                 } else {
                     eprintln!("error: `--end` requires a value");
@@ -1258,6 +1298,26 @@ pub(crate) fn cmd_explain(root: &Path, flags: &[String]) {
                 process::exit(2);
             }
         }
+    }
+
+    let project = match load_project_with_vars(root, env_override.as_deref(), &vars) {
+        Ok(p) => p,
+        Err(errs) => {
+            for e in errs {
+                eprintln!("{e}");
+            }
+            process::exit(1);
+        }
+    };
+    let env_name = env_override.unwrap_or_else(|| project.config.default_env.clone());
+    let mut ctx = MacroContext::default_for_env(&env_name, "");
+    if let Some(v) = start_override {
+        ctx.start_ts = v.clone();
+        ctx.start_ds = v.chars().take(10).collect();
+    }
+    if let Some(v) = end_override {
+        ctx.end_ts = v.clone();
+        ctx.end_ds = v.chars().take(10).collect();
     }
 
     let mut plan_opts = PlanOptions {

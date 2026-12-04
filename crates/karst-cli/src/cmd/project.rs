@@ -7,7 +7,7 @@ use std::process;
 use karst_catalog_gravitino::JsonValue;
 use karst_core::{
     build_dag, build_dry_run_plan, build_dry_run_plan_with_options, build_project_lineage,
-    expand_query, expand_query_with_plugins, load_project, trace_column_lineage,
+    expand_query, expand_query_with_plugins, load_project_with_vars, trace_column_lineage,
     trace_downstream_column_lineage, validate_bound_output_types, validate_project,
     ExternalMacroEvaluator, LineageHop, MacroContext, PlanOptions, PlanStep, PlannedModel,
 };
@@ -64,15 +64,46 @@ pub(crate) fn cmd_lineage(root: &Path, target: &str, flags: &[String]) {
     let mut want_upstream = false;
     let mut want_downstream = false;
     let mut json_output = false;
-    for flag in flags {
-        match flag.as_str() {
-            "--upstream" => want_upstream = true,
-            "--downstream" => want_downstream = true,
+    let mut env_override: Option<String> = None;
+    let mut vars: BTreeMap<String, String> = BTreeMap::new();
+    let mut i = 0;
+    while i < flags.len() {
+        match flags[i].as_str() {
+            "--upstream" => {
+                want_upstream = true;
+                i += 1;
+            }
+            "--downstream" => {
+                want_downstream = true;
+                i += 1;
+            }
             "--both" => {
                 want_upstream = true;
                 want_downstream = true;
+                i += 1;
             }
-            "--json" => json_output = true,
+            "--json" => {
+                json_output = true;
+                i += 1;
+            }
+            "--env" => {
+                if let Some(v) = flags.get(i + 1) {
+                    env_override = Some(v.clone());
+                    i += 2;
+                } else {
+                    eprintln!("error: `--env` requires a value");
+                    process::exit(2);
+                }
+            }
+            "--var" => {
+                if let Some(pair) = flags.get(i + 1) {
+                    parse_var_arg(pair, &mut vars);
+                    i += 2;
+                } else {
+                    eprintln!("error: `--var` requires `KEY=VAL`");
+                    process::exit(2);
+                }
+            }
             other => {
                 eprintln!("error: unknown flag `{other}`");
                 process::exit(2);
@@ -83,7 +114,7 @@ pub(crate) fn cmd_lineage(root: &Path, target: &str, flags: &[String]) {
         want_upstream = true;
     }
 
-    let project = match load_project(root) {
+    let project = match load_project_with_vars(root, env_override.as_deref(), &vars) {
         Ok(p) => p,
         Err(errs) => {
             for e in errs {
@@ -380,6 +411,8 @@ pub(crate) fn cmd_dag(root: &Path, flags: &[String]) {
     let mut dot_output = false;
     let mut json_output = false;
     let mut selectors: Vec<String> = Vec::new();
+    let mut env_override: Option<String> = None;
+    let mut vars: BTreeMap<String, String> = BTreeMap::new();
     let mut i = 0;
     while i < flags.len() {
         match flags[i].as_str() {
@@ -400,6 +433,24 @@ pub(crate) fn cmd_dag(root: &Path, flags: &[String]) {
                     process::exit(2);
                 }
             }
+            "--env" => {
+                if let Some(v) = flags.get(i + 1) {
+                    env_override = Some(v.clone());
+                    i += 2;
+                } else {
+                    eprintln!("error: `--env` requires a value");
+                    process::exit(2);
+                }
+            }
+            "--var" => {
+                if let Some(pair) = flags.get(i + 1) {
+                    parse_var_arg(pair, &mut vars);
+                    i += 2;
+                } else {
+                    eprintln!("error: `--var` requires `KEY=VAL`");
+                    process::exit(2);
+                }
+            }
             other => {
                 eprintln!("error: unknown flag `{other}`");
                 process::exit(2);
@@ -407,7 +458,7 @@ pub(crate) fn cmd_dag(root: &Path, flags: &[String]) {
         }
     }
 
-    let project = match load_project(root) {
+    let project = match load_project_with_vars(root, env_override.as_deref(), &vars) {
         Ok(p) => p,
         Err(errs) => {
             for e in errs {
@@ -478,6 +529,8 @@ pub(crate) fn cmd_docs(root: &Path, flags: &[String]) {
     let mut format = "md".to_string();
     let mut out_path: Option<String> = None;
     let mut selectors: Vec<String> = Vec::new();
+    let mut env_override: Option<String> = None;
+    let mut vars: BTreeMap<String, String> = BTreeMap::new();
 
     let mut i = 0;
     while i < flags.len() {
@@ -514,6 +567,24 @@ pub(crate) fn cmd_docs(root: &Path, flags: &[String]) {
                     process::exit(2);
                 }
             }
+            "--env" => {
+                if let Some(v) = flags.get(i + 1) {
+                    env_override = Some(v.clone());
+                    i += 2;
+                } else {
+                    eprintln!("error: `--env` requires a value");
+                    process::exit(2);
+                }
+            }
+            "--var" => {
+                if let Some(pair) = flags.get(i + 1) {
+                    parse_var_arg(pair, &mut vars);
+                    i += 2;
+                } else {
+                    eprintln!("error: `--var` requires `KEY=VAL`");
+                    process::exit(2);
+                }
+            }
             other => {
                 eprintln!("error: unknown flag `{other}`");
                 process::exit(2);
@@ -521,7 +592,7 @@ pub(crate) fn cmd_docs(root: &Path, flags: &[String]) {
         }
     }
 
-    let project = match load_project(root) {
+    let project = match load_project_with_vars(root, env_override.as_deref(), &vars) {
         Ok(p) => p,
         Err(errs) => {
             for e in errs {
@@ -956,6 +1027,7 @@ fn emit_validate_report(
 
 pub(crate) fn cmd_validate(root: &Path, flags: &[String]) {
     let mut env_override: Option<String> = None;
+    let mut vars: BTreeMap<String, String> = BTreeMap::new();
     let mut plugin_paths: Vec<String> = Vec::new();
     let mut json_output = false;
 
@@ -968,6 +1040,15 @@ pub(crate) fn cmd_validate(root: &Path, flags: &[String]) {
                     i += 2;
                 } else {
                     eprintln!("error: `--env` requires a value");
+                    process::exit(2);
+                }
+            }
+            "--var" => {
+                if let Some(pair) = flags.get(i + 1) {
+                    parse_var_arg(pair, &mut vars);
+                    i += 2;
+                } else {
+                    eprintln!("error: `--var` requires `KEY=VAL`");
                     process::exit(2);
                 }
             }
@@ -991,7 +1072,7 @@ pub(crate) fn cmd_validate(root: &Path, flags: &[String]) {
         }
     }
 
-    let mut project = match load_project(root) {
+    let mut project = match load_project_with_vars(root, env_override.as_deref(), &vars) {
         Ok(p) => p,
         Err(errs) => {
             let proj_label = root
@@ -1090,6 +1171,7 @@ pub(crate) fn cmd_validate(root: &Path, flags: &[String]) {
 pub(crate) fn cmd_inspect(project_dir: &Path, flags: &[String]) {
     let mut model_filter: Option<String> = None;
     let mut env_override: Option<String> = None;
+    let mut vars: BTreeMap<String, String> = BTreeMap::new();
     let mut json_output = false;
 
     let mut i = 0;
@@ -1113,6 +1195,15 @@ pub(crate) fn cmd_inspect(project_dir: &Path, flags: &[String]) {
                     process::exit(2);
                 }
             }
+            "--var" => {
+                if let Some(pair) = flags.get(i + 1) {
+                    parse_var_arg(pair, &mut vars);
+                    i += 2;
+                } else {
+                    eprintln!("error: `--var` requires `KEY=VAL`");
+                    process::exit(2);
+                }
+            }
             "--json" => {
                 json_output = true;
                 i += 1;
@@ -1124,7 +1215,7 @@ pub(crate) fn cmd_inspect(project_dir: &Path, flags: &[String]) {
         }
     }
 
-    let project = match load_project(project_dir) {
+    let project = match load_project_with_vars(project_dir, env_override.as_deref(), &vars) {
         Ok(p) => p,
         Err(errs) => {
             for e in errs {
@@ -1485,6 +1576,7 @@ fn check_stage_json(ok: bool, count: usize, errs: &[String], skipped: Option<boo
 #[allow(clippy::too_many_lines)]
 pub(crate) fn cmd_ci_check(root: &Path, flags: &[String]) {
     let mut env_override: Option<String> = None;
+    let mut vars: BTreeMap<String, String> = BTreeMap::new();
     let mut plugin_paths: Vec<String> = Vec::new();
     let mut check_fmt = false;
     let mut json_output = false;
@@ -1498,6 +1590,15 @@ pub(crate) fn cmd_ci_check(root: &Path, flags: &[String]) {
                     i += 2;
                 } else {
                     eprintln!("error: `--env` requires a value");
+                    process::exit(2);
+                }
+            }
+            "--var" => {
+                if let Some(pair) = flags.get(i + 1) {
+                    parse_var_arg(pair, &mut vars);
+                    i += 2;
+                } else {
+                    eprintln!("error: `--var` requires `KEY=VAL`");
                     process::exit(2);
                 }
             }
@@ -1531,7 +1632,7 @@ pub(crate) fn cmd_ci_check(root: &Path, flags: &[String]) {
     let mut fmt_errors: Vec<String> = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
 
-    let mut project = match load_project(root) {
+    let mut project = match load_project_with_vars(root, env_override.as_deref(), &vars) {
         Ok(p) => p,
         Err(errs) => {
             let proj_label = root
@@ -1859,6 +1960,7 @@ fn model_matches_needle(m: &karst_core::LoadedModel, needle_lower: &str) -> bool
 pub(crate) fn cmd_impact(root: &Path, flags: &[String]) {
     let mut changed_inputs: Vec<String> = Vec::new();
     let mut env_override: Option<String> = None;
+    let mut vars: BTreeMap<String, String> = BTreeMap::new();
     let mut json_output = false;
 
     let mut i = 0;
@@ -1887,6 +1989,15 @@ pub(crate) fn cmd_impact(root: &Path, flags: &[String]) {
                     process::exit(2);
                 }
             }
+            "--var" => {
+                if let Some(pair) = flags.get(i + 1) {
+                    parse_var_arg(pair, &mut vars);
+                    i += 2;
+                } else {
+                    eprintln!("error: `--var` requires `KEY=VAL`");
+                    process::exit(2);
+                }
+            }
             "--json" => {
                 json_output = true;
                 i += 1;
@@ -1903,7 +2014,7 @@ pub(crate) fn cmd_impact(root: &Path, flags: &[String]) {
         process::exit(2);
     }
 
-    let project = match load_project(root) {
+    let project = match load_project_with_vars(root, env_override.as_deref(), &vars) {
         Ok(p) => p,
         Err(errs) => {
             for e in errs {
@@ -2590,6 +2701,7 @@ pub(crate) fn cmd_lint(target: &Path, flags: &[String]) {
     let mut strict = false;
     let mut json_output = false;
     let mut forbid_types: BTreeSet<String> = BTreeSet::new();
+    let mut env_override: Option<String> = None;
     let mut vars: BTreeMap<String, String> = BTreeMap::new();
 
     let mut i = 0;
@@ -2621,20 +2733,21 @@ pub(crate) fn cmd_lint(target: &Path, flags: &[String]) {
                 }
                 i += 2;
             }
+            "--env" => {
+                if let Some(v) = flags.get(i + 1) {
+                    env_override = Some(v.clone());
+                    i += 2;
+                } else {
+                    eprintln!("error: `--env` requires a value");
+                    process::exit(2);
+                }
+            }
             "--var" => {
                 let Some(pair) = flags.get(i + 1) else {
                     eprintln!("error: `--var` requires `KEY=VAL`");
                     process::exit(2);
                 };
-                let Some((k, v)) = pair.split_once('=') else {
-                    eprintln!("error: `--var` expects `KEY=VAL`, got `{pair}`");
-                    process::exit(2);
-                };
-                if k.trim().is_empty() {
-                    eprintln!("error: `--var` key must not be empty");
-                    process::exit(2);
-                }
-                vars.insert(k.trim().to_string(), v.to_string());
+                parse_var_arg(pair, &mut vars);
                 i += 2;
             }
             other => {
@@ -2676,7 +2789,7 @@ pub(crate) fn cmd_lint(target: &Path, flags: &[String]) {
             }
         }
     } else if target.is_dir() {
-        match load_project(target) {
+        match load_project_with_vars(target, env_override.as_deref(), &vars) {
             Ok(project) => {
                 let mut used_macros: BTreeSet<String> = BTreeSet::new();
                 for m in &project.models {
@@ -2874,6 +2987,7 @@ fn stats_storage_label(storage: Option<&StorageSpec>) -> &'static str {
 #[allow(clippy::too_many_lines)]
 pub(crate) fn cmd_stats(root: &Path, flags: &[String]) {
     let mut env_override: Option<String> = None;
+    let mut vars: BTreeMap<String, String> = BTreeMap::new();
     let mut json_output = false;
 
     let mut i = 0;
@@ -2888,6 +3002,15 @@ pub(crate) fn cmd_stats(root: &Path, flags: &[String]) {
                     process::exit(2);
                 }
             }
+            "--var" => {
+                if let Some(pair) = flags.get(i + 1) {
+                    parse_var_arg(pair, &mut vars);
+                    i += 2;
+                } else {
+                    eprintln!("error: `--var` requires `KEY=VAL`");
+                    process::exit(2);
+                }
+            }
             "--json" => {
                 json_output = true;
                 i += 1;
@@ -2899,7 +3022,7 @@ pub(crate) fn cmd_stats(root: &Path, flags: &[String]) {
         }
     }
 
-    let project = match load_project(root) {
+    let project = match load_project_with_vars(root, env_override.as_deref(), &vars) {
         Ok(p) => p,
         Err(errs) => {
             for e in errs {

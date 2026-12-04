@@ -287,3 +287,15 @@ fn iceberg_format_version(props: &[(String, String)]) -> u8 {
         .and_then(|(_, v)| v.parse::<u8>().ok())
         .unwrap_or(2)
 }
+
+pub(crate) fn parse_var_arg(pair: &str, vars: &mut std::collections::BTreeMap<String, String>) {
+    let Some((k, v)) = pair.split_once('=') else {
+        eprintln!("error: `--var` expects `KEY=VAL`, got `{pair}`");
+        process::exit(2);
+    };
+    if k.trim().is_empty() {
+        eprintln!("error: `--var` key must not be empty");
+        process::exit(2);
+    }
+    vars.insert(k.trim().to_string(), v.to_string());
+}

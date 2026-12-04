@@ -718,3 +718,75 @@ PROPERTIES (
         other => panic!("expected OnlineAlter for ANN change, got {other:?}"),
     }
 }
+
+#[test]
+fn sync_catalog_detects_external_iceberg_catalogs_and_explicit_overrides() {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use karst_adapter_doris::{sync_catalog_from_ddl_str_with_options, DdlCatalogSyncOptions};
+    use karst_semantics::{CanonicalTableRef, StorageKind};
+
+    let sql = r#"
+CREATE TABLE internal.tenant_${TENANT_SLUG}.patients (
+  patient_id VARCHAR(64) NOT NULL
+) ENGINE=OLAP
+UNIQUE KEY(patient_id)
+DISTRIBUTED BY HASH(patient_id) BUCKETS ${TENANT_BUCKETS}
+PROPERTIES ("replication_num" = "3");
+
+CREATE TABLE azra_lake.tenant_${TENANT_SLUG}.patients (
+  patient_id VARCHAR(64) NOT NULL,
+  first_name VARCHAR(128) NULL
+)
+PROPERTIES (
+  "compression_codec" = "zstd",
+  "write.parquet.bloom-filter-enabled.column.patient_id" = "true"
+);
+
+CREATE TABLE custom_warehouse.tenant_${TENANT_SLUG}.claims (
+  claim_id VARCHAR(64) NOT NULL
+);
+"#;
+
+    let mut vars = BTreeMap::new();
+    vars.insert("TENANT_SLUG".to_string(), "acme".to_string());
+    vars.insert("TENANT_BUCKETS".to_string(), "8".to_string());
+
+    let mut iceberg_catalogs = BTreeSet::new();
+    iceberg_catalogs.insert("custom_warehouse".to_string());
+
+    let opts = DdlCatalogSyncOptions {
+        default_metalake: None,
+        default_catalog: Some("internal".to_string()),
+        default_schema: None,
+        iceberg_catalogs,
+    };
+
+    let snap = sync_catalog_from_ddl_str_with_options(sql, &vars, &opts)
+        .expect("sync_catalog_from_ddl_str_with_options succeeds");
+    assert_eq!(snap.tables.len(), 3);
+
+    let doris_key = CanonicalTableRef {
+        metalake: None,
+        catalog: Some("internal".to_string()),
+        schema: Some("tenant_acme".to_string()),
+        table: "patients".to_string(),
+    };
+    assert_eq!(snap.tables[&doris_key].storage, StorageKind::DorisInternal);
+
+    let azra_key = CanonicalTableRef {
+        metalake: None,
+        catalog: Some("azra_lake".to_string()),
+        schema: Some("tenant_acme".to_string()),
+        table: "patients".to_string(),
+    };
+    assert_eq!(snap.tables[&azra_key].storage, StorageKind::Iceberg);
+
+    let custom_key = CanonicalTableRef {
+        metalake: None,
+        catalog: Some("custom_warehouse".to_string()),
+        schema: Some("tenant_acme".to_string()),
+        table: "claims".to_string(),
+    };
+    assert_eq!(snap.tables[&custom_key].storage, StorageKind::Iceberg);
+}

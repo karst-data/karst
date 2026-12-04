@@ -3561,3 +3561,109 @@ DISTRIBUTED BY HASH(id) BUCKETS 4;
         .iter()
         .all(|d| d.get("rule").and_then(JsonValue::as_str) == Some("K007")));
 }
+
+#[test]
+fn cli_phase5b_multitenant_vars_lifecycle_and_iceberg_detection() {
+    let tmp = TempDir::new("karst_phase5b");
+    let mt_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/multi_tenant");
+    let ddl_dir = mt_dir.join("ddl");
+
+    // 1. Offline catalog-sync detects `azra_lake` Iceberg vs `internal` Doris
+    let cat_out = tmp.path().join("catalog.toml");
+    let sync_out = run_karst(&[
+        "catalog-sync",
+        "--ddl-dir",
+        ddl_dir.to_str().unwrap(),
+        "--var",
+        "TENANT_SLUG=acme",
+        "--var",
+        "TENANT_BUCKETS=16",
+        "--out",
+        cat_out.to_str().unwrap(),
+    ]);
+    assert!(
+        sync_out.status.success(),
+        "catalog-sync failed: stderr={}",
+        stderr_str(&sync_out)
+    );
+    let cat_toml = fs::read_to_string(&cat_out).unwrap();
+    assert!(cat_toml.contains("name = \"azra_lake.tenant_acme.patients\"\nstorage = \"iceberg\""));
+    assert!(
+        cat_toml.contains("name = \"internal.tenant_acme.patients\"\nstorage = \"doris_internal\"")
+    );
+
+    // 2. `karst validate` with `--var`
+    let val_out = run_karst(&[
+        "validate",
+        mt_dir.to_str().unwrap(),
+        "--var",
+        "TENANT_SLUG=acme",
+        "--json",
+    ]);
+    assert!(
+        val_out.status.success(),
+        "validate failed: stdout={} stderr={}",
+        stdout_str(&val_out),
+        stderr_str(&val_out)
+    );
+    let val_json = parse_json(&stdout_str(&val_out)).unwrap();
+    assert_eq!(val_json.get("ok").and_then(JsonValue::as_bool), Some(true));
+
+    // 3. `karst plan --env prod --var TENANT_SLUG=acme --json`
+    let plan_out = run_karst(&[
+        "plan",
+        mt_dir.to_str().unwrap(),
+        "--env",
+        "prod",
+        "--var",
+        "TENANT_SLUG=acme",
+        "--json",
+    ]);
+    assert!(
+        plan_out.status.success(),
+        "plan failed: stdout={} stderr={}",
+        stdout_str(&plan_out),
+        stderr_str(&plan_out)
+    );
+    assert!(stdout_str(&plan_out).contains("internal.tenant_acme.silver_patients"));
+
+    // 4. `karst render --env prod --var TENANT_SLUG=acme` uses `[environments.prod.vars]` BUCKETS=32
+    let render_out = run_karst(&[
+        "render",
+        mt_dir.to_str().unwrap(),
+        "--env",
+        "prod",
+        "--var",
+        "TENANT_SLUG=acme",
+    ]);
+    assert!(
+        render_out.status.success(),
+        "render failed: stderr={}",
+        stderr_str(&render_out)
+    );
+    let rendered = stdout_str(&render_out);
+    assert!(rendered.contains("tenant_acme"));
+    assert!(rendered.contains("BUCKETS 32"));
+
+    // 5. `karst ci-check` passes cleanly with `--var` overrides
+    let ci_out = run_karst(&[
+        "ci-check",
+        mt_dir.to_str().unwrap(),
+        "--var",
+        "TENANT_SLUG=acme",
+        "--var",
+        "TENANT_BUCKETS=16",
+        "--json",
+    ]);
+    assert!(
+        ci_out.status.success(),
+        "ci-check failed: stdout={} stderr={}",
+        stdout_str(&ci_out),
+        stderr_str(&ci_out)
+    );
+    let ci_json = parse_json(&stdout_str(&ci_out)).unwrap();
+    assert_eq!(
+        ci_json.get("passed").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+}

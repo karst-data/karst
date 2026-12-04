@@ -1,17 +1,18 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 use std::process;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use karst_adapter_doris::{
-    detect_doris_drift, detect_doris_drift_from_ddl, stream_load, sync_catalog_from_ddl_dir,
-    sync_doris_schema, DriftStatus, StreamLoadConfig, StreamLoadFormat,
+    detect_doris_drift, detect_doris_drift_from_ddl, stream_load,
+    sync_catalog_from_ddl_dir_with_options, sync_doris_schema, DdlCatalogSyncOptions, DriftStatus,
+    StreamLoadConfig, StreamLoadFormat,
 };
 use karst_catalog_gravitino::{GravitinoClient, HttpAuth, JsonValue};
 use karst_core::{
-    build_dry_run_plan, build_dry_run_plan_with_options, load_project, render_catalog_toml,
-    ExternalMacroEvaluator, MacroContext, PlanOptions,
+    build_dry_run_plan, build_dry_run_plan_with_options, load_project, load_project_with_vars,
+    render_catalog_toml, ExternalMacroEvaluator, MacroContext, PlanOptions,
 };
 use karst_exec::{
     cancel_temporal_step, execute_temporal_step, extract_temporal_step_requests,
@@ -31,6 +32,7 @@ pub(crate) fn cmd_catalog_sync(flags: &[String]) {
     let mut schema: Option<String> = None;
     let mut iceberg_url: Option<String> = None;
     let mut iceberg_prefix: Option<String> = None;
+    let mut iceberg_catalogs: BTreeSet<String> = BTreeSet::new();
     let mut user: Option<String> = None;
     let mut token: Option<String> = None;
     let mut out_path: Option<String> = None;
@@ -60,15 +62,11 @@ pub(crate) fn cmd_catalog_sync(flags: &[String]) {
             }
             "--var" => {
                 let pair = next_val();
-                let Some((k, v)) = pair.split_once('=') else {
-                    eprintln!("error: `--var` expects `KEY=VAL`, got `{pair}`");
-                    process::exit(2);
-                };
-                if k.trim().is_empty() {
-                    eprintln!("error: `--var` key must not be empty");
-                    process::exit(2);
-                }
-                vars.insert(k.trim().to_string(), v.to_string());
+                parse_var_arg(&pair, &mut vars);
+                i += 2;
+            }
+            "--iceberg-catalog" => {
+                iceberg_catalogs.insert(next_val().to_ascii_lowercase());
                 i += 2;
             }
             "--metalake" => {
@@ -117,19 +115,19 @@ pub(crate) fn cmd_catalog_sync(flags: &[String]) {
 
     let (snapshot, scope_label) = if let Some(dir) = ddl_dir {
         let cat = catalog.as_deref().unwrap_or("internal");
-        let snap = sync_catalog_from_ddl_dir(
-            Path::new(&dir),
-            &vars,
-            metalake.as_deref(),
-            Some(cat),
-            schema.as_deref(),
-        )
-        .unwrap_or_else(|errs| {
-            for e in errs {
-                eprintln!("ddl catalog-sync error: {e}");
-            }
-            process::exit(1);
-        });
+        let opts = DdlCatalogSyncOptions {
+            default_metalake: metalake.clone(),
+            default_catalog: Some(cat.to_string()),
+            default_schema: schema.clone(),
+            iceberg_catalogs,
+        };
+        let snap = sync_catalog_from_ddl_dir_with_options(Path::new(&dir), &vars, &opts)
+            .unwrap_or_else(|errs| {
+                for e in errs {
+                    eprintln!("ddl catalog-sync error: {e}");
+                }
+                process::exit(1);
+            });
         (snap, dir)
     } else if doris.host.is_some() && gravitino_url.is_none() {
         let Some(sch) = schema else {
@@ -197,16 +195,8 @@ pub(crate) fn cmd_catalog_sync(flags: &[String]) {
 }
 
 pub(crate) fn cmd_drift(root: &Path, flags: &[String]) {
-    let project = match load_project(root) {
-        Ok(p) => p,
-        Err(errs) => {
-            for e in errs {
-                eprintln!("{e}");
-            }
-            process::exit(1);
-        }
-    };
-
+    let mut env_override: Option<String> = None;
+    let mut vars: BTreeMap<String, String> = BTreeMap::new();
     let mut model_query: Option<String> = None;
     let mut live_ddl_path: Option<String> = None;
     let mut doris = DorisCliOpts::default();
@@ -219,6 +209,24 @@ pub(crate) fn cmd_drift(root: &Path, flags: &[String]) {
             continue;
         }
         match flag {
+            "--env" => {
+                if let Some(v) = flags.get(i + 1) {
+                    env_override = Some(v.clone());
+                    i += 2;
+                } else {
+                    eprintln!("error: `--env` requires a value");
+                    process::exit(2);
+                }
+            }
+            "--var" => {
+                if let Some(pair) = flags.get(i + 1) {
+                    parse_var_arg(pair, &mut vars);
+                    i += 2;
+                } else {
+                    eprintln!("error: `--var` requires `KEY=VAL`");
+                    process::exit(2);
+                }
+            }
             "--model" => {
                 if let Some(v) = flags.get(i + 1) {
                     model_query = Some(v.clone());
@@ -243,6 +251,16 @@ pub(crate) fn cmd_drift(root: &Path, flags: &[String]) {
             }
         }
     }
+
+    let project = match load_project_with_vars(root, env_override.as_deref(), &vars) {
+        Ok(p) => p,
+        Err(errs) => {
+            for e in errs {
+                eprintln!("{e}");
+            }
+            process::exit(1);
+        }
+    };
 
     let Some(model_name) = model_query else {
         eprintln!(
@@ -285,12 +303,12 @@ pub(crate) fn cmd_drift(root: &Path, flags: &[String]) {
         }
     };
 
-    let ctx = MacroContext::default_for_env(&project.config.default_env, "");
-    let plan =
-        build_dry_run_plan(&project, &project.config.default_env, &ctx).unwrap_or_else(|e| {
-            eprintln!("plan error: {}", e.join("; "));
-            process::exit(1);
-        });
+    let env_name = env_override.unwrap_or_else(|| project.config.default_env.clone());
+    let ctx = MacroContext::default_for_env(&env_name, "");
+    let plan = build_dry_run_plan(&project, &env_name, &ctx).unwrap_or_else(|e| {
+        eprintln!("plan error: {}", e.join("; "));
+        process::exit(1);
+    });
     let fqn = loaded_model.canonical_name.display_fqn();
     let planned_cols = plan
         .models
@@ -304,7 +322,9 @@ pub(crate) fn cmd_drift(root: &Path, flags: &[String]) {
             eprintln!("error reading `{ddl_file}`: {e}");
             process::exit(1);
         });
-        detect_doris_drift_from_ddl(&fqn, &doris_spec, &planned_cols, &live_ddl)
+        let rendered_live_ddl =
+            karst_syntax::interpolate_template_vars(&live_ddl, &project.effective_vars);
+        detect_doris_drift_from_ddl(&fqn, &doris_spec, &planned_cols, &rendered_live_ddl)
     } else {
         let mut exec = open_executor(false, &doris);
         detect_doris_drift(exec.as_mut(), &fqn, &doris_spec, &planned_cols)
@@ -335,20 +355,13 @@ pub(crate) fn cmd_drift(root: &Path, flags: &[String]) {
 }
 
 pub(crate) fn cmd_export_steps(root: &Path, flags: &[String]) {
-    let mut project = match load_project(root) {
-        Ok(p) => p,
-        Err(errs) => {
-            for e in errs {
-                eprintln!("{e}");
-            }
-            process::exit(1);
-        }
-    };
-
-    let mut env_name = project.config.default_env.clone();
+    let mut env_override: Option<String> = None;
+    let mut vars: BTreeMap<String, String> = BTreeMap::new();
     let mut state_path: Option<String> = None;
     let mut live_ddl_dir: Option<String> = None;
-    let mut workflow_id = format!("env-apply-{env_name}");
+    let mut workflow_id_override: Option<String> = None;
+    let mut start_override: Option<String> = None;
+    let mut end_override: Option<String> = None;
     let mut cutoff_override: Option<String> = None;
     let mut evict_hot_before: Option<String> = None;
     let mut restate = false;
@@ -356,7 +369,6 @@ pub(crate) fn cmd_export_steps(root: &Path, flags: &[String]) {
     let mut plugin_paths: Vec<String> = Vec::new();
     let mut task_queue = "karst-exec".to_string();
     let mut doris_profile: Option<String> = None;
-    let mut ctx = MacroContext::default_for_env(&env_name, "");
 
     let mut i = 0;
     while i < flags.len() {
@@ -369,9 +381,12 @@ pub(crate) fn cmd_export_steps(root: &Path, flags: &[String]) {
         };
         match flag {
             "--env" => {
-                env_name = next_val();
-                ctx.env = env_name.clone();
-                workflow_id = format!("env-apply-{env_name}");
+                env_override = Some(next_val());
+                i += 2;
+            }
+            "--var" => {
+                let pair = next_val();
+                parse_var_arg(&pair, &mut vars);
                 i += 2;
             }
             "--state" => {
@@ -379,19 +394,15 @@ pub(crate) fn cmd_export_steps(root: &Path, flags: &[String]) {
                 i += 2;
             }
             "--start" => {
-                let v = next_val();
-                ctx.start_ts = v.clone();
-                ctx.start_ds = v.chars().take(10).collect();
+                start_override = Some(next_val());
                 i += 2;
             }
             "--end" => {
-                let v = next_val();
-                ctx.end_ts = v.clone();
-                ctx.end_ds = v.chars().take(10).collect();
+                end_override = Some(next_val());
                 i += 2;
             }
             "--workflow-id" => {
-                workflow_id = next_val();
+                workflow_id_override = Some(next_val());
                 i += 2;
             }
             "--cutoff" => {
@@ -431,6 +442,27 @@ pub(crate) fn cmd_export_steps(root: &Path, flags: &[String]) {
                 process::exit(2);
             }
         }
+    }
+
+    let mut project = match load_project_with_vars(root, env_override.as_deref(), &vars) {
+        Ok(p) => p,
+        Err(errs) => {
+            for e in errs {
+                eprintln!("{e}");
+            }
+            process::exit(1);
+        }
+    };
+    let env_name = env_override.unwrap_or_else(|| project.config.default_env.clone());
+    let workflow_id = workflow_id_override.unwrap_or_else(|| format!("env-apply-{env_name}"));
+    let mut ctx = MacroContext::default_for_env(&env_name, "");
+    if let Some(v) = start_override {
+        ctx.start_ts = v.clone();
+        ctx.start_ds = v.chars().take(10).collect();
+    }
+    if let Some(v) = end_override {
+        ctx.end_ts = v.clone();
+        ctx.end_ds = v.chars().take(10).collect();
     }
 
     if doris_profile.is_none() {

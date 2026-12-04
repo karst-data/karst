@@ -813,6 +813,7 @@ FROM lakehouse.bronze.orders_raw;
         macros: karst_core::MacroRegistry::default(),
         models: vec![loaded],
         audits: Vec::new(),
+        effective_vars: std::collections::BTreeMap::new(),
     };
 
     let tmp_dir = std::env::temp_dir().join(format!("karst_exec_ddl_dir_{}", std::process::id()));

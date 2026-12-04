@@ -23,15 +23,7 @@ pub(crate) fn cmd_parse(path: &str, source: &str, flags: &[String]) {
                     eprintln!("error: `--var` requires `KEY=VAL`");
                     process::exit(2);
                 };
-                let Some((k, v)) = pair.split_once('=') else {
-                    eprintln!("error: `--var` expects `KEY=VAL`, got `{pair}`");
-                    process::exit(2);
-                };
-                if k.trim().is_empty() {
-                    eprintln!("error: `--var` key must not be empty");
-                    process::exit(2);
-                }
-                vars.insert(k.trim().to_string(), v.to_string());
+                parse_var_arg(pair, &mut vars);
                 i += 2;
             }
             other => {

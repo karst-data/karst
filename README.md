@@ -44,20 +44,21 @@ nix build
 
 ```sh
 # Scaffold a project, inspect model DAG (full or subgraph), plan, and trace column lineage
+# See also `examples/multi_tenant/` for `[vars]` and `[environments.<env>.vars]` templating.
 cargo run -q -p karst-cli -- init my_project
-cargo run -q -p karst-cli -- dag examples/lakehouse [--select +orders_daily_mv] [--dot | --json]
-cargo run -q -p karst-cli -- docs examples/lakehouse [--select <sel>] [--format <md|json>] [--out catalog.md]
-cargo run -q -p karst-cli -- inspect examples/lakehouse [--model <name>] [--env <env>] [--json]
-cargo run -q -p karst-cli -- validate examples/lakehouse [--env prod] [--plugin /path/to/plugin.wasm] [--json]
-cargo run -q -p karst-cli -- ci-check examples/lakehouse [--env prod] [--plugin /path/to/plugin.wasm] [--check-fmt] [--json]
-cargo run -q -p karst-cli -- impact examples/lakehouse --changed macros/math.sql [--env prod] [--json]
-cargo run -q -p karst-cli -- lint examples/lakehouse [--doris-policy] [--forbid-types jsonb,variant] [--var KEY=VAL] [--strict] [--json]
-cargo run -q -p karst-cli -- stats examples/lakehouse [--env prod] [--json]
-cargo run -q -p karst-cli -- plan examples/lakehouse [--state karst.db] [--select silver.orders+] [--live-ddl-dir ddls/] [--restate]
-cargo run -q -p karst-cli -- explain examples/lakehouse [--select <sel>] [--state karst.db] [--json]
+cargo run -q -p karst-cli -- dag examples/lakehouse [--select +orders_daily_mv] [--env <env>] [--var KEY=VAL] [--dot | --json]
+cargo run -q -p karst-cli -- docs examples/lakehouse [--select <sel>] [--env <env>] [--var KEY=VAL] [--format <md|json>] [--out catalog.md]
+cargo run -q -p karst-cli -- inspect examples/lakehouse [--model <name>] [--env <env>] [--var KEY=VAL] [--json]
+cargo run -q -p karst-cli -- validate examples/lakehouse [--env prod] [--var KEY=VAL] [--plugin /path/to/plugin.wasm] [--json]
+cargo run -q -p karst-cli -- ci-check examples/lakehouse [--env prod] [--var KEY=VAL] [--plugin /path/to/plugin.wasm] [--check-fmt] [--json]
+cargo run -q -p karst-cli -- impact examples/lakehouse --changed macros/math.sql [--env prod] [--var KEY=VAL] [--json]
+cargo run -q -p karst-cli -- lint examples/lakehouse [--doris-policy] [--forbid-types jsonb,variant] [--env <env>] [--var KEY=VAL] [--strict] [--json]
+cargo run -q -p karst-cli -- stats examples/lakehouse [--env prod] [--var KEY=VAL] [--json]
+cargo run -q -p karst-cli -- plan examples/lakehouse [--state karst.db] [--env <env>] [--var KEY=VAL] [--select silver.orders+] [--live-ddl-dir ddls/] [--restate]
+cargo run -q -p karst-cli -- explain examples/lakehouse [--select <sel>] [--state karst.db] [--env <env>] [--var KEY=VAL] [--json]
 cargo run -q -p karst-cli -- plan examples/lakehouse --plugin /path/to/plugin.wasm
-cargo run -q -p karst-cli -- lineage examples/lakehouse <model>.<column> [--upstream | --downstream | --both] [--json]
-cargo run -q -p karst-cli -- render examples/lakehouse [--state karst.db] [--select <sel>] [--live-ddl-dir ddls/]
+cargo run -q -p karst-cli -- lineage examples/lakehouse <model>.<column> [--upstream | --downstream | --both] [--env <env>] [--var KEY=VAL] [--json]
+cargo run -q -p karst-cli -- render examples/lakehouse [--state karst.db] [--env <env>] [--var KEY=VAL] [--select <sel>] [--live-ddl-dir ddls/]
 
 # Execute, apply (with optional TTL, subgraph selection, online-alter, or restate), inspect, rollback, and GC
 cargo run -q -p karst-cli -- apply examples/lakehouse --state karst.db [--env pr_42 --ttl 3600] [--select <sel>] [--live-ddl-dir ddls/] [--restate] --dry-run
@@ -74,7 +75,7 @@ cargo run -q -p karst-cli -- audit examples/lakehouse [--model <name>] [--state 
 
 # Catalog sync (Gravitino, live Doris, or offline DDL dirs like atlas-doris / proto2type), drift, Stream Load, dialects, Temporal steps, and WASM plugins
 cargo run -q -p karst-cli -- catalog-sync --gravitino <url> --metalake <ml> --catalog <cat> --schema <sch>
-cargo run -q -p karst-cli -- catalog-sync --ddl-dir migrations/ --var TENANT_SLUG=acme --var TENANT_BUCKETS=8 --out catalog.toml
+cargo run -q -p karst-cli -- catalog-sync --ddl-dir migrations/ --var TENANT_SLUG=acme --var TENANT_BUCKETS=8 [--iceberg-catalog azra_lake] --out catalog.toml
 cargo run -q -p karst-cli -- drift examples/lakehouse --model <name> <--live-ddl <sql_file> | --doris-host <h>>
 cargo run -q -p karst-cli -- stream-load data.csv --database <db> --table <tbl> --fe-host <h> [--dry-run]
 cargo run -q -p karst-cli -- fmt examples/lakehouse/models [--check | --write]

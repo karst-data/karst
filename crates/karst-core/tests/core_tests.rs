@@ -215,6 +215,7 @@ fn detects_dependency_cycles() {
         macros: MacroRegistry::default(),
         models: vec![a, b],
         audits: Vec::new(),
+        effective_vars: BTreeMap::new(),
     };
     let err = build_dag(&project).unwrap_err();
     assert!(err[0].contains("cycle"));
@@ -288,6 +289,7 @@ SELECT ts FROM raw.t;
         macros: MacroRegistry::default(),
         models: vec![unsafe_iceberg],
         audits: Vec::new(),
+        effective_vars: BTreeMap::new(),
     };
     assert!(!validate_project(&p_bad).is_empty());
 
@@ -298,6 +300,7 @@ SELECT ts FROM raw.t;
         macros: MacroRegistry::default(),
         models: vec![safe_iceberg, safe_hybrid],
         audits: Vec::new(),
+        effective_vars: BTreeMap::new(),
     };
     assert!(validate_project(&p_good).is_empty());
 
@@ -308,6 +311,7 @@ SELECT ts FROM raw.t;
         macros: MacroRegistry::default(),
         models: vec![bad_retention_hybrid],
         audits: Vec::new(),
+        effective_vars: BTreeMap::new(),
     };
     assert!(!validate_project(&p_ret).is_empty());
 }
@@ -352,6 +356,7 @@ SELECT 1 AS user_id;
         macros: MacroRegistry::default(),
         models: vec![m1, m2],
         audits: Vec::new(),
+        effective_vars: BTreeMap::new(),
     };
     let errs = validate_project(&project);
     assert_eq!(errs.len(), 1);
@@ -381,6 +386,7 @@ SELECT dt, user_id, SUM(cnt) AS cnt FROM raw.events GROUP BY dt, user_id;
         macros: MacroRegistry::default(),
         models: vec![agg],
         audits: Vec::new(),
+        effective_vars: BTreeMap::new(),
     };
     let plan =
         build_dry_run_plan(&project, "dev", &MacroContext::default_for_env("dev", "")).unwrap();
@@ -457,6 +463,7 @@ fn select_star_expands_from_upstream_model_schema() {
         macros: MacroRegistry::default(),
         models: vec![up, down],
         audits: Vec::new(),
+        effective_vars: BTreeMap::new(),
     };
 
     let plan =
@@ -493,6 +500,7 @@ SELECT CAST(1 AS LARGEINT) AS big_id, BITMAP_UNION(b) AS bm FROM raw.t;
         macros: MacroRegistry::default(),
         models: vec![bad],
         audits: Vec::new(),
+        effective_vars: BTreeMap::new(),
     };
     let errs =
         build_dry_run_plan(&project, "dev", &MacroContext::default_for_env("dev", "")).unwrap_err();
@@ -559,6 +567,7 @@ FROM raw.customers;
         macros: MacroRegistry::default(),
         models: vec![scd],
         audits: Vec::new(),
+        effective_vars: BTreeMap::new(),
     };
 
     let ctx = MacroContext::default_for_env("prod", "");
@@ -716,6 +725,7 @@ MODEL (
         macros: MacroRegistry::default(),
         models: vec![model],
         audits: Vec::new(),
+        effective_vars: BTreeMap::new(),
     };
 
     let ctx = MacroContext::default_for_env("dev", "");
@@ -849,6 +859,7 @@ SELECT * FROM lakehouse.raw.tiers;
         macros: MacroRegistry::default(),
         models: vec![seed_model, downstream],
         audits: Vec::new(),
+        effective_vars: BTreeMap::new(),
     };
 
     let ctx = MacroContext::default_for_env("prod", "");
@@ -901,6 +912,7 @@ SELECT CAST(1 AS BIGINT) AS id;
         macros: MacroRegistry::default(),
         models: vec![model],
         audits: Vec::new(),
+        effective_vars: BTreeMap::new(),
     };
 
     let mut opts = PlanOptions::default();
@@ -1122,4 +1134,61 @@ fn downstream_column_lineage_traces_impact_from_bronze_to_gold_mv() {
         }),
         "missing gold MV hop in {hops:?}"
     );
+}
+
+#[test]
+fn project_vars_precedence_and_tenant_fingerprint_isolation() {
+    use karst_core::load_project_with_vars;
+
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/multi_tenant");
+
+    // 1. Default (`dev`): TENANT_SLUG=demo, TENANT_BUCKETS=8
+    let p_dev = load_project(&root).expect("dev multi_tenant loads");
+    let ctx_dev = MacroContext::default_for_env("dev", "");
+    let plan_dev = build_dry_run_plan(&p_dev, "dev", &ctx_dev).expect("dev plan succeeds");
+    assert!(plan_dev
+        .models
+        .iter()
+        .any(|m| m.name == "internal.tenant_demo.silver_patients"));
+    let sql_dev = render_plan_sql(&p_dev, &plan_dev, "2026-12-01 00:00:00");
+    assert!(sql_dev
+        .iter()
+        .any(|s| s.sql.contains("tenant_demo") && s.sql.contains("BUCKETS 8")));
+
+    // 2. Prod environment override (`[environments.prod.vars]`): TENANT_SLUG=demo, TENANT_BUCKETS=32
+    let no_cli = BTreeMap::new();
+    let p_prod =
+        load_project_with_vars(&root, Some("prod"), &no_cli).expect("prod multi_tenant loads");
+    let ctx_prod = MacroContext::default_for_env("prod", "");
+    let plan_prod = build_dry_run_plan(&p_prod, "prod", &ctx_prod).expect("prod plan succeeds");
+    let sql_prod = render_plan_sql(&p_prod, &plan_prod, "2026-12-01 00:00:00");
+    assert!(sql_prod
+        .iter()
+        .any(|s| s.sql.contains("tenant_demo") && s.sql.contains("BUCKETS 32")));
+
+    // 3. CLI `--var` overrides `[vars]` and `[environments.<env>.vars]`: acme, buckets 16
+    let mut cli_vars = BTreeMap::new();
+    cli_vars.insert("TENANT_SLUG".to_string(), "acme".to_string());
+    cli_vars.insert("TENANT_BUCKETS".to_string(), "16".to_string());
+    let p_acme =
+        load_project_with_vars(&root, Some("prod"), &cli_vars).expect("acme multi_tenant loads");
+    let plan_acme = build_dry_run_plan(&p_acme, "prod", &ctx_prod).expect("acme plan succeeds");
+    let m_demo = plan_dev
+        .models
+        .iter()
+        .find(|m| m.name == "internal.tenant_demo.silver_patients")
+        .unwrap();
+    let m_acme = plan_acme
+        .models
+        .iter()
+        .find(|m| m.name == "internal.tenant_acme.silver_patients")
+        .unwrap();
+    assert_ne!(
+        m_demo.fingerprints.snapshot_id,
+        m_acme.fingerprints.snapshot_id
+    );
+    let sql_acme = render_plan_sql(&p_acme, &plan_acme, "2026-12-01 00:00:00");
+    assert!(sql_acme
+        .iter()
+        .any(|s| s.sql.contains("tenant_acme") && s.sql.contains("BUCKETS 16")));
 }

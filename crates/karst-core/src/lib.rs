@@ -23,7 +23,9 @@ pub use lineage::{
     build_project_lineage, trace_column_lineage, trace_downstream_column_lineage,
     validate_bound_output_types, LineageHop, ModelLineage, ProjectLineage,
 };
-pub use loader::{inject_virtual_model, load_project, LoadedModel, LoadedProject};
+pub use loader::{
+    inject_virtual_model, load_project, load_project_with_vars, LoadedModel, LoadedProject,
+};
 pub use macros::{
     expand_query, expand_query_with_plugins, ExternalMacroEvaluator, MacroContext, MacroRegistry,
 };
