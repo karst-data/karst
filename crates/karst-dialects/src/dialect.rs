@@ -13,6 +13,13 @@ pub enum SourceDialect {
     BigQuery,
     ClickHouse,
     DuckDb,
+    MySql,
+    Redshift,
+    TSql,
+    Oracle,
+    Databricks,
+    Sqlite,
+    StarRocks,
 }
 
 impl SourceDialect {
@@ -27,8 +34,15 @@ impl SourceDialect {
             "bigquery" | "bq" => Ok(Self::BigQuery),
             "clickhouse" | "ch" => Ok(Self::ClickHouse),
             "duckdb" | "duck" => Ok(Self::DuckDb),
+            "mysql" => Ok(Self::MySql),
+            "redshift" | "rs" => Ok(Self::Redshift),
+            "tsql" | "mssql" | "sqlserver" => Ok(Self::TSql),
+            "oracle" | "ora" | "plsql" => Ok(Self::Oracle),
+            "databricks" | "dbx" => Ok(Self::Databricks),
+            "sqlite" | "sqlite3" => Ok(Self::Sqlite),
+            "starrocks" | "sr" => Ok(Self::StarRocks),
             other => Err(format!(
-                "unknown source dialect `{other}` (expected doris, spark, hive, postgres, trino, snowflake, bigquery, clickhouse, or duckdb)"
+                "unknown source dialect `{other}` (expected doris, spark, hive, postgres, trino, snowflake, bigquery, clickhouse, duckdb, mysql, redshift, tsql, oracle, databricks, sqlite, or starrocks)"
             )),
         }
     }
@@ -45,6 +59,13 @@ impl SourceDialect {
             Self::BigQuery => "bigquery",
             Self::ClickHouse => "clickhouse",
             Self::DuckDb => "duckdb",
+            Self::MySql => "mysql",
+            Self::Redshift => "redshift",
+            Self::TSql => "tsql",
+            Self::Oracle => "oracle",
+            Self::Databricks => "databricks",
+            Self::Sqlite => "sqlite",
+            Self::StarRocks => "starrocks",
         }
     }
 }

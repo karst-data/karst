@@ -1,0 +1,289 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process;
+
+use karst_adapter_doris::{DorisMysqlConfig, DorisMysqlExecutor, MockSqlExecutor, SqlExecutor};
+use karst_catalog_gravitino::{parse_json, JsonValue};
+use karst_core::{
+    build_dry_run_plan_with_options, inject_virtual_model, ExternalMacroEvaluator, LoadedProject,
+    MacroContext, PlanOptions, PlannedModel,
+};
+use karst_exec::populate_online_alters_from_ddl_dir;
+use karst_semantics::{parse_data_type, ColumnMeta, DataType, StorageTarget};
+use karst_syntax::ast::{Expr, StorageSpec};
+use karst_syntax::{Diagnostic, Severity};
+use karst_wasm::{WasmPlugin, WasmPluginSet};
+
+#[derive(Default)]
+pub(crate) struct DorisCliOpts {
+    pub(crate) host: Option<String>,
+    pub(crate) port: Option<u16>,
+    pub(crate) user: Option<String>,
+    pub(crate) password: Option<String>,
+    pub(crate) database: Option<String>,
+}
+
+impl DorisCliOpts {
+    pub(crate) fn try_consume(&mut self, flag: &str, slice: &[String]) -> Option<usize> {
+        let val = || {
+            slice.get(1).cloned().unwrap_or_else(|| {
+                eprintln!("error: `{flag}` requires a value");
+                process::exit(2);
+            })
+        };
+        match flag {
+            "--doris-host" => {
+                self.host = Some(val());
+                Some(2)
+            }
+            "--doris-port" => {
+                let p = val().parse::<u16>().unwrap_or_else(|_| {
+                    eprintln!("error: invalid `--doris-port`");
+                    process::exit(2);
+                });
+                self.port = Some(p);
+                Some(2)
+            }
+            "--doris-user" => {
+                self.user = Some(val());
+                Some(2)
+            }
+            "--doris-password" => {
+                self.password = Some(val());
+                Some(2)
+            }
+            "--doris-db" => {
+                self.database = Some(val());
+                Some(2)
+            }
+            _ => None,
+        }
+    }
+}
+
+pub(crate) fn open_executor(dry_run: bool, doris: &DorisCliOpts) -> Box<dyn SqlExecutor> {
+    if dry_run {
+        return Box::new(MockSqlExecutor::new());
+    }
+    let host = doris
+        .host
+        .clone()
+        .unwrap_or_else(|| "127.0.0.1".to_string());
+    let cfg = DorisMysqlConfig {
+        host,
+        port: doris.port.unwrap_or(9030),
+        user: doris.user.clone().unwrap_or_else(|| "root".to_string()),
+        password: doris.password.clone().unwrap_or_default(),
+        database: doris.database.clone(),
+        timeout_secs: 60,
+    };
+    let conn = DorisMysqlExecutor::connect(cfg).unwrap_or_else(|e| {
+        eprintln!("doris connection error: {e}");
+        process::exit(1);
+    });
+    Box::new(conn)
+}
+
+pub(crate) fn apply_live_ddl_dir_alters(
+    project: &LoadedProject,
+    env_name: &str,
+    ctx: &MacroContext,
+    plugin_eval: Option<&dyn ExternalMacroEvaluator>,
+    ddl_dir: &Path,
+    plan_opts: &mut PlanOptions,
+) {
+    let baseline = build_dry_run_plan_with_options(project, env_name, ctx, plugin_eval, plan_opts)
+        .unwrap_or_else(|errs| {
+            for e in errs {
+                eprintln!("plan error: {e}");
+            }
+            process::exit(1);
+        });
+    let warnings = populate_online_alters_from_ddl_dir(project, &baseline, ddl_dir, plan_opts)
+        .unwrap_or_else(|e| {
+            eprintln!("drift error: {e}");
+            process::exit(1);
+        });
+    for w in warnings {
+        eprintln!("warning: {w}");
+    }
+}
+
+pub(crate) fn load_plugin_set(
+    plugin_paths: &[String],
+    project: &mut karst_core::LoadedProject,
+    env_name: &str,
+) -> Option<WasmPluginSet> {
+    if plugin_paths.is_empty() {
+        return None;
+    }
+    let mut plugins = Vec::with_capacity(plugin_paths.len());
+    for path in plugin_paths {
+        let plugin = WasmPlugin::from_file(Path::new(path)).unwrap_or_else(|e| {
+            eprintln!("plugin error ({path}): {e}");
+            process::exit(1);
+        });
+        plugins.push(plugin);
+    }
+    let set = WasmPluginSet::new(plugins);
+    let generated = set
+        .generate_all(&project.config.project_name, env_name, "{}")
+        .unwrap_or_else(|e| {
+            eprintln!("plugin generate_models error: {e}");
+            process::exit(1);
+        });
+    for gm in generated {
+        if let Err(errs) = inject_virtual_model(project, &gm.virtual_path, &gm.sql) {
+            for err in errs {
+                eprintln!("generated model error: {err}");
+            }
+            process::exit(1);
+        }
+    }
+    Some(set)
+}
+
+pub(crate) fn collect_sql_files_recursive(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    paths.sort();
+    for p in paths {
+        if p.is_dir() {
+            collect_sql_files_recursive(&p, out);
+        } else if p.extension().is_some_and(|e| e == "sql") {
+            out.push(p);
+        }
+    }
+}
+
+pub(crate) fn deserialize_schema_tsv(raw: &str) -> Vec<ColumnMeta> {
+    raw.lines()
+        .filter(|l| !l.trim().is_empty())
+        .filter_map(|line| {
+            let mut parts = line.split('|');
+            let name = parts.next()?.to_string();
+            let ty_str = parts.next()?;
+            let nullable = parts.next().is_some_and(|v| v == "true");
+            let data_type = parse_data_type(ty_str).unwrap_or(DataType::String);
+            Some(ColumnMeta {
+                name,
+                data_type,
+                nullable,
+                comment: None,
+                field_id: None,
+            })
+        })
+        .collect()
+}
+
+pub(crate) fn planned_to_column_metas(m: &PlannedModel) -> Vec<ColumnMeta> {
+    m.output_columns
+        .iter()
+        .map(|c| ColumnMeta {
+            name: c.name.clone(),
+            data_type: c
+                .data_type
+                .as_deref()
+                .and_then(parse_data_type)
+                .unwrap_or(DataType::String),
+            nullable: c.nullable,
+            comment: None,
+            field_id: None,
+        })
+        .collect()
+}
+
+pub(crate) fn report_diagnostics(path: &str, source: &str, diags: &[Diagnostic]) -> bool {
+    let mut has_errors = false;
+    for d in diags {
+        if d.severity == Severity::Error {
+            has_errors = true;
+        }
+        eprintln!("{}\n", d.render(path, source));
+    }
+    has_errors
+}
+
+pub(crate) fn first_physical_table_fqn(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with('[') {
+        if let Ok(JsonValue::Array(items)) = parse_json(trimmed) {
+            for item in items {
+                let tbl = item
+                    .get("table_fqn")
+                    .or_else(|| item.get("table_ref"))
+                    .and_then(JsonValue::as_str);
+                if let Some(t) = tbl.map(str::trim).filter(|s| !s.is_empty()) {
+                    return Some(t.to_string());
+                }
+            }
+        }
+        return None;
+    }
+    for entry in trimmed.split(',') {
+        let entry = entry.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        let mut parts = entry.splitn(3, ':');
+        let _tier = parts.next();
+        let _kind = parts.next();
+        let fqn = parts.next().unwrap_or(entry).trim();
+        if !fqn.is_empty() {
+            return Some(fqn.to_string());
+        }
+    }
+    None
+}
+
+pub(crate) fn render_audit_expr(expr: &Expr) -> String {
+    match expr {
+        Expr::Function { name, args, .. } => {
+            let rendered_args: Vec<String> = args.iter().map(render_audit_expr).collect();
+            format!("{}({})", name.display_name(), rendered_args.join(", "))
+        }
+        Expr::Ident(id) => id.value.clone(),
+        Expr::CompoundIdent(parts) => parts
+            .iter()
+            .map(|p| p.value.as_str())
+            .collect::<Vec<_>>()
+            .join("."),
+        Expr::String(s) => format!("'{s}'"),
+        Expr::Number(n) => n.clone(),
+        _ => format!("{expr:?}"),
+    }
+}
+
+pub(crate) fn fnv1a_64_hex(bytes: &[u8]) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("{hash:016x}")
+}
+
+pub(crate) fn storage_target(spec: &StorageSpec) -> StorageTarget {
+    match spec {
+        StorageSpec::Doris(_) => StorageTarget::DorisInternal,
+        StorageSpec::Iceberg(ice) => StorageTarget::Iceberg {
+            format_version: iceberg_format_version(&ice.properties),
+        },
+        StorageSpec::HybridTiered(hyb) => StorageTarget::HybridTiered {
+            iceberg_format_version: iceberg_format_version(&hyb.cold.properties),
+        },
+    }
+}
+
+fn iceberg_format_version(props: &[(String, String)]) -> u8 {
+    props
+        .iter()
+        .find(|(k, _)| k == "format-version")
+        .and_then(|(_, v)| v.parse::<u8>().ok())
+        .unwrap_or(2)
+}

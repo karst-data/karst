@@ -5,12 +5,19 @@ use karst_syntax::{format_file, parse_file, Severity};
 
 use crate::bigquery::BigQueryPass;
 use crate::clickhouse::ClickHousePass;
+use crate::databricks::DatabricksPass;
 use crate::dialect::{RewriteNote, RewritePass, SourceDialect, TranspileResult};
 use crate::duckdb::DuckDbPass;
+use crate::mysql::MySqlPass;
+use crate::oracle::OraclePass;
 use crate::postgres::PostgresPass;
+use crate::redshift::RedshiftPass;
 use crate::snowflake::SnowflakePass;
 use crate::spark_hive::SparkHivePass;
+use crate::sqlite::SqlitePass;
+use crate::starrocks::StarRocksPass;
 use crate::trino::TrinoPass;
+use crate::tsql::TSqlPass;
 use crate::types::TypeMappingPass;
 
 pub struct TranspilePipeline {
@@ -50,6 +57,34 @@ impl TranspilePipeline {
             }
             SourceDialect::DuckDb => {
                 passes.push(Box::new(DuckDbPass));
+                passes.push(Box::new(TypeMappingPass { source }));
+            }
+            SourceDialect::MySql => {
+                passes.push(Box::new(MySqlPass));
+                passes.push(Box::new(TypeMappingPass { source }));
+            }
+            SourceDialect::Redshift => {
+                passes.push(Box::new(RedshiftPass));
+                passes.push(Box::new(TypeMappingPass { source }));
+            }
+            SourceDialect::TSql => {
+                passes.push(Box::new(TSqlPass));
+                passes.push(Box::new(TypeMappingPass { source }));
+            }
+            SourceDialect::Oracle => {
+                passes.push(Box::new(OraclePass));
+                passes.push(Box::new(TypeMappingPass { source }));
+            }
+            SourceDialect::Databricks => {
+                passes.push(Box::new(DatabricksPass));
+                passes.push(Box::new(TypeMappingPass { source }));
+            }
+            SourceDialect::Sqlite => {
+                passes.push(Box::new(SqlitePass));
+                passes.push(Box::new(TypeMappingPass { source }));
+            }
+            SourceDialect::StarRocks => {
+                passes.push(Box::new(StarRocksPass));
                 passes.push(Box::new(TypeMappingPass { source }));
             }
         }

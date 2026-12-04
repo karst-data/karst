@@ -135,6 +135,149 @@ pub fn map_type_to_doris(raw: &str, source: SourceDialect) -> Option<String> {
         }
     }
 
+    if source == SourceDialect::MySql {
+        if let Some(base_with_width) = upper.strip_suffix(" UNSIGNED") {
+            let base = base_with_width
+                .split('(')
+                .next()
+                .unwrap_or(base_with_width)
+                .trim();
+            let mapped = match base {
+                "BIGINT" => Some("LARGEINT"),
+                "INT" | "INTEGER" | "MEDIUMINT" => Some("BIGINT"),
+                "SMALLINT" => Some("INT"),
+                "TINYINT" => Some("SMALLINT"),
+                _ => None,
+            };
+            if let Some(m) = mapped {
+                return Some(m.to_string());
+            }
+        }
+        if upper == "TINYINT(1)" {
+            return Some("BOOLEAN".to_string());
+        }
+        if (upper.starts_with("ENUM(") || upper.starts_with("SET(")) && upper.ends_with(')') {
+            return Some("STRING".to_string());
+        }
+        if upper.ends_with(')') {
+            if let Some((base, _)) = upper.split_once('(') {
+                match base.trim() {
+                    "BIGINT" => return Some("BIGINT".to_string()),
+                    "INT" | "INTEGER" | "MEDIUMINT" => return Some("INT".to_string()),
+                    "SMALLINT" => return Some("SMALLINT".to_string()),
+                    "TINYINT" => return Some("TINYINT".to_string()),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    if source == SourceDialect::Redshift {
+        if upper == "VARCHAR(MAX)" {
+            return Some("STRING".to_string());
+        }
+        if upper.starts_with("CHARACTER VARYING(") && upper.ends_with(')') {
+            return Some("STRING".to_string());
+        }
+    }
+
+    if source == SourceDialect::TSql {
+        if upper == "NVARCHAR(MAX)" || upper == "VARCHAR(MAX)" {
+            return Some("STRING".to_string());
+        }
+        if upper == "VARBINARY(MAX)" {
+            return Some("VARBINARY".to_string());
+        }
+        if let Some(p) = upper
+            .strip_prefix("NVARCHAR(")
+            .and_then(|s| s.strip_suffix(')'))
+        {
+            return Some(format!("VARCHAR({})", p.trim()));
+        }
+        if let Some(p) = upper
+            .strip_prefix("NCHAR(")
+            .and_then(|s| s.strip_suffix(')'))
+        {
+            return Some(format!("CHAR({})", p.trim()));
+        }
+        if let Some(p) = upper
+            .strip_prefix("DATETIME2(")
+            .or_else(|| upper.strip_prefix("DATETIMEOFFSET("))
+            .and_then(|s| s.strip_suffix(')'))
+        {
+            return Some(format!("DATETIME({})", p.trim()));
+        }
+    }
+
+    if source == SourceDialect::Oracle {
+        if let Some(inner) = upper
+            .strip_prefix("VARCHAR2(")
+            .or_else(|| upper.strip_prefix("NVARCHAR2("))
+            .and_then(|s| s.strip_suffix(')'))
+        {
+            let clean = inner
+                .trim()
+                .strip_suffix(" CHAR")
+                .or_else(|| inner.trim().strip_suffix(" BYTE"))
+                .unwrap_or(inner)
+                .trim();
+            return Some(format!("VARCHAR({clean})"));
+        }
+        if upper.starts_with("RAW(") && upper.ends_with(')') {
+            return Some("VARBINARY".to_string());
+        }
+        if let Some(params) = upper
+            .strip_prefix("NUMBER(")
+            .and_then(|s| s.strip_suffix(')'))
+        {
+            if !params.contains(',') {
+                let prec = params.trim().parse::<u32>().unwrap_or(38);
+                if prec <= 9 {
+                    return Some("INT".to_string());
+                }
+                if prec <= 18 {
+                    return Some("BIGINT".to_string());
+                }
+                return Some(format!("DECIMAL({prec}, 0)"));
+            }
+        }
+    }
+
+    if source == SourceDialect::Sqlite {
+        if let Some(p) = upper
+            .strip_prefix("NVARCHAR(")
+            .and_then(|s| s.strip_suffix(')'))
+        {
+            return Some(format!("VARCHAR({})", p.trim()));
+        }
+        if let Some(p) = upper
+            .strip_prefix("CHARACTER(")
+            .and_then(|s| s.strip_suffix(')'))
+        {
+            return Some(format!("CHAR({})", p.trim()));
+        }
+    }
+
+    if source == SourceDialect::StarRocks {
+        if upper == "TINYINT(1)" {
+            return Some("BOOLEAN".to_string());
+        }
+        if upper.starts_with("VARBINARY(") && upper.ends_with(')') {
+            return Some("VARBINARY".to_string());
+        }
+        if upper.ends_with(')') {
+            if let Some((base, _)) = upper.split_once('(') {
+                match base.trim() {
+                    "BIGINT" => return Some("BIGINT".to_string()),
+                    "INT" | "INTEGER" => return Some("INT".to_string()),
+                    "SMALLINT" => return Some("SMALLINT".to_string()),
+                    "TINYINT" => return Some("TINYINT".to_string()),
+                    _ => {}
+                }
+            }
+        }
+    }
+
     if let Some(params) = upper
         .strip_prefix("NUMERIC(")
         .or_else(|| upper.strip_prefix("BIGNUMERIC("))
@@ -239,6 +382,84 @@ pub fn map_type_to_doris(raw: &str, source: SourceDialect) -> Option<String> {
             | "TIMESTAMP"
             | "TIMESTAMP WITH TIME ZONE"
             | "TIMESTAMP WITHOUT TIME ZONE" => Some("DATETIME(6)"),
+            _ => None,
+        },
+        SourceDialect::MySql => match upper.as_str() {
+            "MEDIUMINT" => Some("INT"),
+            "TINYTEXT" | "TEXT" | "MEDIUMTEXT" | "LONGTEXT" => Some("STRING"),
+            "TINYBLOB" | "BLOB" | "MEDIUMBLOB" | "LONGBLOB" | "BINARY" => Some("VARBINARY"),
+            "BOOL" => Some("BOOLEAN"),
+            "REAL" => Some("DOUBLE"),
+            "TIMESTAMP" => Some("DATETIME(6)"),
+            "YEAR" => Some("SMALLINT"),
+            _ => None,
+        },
+        SourceDialect::Redshift => match upper.as_str() {
+            "SUPER" => Some("JSON"),
+            "BPCHAR" | "TEXT" | "VARCHAR" | "CHARACTER VARYING" => Some("STRING"),
+            "INT2" => Some("SMALLINT"),
+            "INT4" | "INTEGER" => Some("INT"),
+            "INT8" => Some("BIGINT"),
+            "FLOAT4" | "REAL" => Some("FLOAT"),
+            "FLOAT8" | "DOUBLE PRECISION" => Some("DOUBLE"),
+            "BOOL" => Some("BOOLEAN"),
+            "TIMESTAMPTZ"
+            | "TIMESTAMP"
+            | "TIMESTAMP WITH TIME ZONE"
+            | "TIMESTAMP WITHOUT TIME ZONE" => Some("DATETIME(6)"),
+            "VARBYTE" => Some("VARBINARY"),
+            "GEOMETRY" | "GEOGRAPHY" | "HLLSKETCH" => Some("STRING"),
+            _ => None,
+        },
+        SourceDialect::TSql => match upper.as_str() {
+            "BIT" => Some("BOOLEAN"),
+            "NVARCHAR" | "NCHAR" | "NTEXT" | "TEXT" | "VARCHAR" | "UNIQUEIDENTIFIER" | "XML" => {
+                Some("STRING")
+            }
+            "DATETIME2" | "SMALLDATETIME" | "DATETIMEOFFSET" | "DATETIME" => Some("DATETIME(6)"),
+            "MONEY" | "SMALLMONEY" => Some("DECIMAL(19, 4)"),
+            "REAL" => Some("FLOAT"),
+            "IMAGE" | "BINARY" | "ROWVERSION" => Some("VARBINARY"),
+            _ => None,
+        },
+        SourceDialect::Oracle => match upper.as_str() {
+            "NUMBER" => Some("DECIMAL(38, 9)"),
+            "PLS_INTEGER" | "BINARY_INTEGER" => Some("INT"),
+            "BINARY_FLOAT" => Some("FLOAT"),
+            "BINARY_DOUBLE" => Some("DOUBLE"),
+            "VARCHAR2" | "NVARCHAR2" | "CLOB" | "NCLOB" | "LONG" | "ROWID" | "UROWID" => {
+                Some("STRING")
+            }
+            "BLOB" | "RAW" | "LONG RAW" | "BFILE" => Some("VARBINARY"),
+            "DATE"
+            | "TIMESTAMP"
+            | "TIMESTAMP WITH TIME ZONE"
+            | "TIMESTAMP WITH LOCAL TIME ZONE" => Some("DATETIME(6)"),
+            _ => None,
+        },
+        SourceDialect::Databricks => match upper.as_str() {
+            "BYTE" => Some("TINYINT"),
+            "SHORT" => Some("SMALLINT"),
+            "INTEGER" => Some("INT"),
+            "LONG" => Some("BIGINT"),
+            "TIMESTAMP" | "TIMESTAMP_NTZ" => Some("DATETIME(6)"),
+            "BINARY" => Some("VARBINARY"),
+            "VARIANT" => Some("JSON"),
+            _ => None,
+        },
+        SourceDialect::Sqlite => match upper.as_str() {
+            "INTEGER" => Some("BIGINT"),
+            "TEXT" | "CLOB" => Some("STRING"),
+            "REAL" => Some("DOUBLE"),
+            "BLOB" => Some("VARBINARY"),
+            "NUMERIC" => Some("DECIMAL(38, 9)"),
+            "DATETIME" | "TIMESTAMP" => Some("DATETIME(6)"),
+            _ => None,
+        },
+        SourceDialect::StarRocks => match upper.as_str() {
+            "BINARY" => Some("VARBINARY"),
+            "DATETIME" => Some("DATETIME(6)"),
+            "BOOL" => Some("BOOLEAN"),
             _ => None,
         },
         SourceDialect::Doris => None,

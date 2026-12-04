@@ -787,3 +787,685 @@ fn lsp_signature_help_resolves_project_macros_builtins_and_doris_functions() {
         Some("DATE_TRUNC(datetime, unit)")
     );
 }
+
+#[test]
+fn lsp_folding_ranges_and_inlay_hints_cover_models_comments_and_macros() {
+    let root = fs::canonicalize(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/lakehouse"),
+    )
+    .unwrap();
+    let root_uri = path_to_uri(&root);
+    let doc_uri = path_to_uri(&root.join("models/fold_inlay_4s.sql"));
+    let src = "\
+-- comment line 1
+-- comment line 2
+MODEL (
+  name lakehouse.gold.fold_inlay_4s,
+  kind VIEW
+);
+SELECT
+  @safe_div(revenue, qty) AS avg_rev,
+  @if(@env = 'prod', 1, 0) AS is_prod
+FROM t;";
+
+    let mut srv = LspServer::new();
+    let init_out = srv.handle_message(&format!(
+        r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"rootUri":"{root_uri}","capabilities":{{}}}}}}"#
+    ));
+    let init_json = parse_json(&init_out[0]).expect("parse initialize");
+    let caps = init_json
+        .get("result")
+        .and_then(|r| r.get("capabilities"))
+        .expect("capabilities object");
+    assert_eq!(
+        caps.get("foldingRangeProvider")
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        caps.get("inlayHintProvider").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+
+    srv.handle_message(&format!(
+        r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"{doc_uri}","languageId":"sql","version":1,"text":{}}}}}}}"#,
+        JsonValue::String(src.to_string()).to_json_string()
+    ));
+
+    let fold_out = srv.handle_message(&format!(
+        r#"{{"jsonrpc":"2.0","id":2,"method":"textDocument/foldingRange","params":{{"textDocument":{{"uri":"{doc_uri}"}}}}}}"#
+    ));
+    let fold_json = parse_json(&fold_out[0]).unwrap();
+    let folds = fold_json
+        .get("result")
+        .and_then(JsonValue::as_array)
+        .expect("foldingRange array");
+    assert!(
+        folds.iter().any(|f| {
+            f.get("startLine").and_then(JsonValue::as_i64) == Some(0)
+                && f.get("endLine").and_then(JsonValue::as_i64) == Some(1)
+                && f.get("kind").and_then(JsonValue::as_str) == Some("comment")
+        }),
+        "expected comment fold 0..1 in {folds:?}"
+    );
+    assert!(
+        folds.iter().any(|f| {
+            f.get("startLine").and_then(JsonValue::as_i64) == Some(2)
+                && f.get("endLine").and_then(JsonValue::as_i64).unwrap_or(0) >= 5
+        }),
+        "expected MODEL fold starting at line 2 in {folds:?}"
+    );
+
+    let hint_out = srv.handle_message(&format!(
+        r#"{{"jsonrpc":"2.0","id":3,"method":"textDocument/inlayHint","params":{{"textDocument":{{"uri":"{doc_uri}"}},"range":{{"start":{{"line":0,"character":0}},"end":{{"line":20,"character":0}}}}}}}}"#
+    ));
+    let hint_json = parse_json(&hint_out[0]).unwrap();
+    let hints = hint_json
+        .get("result")
+        .and_then(JsonValue::as_array)
+        .expect("inlayHint array");
+    let labels: Vec<&str> = hints
+        .iter()
+        .filter_map(|h| h.get("label").and_then(JsonValue::as_str))
+        .collect();
+    for expected in ["num:", "den:", "cond:", "then_expr:", "else_expr:"] {
+        assert!(
+            labels.contains(&expected),
+            "expected inlay hint `{expected}` in {labels:?}"
+        );
+    }
+    assert!(hints
+        .iter()
+        .all(|h| h.get("kind").and_then(JsonValue::as_i64) == Some(2)));
+}
+
+#[test]
+fn lsp_document_highlight_matches_macros_ctes_and_columns() {
+    let uri = "file:///highlight_4t.sql";
+    let src = "MACRO dbl(x) AS @x * 2;\nWITH base AS (SELECT id, @dbl(id) AS d FROM src)\nSELECT id, d, @dbl(d) FROM base;";
+
+    let mut srv = LspServer::new();
+    let init_out = srv.handle_message(
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{}}}"#,
+    );
+    let init_json = parse_json(&init_out[0]).expect("parse initialize");
+    assert_eq!(
+        init_json
+            .get("result")
+            .and_then(|r| r.get("capabilities"))
+            .and_then(|c| c.get("documentHighlightProvider"))
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+
+    srv.handle_message(&format!(
+        r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"{uri}","languageId":"sql","version":1,"text":{}}}}}}}"#,
+        JsonValue::String(src.to_string()).to_json_string()
+    ));
+
+    // 1. Macro `@dbl` on line 1 -> 1 Write (`MACRO dbl`) + 2 Reads (`@dbl`)
+    let line1 = src.lines().nth(1).unwrap();
+    let col_dbl = line1.find("@dbl").unwrap() + 1;
+    let out1 = srv.handle_message(&format!(
+        r#"{{"jsonrpc":"2.0","id":2,"method":"textDocument/documentHighlight","params":{{"textDocument":{{"uri":"{uri}"}},"position":{{"line":1,"character":{col_dbl}}}}}}}"#
+    ));
+    let r1 = parse_json(&out1[0]).unwrap();
+    let hl1 = r1
+        .get("result")
+        .and_then(JsonValue::as_array)
+        .expect("macro highlights");
+    assert_eq!(hl1.len(), 3, "expected 3 highlights for @dbl: {hl1:?}");
+    assert_eq!(
+        hl1.iter()
+            .filter(|h| h.get("kind").and_then(JsonValue::as_i64) == Some(3))
+            .count(),
+        1
+    );
+    assert_eq!(
+        hl1.iter()
+            .filter(|h| h.get("kind").and_then(JsonValue::as_i64) == Some(2))
+            .count(),
+        2
+    );
+
+    // 2. CTE `base` on line 1 -> 1 Write (`WITH base AS (`) + 1 Read (`FROM base`)
+    let col_base = line1.find("base").unwrap() + 1;
+    let out2 = srv.handle_message(&format!(
+        r#"{{"jsonrpc":"2.0","id":3,"method":"textDocument/documentHighlight","params":{{"textDocument":{{"uri":"{uri}"}},"position":{{"line":1,"character":{col_base}}}}}}}"#
+    ));
+    let r2 = parse_json(&out2[0]).unwrap();
+    let hl2 = r2
+        .get("result")
+        .and_then(JsonValue::as_array)
+        .expect("base highlights");
+    assert_eq!(hl2.len(), 2, "expected 2 highlights for base: {hl2:?}");
+    assert_eq!(hl2[0].get("kind").and_then(JsonValue::as_i64), Some(3));
+    assert_eq!(hl2[1].get("kind").and_then(JsonValue::as_i64), Some(2));
+
+    // 3. Keyword `SELECT` -> empty highlights
+    let out3 = srv.handle_message(&format!(
+        r#"{{"jsonrpc":"2.0","id":4,"method":"textDocument/documentHighlight","params":{{"textDocument":{{"uri":"{uri}"}},"position":{{"line":2,"character":2}}}}}}"#
+    ));
+    let r3 = parse_json(&out3[0]).unwrap();
+    let hl3 = r3
+        .get("result")
+        .and_then(JsonValue::as_array)
+        .expect("keyword highlights");
+    assert!(hl3.is_empty());
+}
+
+#[test]
+fn lsp_selection_range_expands_from_token_to_parens_cte_model_and_document() {
+    let uri = "file:///selrange_4u.sql";
+    let src = "MODEL (\n  name lakehouse.gold.sel_4u,\n  kind VIEW\n);\nWITH cte AS (\n  SELECT (a + b) AS total FROM src\n)\nSELECT total FROM cte;";
+
+    let mut srv = LspServer::new();
+    let init_out = srv.handle_message(
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{}}}"#,
+    );
+    let init_json = parse_json(&init_out[0]).expect("parse initialize");
+    assert_eq!(
+        init_json
+            .get("result")
+            .and_then(|r| r.get("capabilities"))
+            .and_then(|c| c.get("selectionRangeProvider"))
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+
+    srv.handle_message(&format!(
+        r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"{uri}","languageId":"sql","version":1,"text":{}}}}}}}"#,
+        JsonValue::String(src.to_string()).to_json_string()
+    ));
+
+    // Line 5 is `  SELECT (a + b) AS total FROM src`, char 10 is `a`
+    let line5 = src.lines().nth(5).unwrap();
+    let col_a = line5.find("(a").unwrap() + 1;
+    let out = srv.handle_message(&format!(
+        r#"{{"jsonrpc":"2.0","id":2,"method":"textDocument/selectionRange","params":{{"textDocument":{{"uri":"{uri}"}},"positions":[{{"line":5,"character":{col_a}}}]}}}}"#
+    ));
+    let resp = parse_json(&out[0]).unwrap();
+    let arr = resp
+        .get("result")
+        .and_then(JsonValue::as_array)
+        .expect("selectionRange result array");
+    assert_eq!(arr.len(), 1);
+
+    let mut cur = Some(&arr[0]);
+    let mut depth = 0usize;
+    let mut prev_span_width: Option<i64> = None;
+    while let Some(node) = cur {
+        let range = node.get("range").expect("selection range node.range");
+        let start = range.get("start").expect("range.start");
+        let end = range.get("end").expect("range.end");
+        let sl = start.get("line").and_then(JsonValue::as_i64).unwrap();
+        let sc = start.get("character").and_then(JsonValue::as_i64).unwrap();
+        let el = end.get("line").and_then(JsonValue::as_i64).unwrap();
+        let ec = end.get("character").and_then(JsonValue::as_i64).unwrap();
+        let width = (el - sl) * 1000 + (ec - sc);
+        if let Some(prev) = prev_span_width {
+            assert!(
+                width > prev,
+                "expected parent width {width} > child width {prev}"
+            );
+        }
+        prev_span_width = Some(width);
+        depth += 1;
+        cur = node.get("parent");
+    }
+    assert!(
+        depth >= 4,
+        "expected >= 4 nested selection ranges (token -> paren -> CTE/query -> doc), got {depth}"
+    );
+}
+
+#[test]
+fn lsp_code_lens_annotates_models_macros_and_audits_with_reference_counts() {
+    let root = fs::canonicalize(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/lakehouse"),
+    )
+    .unwrap();
+    let root_uri = path_to_uri(&root);
+
+    let silver_path = root.join("models/silver_orders.sql");
+    let silver_uri = path_to_uri(&silver_path);
+    let silver_src = fs::read_to_string(&silver_path).unwrap();
+
+    let math_path = root.join("macros/math.sql");
+    let math_uri = path_to_uri(&math_path);
+    let math_src = fs::read_to_string(&math_path).unwrap();
+
+    let audit_path = root.join("audits/positive_revenue.sql");
+    let audit_uri = path_to_uri(&audit_path);
+    let audit_src = fs::read_to_string(&audit_path).unwrap();
+
+    let mut srv = LspServer::new();
+    let init_out = srv.handle_message(&format!(
+        r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"rootUri":"{root_uri}","capabilities":{{}}}}}}"#
+    ));
+    let init_json = parse_json(&init_out[0]).expect("parse initialize");
+    assert!(
+        init_json
+            .get("result")
+            .and_then(|r| r.get("capabilities"))
+            .and_then(|c| c.get("codeLensProvider"))
+            .is_some(),
+        "expected codeLensProvider capability: {init_json:?}"
+    );
+
+    for (u, s) in [
+        (&silver_uri, &silver_src),
+        (&math_uri, &math_src),
+        (&audit_uri, &audit_src),
+    ] {
+        srv.handle_message(&format!(
+            r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"{u}","languageId":"sql","version":1,"text":{}}}}}}}"#,
+            JsonValue::String(s.clone()).to_json_string()
+        ));
+    }
+
+    // 1. Model codeLens on `models/silver_orders.sql`
+    let model_out = srv.handle_message(&format!(
+        r#"{{"jsonrpc":"2.0","id":2,"method":"textDocument/codeLens","params":{{"textDocument":{{"uri":"{silver_uri}"}}}}}}"#
+    ));
+    let model_resp = parse_json(&model_out[0]).unwrap();
+    let model_lenses = model_resp
+        .get("result")
+        .and_then(JsonValue::as_array)
+        .expect("model codeLens array");
+    assert_eq!(model_lenses.len(), 1);
+    let model_title = model_lenses[0]
+        .get("command")
+        .and_then(|c| c.get("title"))
+        .and_then(JsonValue::as_str)
+        .expect("model lens title");
+    assert!(model_title.starts_with("Model ("), "got {model_title}");
+    assert!(model_title.contains("1 reference"), "got {model_title}");
+    assert!(model_title.contains("columns"), "got {model_title}");
+    assert!(model_lenses[0].get("range").is_some());
+
+    // 2. Macro codeLens on `macros/math.sql`
+    let macro_out = srv.handle_message(&format!(
+        r#"{{"jsonrpc":"2.0","id":3,"method":"textDocument/codeLens","params":{{"textDocument":{{"uri":"{math_uri}"}}}}}}"#
+    ));
+    let macro_resp = parse_json(&macro_out[0]).unwrap();
+    let macro_lenses = macro_resp
+        .get("result")
+        .and_then(JsonValue::as_array)
+        .expect("macro codeLens array");
+    assert_eq!(macro_lenses.len(), 1);
+    let macro_title = macro_lenses[0]
+        .get("command")
+        .and_then(|c| c.get("title"))
+        .and_then(JsonValue::as_str)
+        .expect("macro lens title");
+    assert!(macro_title.starts_with("Macro"), "got {macro_title}");
+    assert!(macro_title.contains("1 reference"), "got {macro_title}");
+
+    // 3. Audit codeLens on `audits/positive_revenue.sql`
+    let audit_out = srv.handle_message(&format!(
+        r#"{{"jsonrpc":"2.0","id":4,"method":"textDocument/codeLens","params":{{"textDocument":{{"uri":"{audit_uri}"}}}}}}"#
+    ));
+    let audit_resp = parse_json(&audit_out[0]).unwrap();
+    let audit_lenses = audit_resp
+        .get("result")
+        .and_then(JsonValue::as_array)
+        .expect("audit codeLens array");
+    assert_eq!(audit_lenses.len(), 1);
+    let audit_title = audit_lenses[0]
+        .get("command")
+        .and_then(|c| c.get("title"))
+        .and_then(JsonValue::as_str)
+        .expect("audit lens title");
+    assert!(audit_title.starts_with("Audit"), "got {audit_title}");
+    assert!(audit_title.contains("reference"), "got {audit_title}");
+}
+
+#[test]
+fn lsp_call_hierarchy_traces_model_and_macro_incoming_and_outgoing_calls() {
+    let root = fs::canonicalize(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/lakehouse"),
+    )
+    .unwrap();
+    let root_uri = path_to_uri(&root);
+
+    let silver_path = root.join("models/silver_orders.sql");
+    let silver_uri = path_to_uri(&silver_path);
+    let silver_src = fs::read_to_string(&silver_path).unwrap();
+
+    let math_path = root.join("macros/math.sql");
+    let math_uri = path_to_uri(&math_path);
+    let math_src = fs::read_to_string(&math_path).unwrap();
+
+    let mut srv = LspServer::new();
+    let init_out = srv.handle_message(&format!(
+        r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"rootUri":"{root_uri}","capabilities":{{}}}}}}"#
+    ));
+    let init_json = parse_json(&init_out[0]).expect("parse initialize");
+    assert_eq!(
+        init_json
+            .get("result")
+            .and_then(|r| r.get("capabilities"))
+            .and_then(|c| c.get("callHierarchyProvider"))
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+
+    srv.handle_message(&format!(
+        r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"{silver_uri}","languageId":"sql","version":1,"text":{}}}}}}}"#,
+        JsonValue::String(silver_src).to_json_string()
+    ));
+    srv.handle_message(&format!(
+        r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"{math_uri}","languageId":"sql","version":1,"text":{}}}}}}}"#,
+        JsonValue::String(math_src).to_json_string()
+    ));
+
+    // 1. Prepare call hierarchy on `lakehouse.silver.orders` (line 2, col 10)
+    let prep_model_out = srv.handle_message(&format!(
+        r#"{{"jsonrpc":"2.0","id":2,"method":"textDocument/prepareCallHierarchy","params":{{"textDocument":{{"uri":"{silver_uri}"}},"position":{{"line":2,"character":10}}}}}}"#
+    ));
+    let prep_model_json = parse_json(&prep_model_out[0]).unwrap();
+    let model_items = prep_model_json
+        .get("result")
+        .and_then(JsonValue::as_array)
+        .expect("prepareCallHierarchy items");
+    assert_eq!(model_items.len(), 1);
+    assert_eq!(
+        model_items[0].get("name").and_then(JsonValue::as_str),
+        Some("prod_ml.lakehouse.silver.orders")
+    );
+    assert_eq!(
+        model_items[0].get("kind").and_then(JsonValue::as_i64),
+        Some(5)
+    );
+
+    // 2. Incoming calls to `silver.orders` -> `gold.orders_daily_mv`
+    let item_str = model_items[0].to_json_string();
+    let inc_model_out = srv.handle_message(&format!(
+        r#"{{"jsonrpc":"2.0","id":3,"method":"callHierarchy/incomingCalls","params":{{"item":{item_str}}}}}"#
+    ));
+    let inc_model_json = parse_json(&inc_model_out[0]).unwrap();
+    let inc_calls = inc_model_json
+        .get("result")
+        .and_then(JsonValue::as_array)
+        .expect("incomingCalls array");
+    assert!(
+        inc_calls.iter().any(|c| {
+            c.get("from")
+                .and_then(|f| f.get("name"))
+                .and_then(JsonValue::as_str)
+                == Some("prod_ml.internal.gold.orders_daily_mv")
+                && c.get("fromRanges")
+                    .and_then(JsonValue::as_array)
+                    .is_some_and(|r| !r.is_empty())
+        }),
+        "expected gold.orders_daily_mv incoming call: {inc_calls:?}"
+    );
+
+    // 3. Outgoing calls from `silver.orders` -> includes macro `safe_div` (kind 12)
+    let out_model_out = srv.handle_message(&format!(
+        r#"{{"jsonrpc":"2.0","id":4,"method":"callHierarchy/outgoingCalls","params":{{"item":{item_str}}}}}"#
+    ));
+    let out_model_json = parse_json(&out_model_out[0]).unwrap();
+    let out_calls = out_model_json
+        .get("result")
+        .and_then(JsonValue::as_array)
+        .expect("outgoingCalls array");
+    assert!(
+        out_calls.iter().any(|c| {
+            c.get("to")
+                .and_then(|t| t.get("name"))
+                .and_then(JsonValue::as_str)
+                == Some("safe_div")
+                && c.get("to")
+                    .and_then(|t| t.get("kind"))
+                    .and_then(JsonValue::as_i64)
+                    == Some(12)
+        }),
+        "expected safe_div outgoing call: {out_calls:?}"
+    );
+
+    // 4. Prepare call hierarchy on `MACRO safe_div` (line 1, col 8) + incomingCalls
+    let prep_mac_out = srv.handle_message(&format!(
+        r#"{{"jsonrpc":"2.0","id":5,"method":"textDocument/prepareCallHierarchy","params":{{"textDocument":{{"uri":"{math_uri}"}},"position":{{"line":1,"character":8}}}}}}"#
+    ));
+    let prep_mac_json = parse_json(&prep_mac_out[0]).unwrap();
+    let mac_items = prep_mac_json
+        .get("result")
+        .and_then(JsonValue::as_array)
+        .expect("macro prepareCallHierarchy items");
+    assert_eq!(mac_items.len(), 1);
+    assert_eq!(
+        mac_items[0].get("name").and_then(JsonValue::as_str),
+        Some("safe_div")
+    );
+    let mac_item_str = mac_items[0].to_json_string();
+    let inc_mac_out = srv.handle_message(&format!(
+        r#"{{"jsonrpc":"2.0","id":6,"method":"callHierarchy/incomingCalls","params":{{"item":{mac_item_str}}}}}"#
+    ));
+    let inc_mac_json = parse_json(&inc_mac_out[0]).unwrap();
+    let inc_mac_calls = inc_mac_json
+        .get("result")
+        .and_then(JsonValue::as_array)
+        .expect("macro incomingCalls array");
+    assert!(
+        inc_mac_calls.iter().any(|c| {
+            c.get("from")
+                .and_then(|f| f.get("name"))
+                .and_then(JsonValue::as_str)
+                == Some("prod_ml.lakehouse.silver.orders")
+        }),
+        "expected silver.orders macro caller: {inc_mac_calls:?}"
+    );
+}
+
+#[test]
+fn lsp_document_links_resolve_models_macros_and_seed_files() {
+    let root = fs::canonicalize(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/lakehouse"),
+    )
+    .unwrap();
+    let root_uri = path_to_uri(&root);
+
+    let silver_path = root.join("models/silver_orders.sql");
+    let silver_uri = path_to_uri(&silver_path);
+    let silver_src = fs::read_to_string(&silver_path).unwrap();
+
+    let gold_path = root.join("models/gold_orders_mv.sql");
+    let gold_uri = path_to_uri(&gold_path);
+    let gold_src = fs::read_to_string(&gold_path).unwrap();
+
+    let mut srv = LspServer::new();
+    let init_out = srv.handle_message(&format!(
+        r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"rootUri":"{root_uri}","capabilities":{{}}}}}}"#
+    ));
+    let init_json = parse_json(&init_out[0]).expect("parse initialize");
+    assert!(
+        init_json
+            .get("result")
+            .and_then(|r| r.get("capabilities"))
+            .and_then(|c| c.get("documentLinkProvider"))
+            .is_some(),
+        "expected documentLinkProvider capability: {init_json:?}"
+    );
+
+    for (u, s) in [(&silver_uri, &silver_src), (&gold_uri, &gold_src)] {
+        srv.handle_message(&format!(
+            r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"{u}","languageId":"sql","version":1,"text":{}}}}}}}"#,
+            JsonValue::String(s.clone()).to_json_string()
+        ));
+    }
+
+    // 1. silver_orders.sql links `@safe_div` -> `macros/math.sql`
+    let silver_links_out = srv.handle_message(&format!(
+        r#"{{"jsonrpc":"2.0","id":2,"method":"textDocument/documentLink","params":{{"textDocument":{{"uri":"{silver_uri}"}}}}}}"#
+    ));
+    let silver_links_json = parse_json(&silver_links_out[0]).unwrap();
+    let silver_links = silver_links_json
+        .get("result")
+        .and_then(JsonValue::as_array)
+        .expect("silver links array");
+    assert!(
+        silver_links.iter().any(|l| {
+            l.get("target")
+                .and_then(JsonValue::as_str)
+                .is_some_and(|t| t.ends_with("macros/math.sql"))
+        }),
+        "expected macro link to macros/math.sql: {silver_links:?}"
+    );
+
+    // 2. gold_orders_mv.sql links `FROM lakehouse.silver.orders` -> `models/silver_orders.sql`
+    let gold_links_out = srv.handle_message(&format!(
+        r#"{{"jsonrpc":"2.0","id":3,"method":"textDocument/documentLink","params":{{"textDocument":{{"uri":"{gold_uri}"}}}}}}"#
+    ));
+    let gold_links_json = parse_json(&gold_links_out[0]).unwrap();
+    let gold_links = gold_links_json
+        .get("result")
+        .and_then(JsonValue::as_array)
+        .expect("gold links array");
+    assert!(
+        gold_links.iter().any(|l| {
+            l.get("target")
+                .and_then(JsonValue::as_str)
+                .is_some_and(|t| t.ends_with("models/silver_orders.sql"))
+        }),
+        "expected model link to models/silver_orders.sql: {gold_links:?}"
+    );
+
+    // 3. Seed model links `path 'seeds/country_codes.csv'` -> CSV file URI
+    let seed_tmp =
+        std::env::temp_dir().join(format!("karst_lsp_doclink_seed_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&seed_tmp);
+    fs::create_dir_all(seed_tmp.join("models")).unwrap();
+    fs::create_dir_all(seed_tmp.join("seeds")).unwrap();
+    fs::write(
+        seed_tmp.join("karst.toml"),
+        "[project]\nname = \"seed_proj\"\ndefault_env = \"dev\"\n[defaults]\nmetalake = \"prod_ml\"\ncatalog = \"lakehouse\"\n[paths]\nmodels = \"models\"\nmacros = \"macros\"\naudits = \"audits\"\n",
+    )
+    .unwrap();
+    fs::write(
+        seed_tmp.join("seeds/country_codes.csv"),
+        "code,name\nUS,USA\n",
+    )
+    .unwrap();
+    let seed_model_path = seed_tmp.join("models/countries.sql");
+    let seed_src = "MODEL (\n  name lakehouse.raw.country_codes,\n  kind SEED,\n  path 'seeds/country_codes.csv'\n);\n";
+    fs::write(&seed_model_path, seed_src).unwrap();
+
+    let seed_canon = fs::canonicalize(&seed_tmp).unwrap();
+    let seed_root_uri = path_to_uri(&seed_canon);
+    let seed_model_uri = path_to_uri(&fs::canonicalize(&seed_model_path).unwrap());
+
+    let mut srv2 = LspServer::new();
+    srv2.handle_message(&format!(
+        r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"rootUri":"{seed_root_uri}","capabilities":{{}}}}}}"#
+    ));
+    srv2.handle_message(&format!(
+        r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"{seed_model_uri}","languageId":"sql","version":1,"text":{}}}}}}}"#,
+        JsonValue::String(seed_src.to_string()).to_json_string()
+    ));
+    let seed_links_out = srv2.handle_message(&format!(
+        r#"{{"jsonrpc":"2.0","id":2,"method":"textDocument/documentLink","params":{{"textDocument":{{"uri":"{seed_model_uri}"}}}}}}"#
+    ));
+    let seed_links_json = parse_json(&seed_links_out[0]).unwrap();
+    let seed_links = seed_links_json
+        .get("result")
+        .and_then(JsonValue::as_array)
+        .expect("seed links array");
+    assert!(
+        seed_links.iter().any(|l| {
+            l.get("target")
+                .and_then(JsonValue::as_str)
+                .is_some_and(|t| t.ends_with("seeds/country_codes.csv"))
+        }),
+        "expected seed CSV document link: {seed_links:?}"
+    );
+    let _ = fs::remove_dir_all(&seed_tmp);
+}
+
+#[test]
+fn lsp_linked_editing_range_links_macro_params_and_local_ctes() {
+    let root = fs::canonicalize(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/lakehouse"),
+    )
+    .unwrap();
+    let math_path = root.join("macros/math.sql");
+    let math_uri = path_to_uri(&math_path);
+    let math_src = fs::read_to_string(&math_path).unwrap();
+
+    let silver_path = root.join("models/silver_orders.sql");
+    let silver_uri = path_to_uri(&silver_path);
+    let silver_src = fs::read_to_string(&silver_path).unwrap();
+
+    let mut srv = LspServer::new();
+    let init_out = srv.handle_message(
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{}}}"#,
+    );
+    let init_json = parse_json(&init_out[0]).expect("parse initialize");
+    assert_eq!(
+        init_json
+            .get("result")
+            .and_then(|r| r.get("capabilities"))
+            .and_then(|c| c.get("linkedEditingRangeProvider"))
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+
+    srv.handle_message(&format!(
+        r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"{math_uri}","languageId":"sql","version":1,"text":{}}}}}}}"#,
+        JsonValue::String(math_src.clone()).to_json_string()
+    ));
+    srv.handle_message(&format!(
+        r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"{silver_uri}","languageId":"sql","version":1,"text":{}}}}}}}"#,
+        JsonValue::String(silver_src.clone()).to_json_string()
+    ));
+
+    // 1. Macro parameter `den` in `MACRO safe_div(num, den)` (line 1, on `den`) -> 3 ranges (decl + 2x @den without `@`)
+    let math_line1 = math_src.lines().nth(1).unwrap();
+    let col_den = math_line1.find("den").unwrap() + 1;
+    let mac_out = srv.handle_message(&format!(
+        r#"{{"jsonrpc":"2.0","id":2,"method":"textDocument/linkedEditingRange","params":{{"textDocument":{{"uri":"{math_uri}"}},"position":{{"line":1,"character":{col_den}}}}}}}"#
+    ));
+    let mac_json = parse_json(&mac_out[0]).unwrap();
+    let mac_res = mac_json
+        .get("result")
+        .expect("macro linkedEditingRange result");
+    let mac_ranges = mac_res
+        .get("ranges")
+        .and_then(JsonValue::as_array)
+        .expect("macro ranges array");
+    assert_eq!(
+        mac_ranges.len(),
+        4,
+        "expected 4 ranges for `den`: {mac_ranges:?}"
+    );
+    assert_eq!(
+        mac_res.get("wordPattern").and_then(JsonValue::as_str),
+        Some("[A-Za-z_][A-Za-z0-9_]*")
+    );
+
+    // 2. Local CTE `deduped` in `silver_orders.sql` (line 20, `WITH deduped AS (`) -> 2 ranges
+    let dedup_line = silver_src.lines().nth(20).unwrap();
+    let col_dedup = dedup_line.find("deduped").unwrap() + 1;
+    let cte_out = srv.handle_message(&format!(
+        r#"{{"jsonrpc":"2.0","id":3,"method":"textDocument/linkedEditingRange","params":{{"textDocument":{{"uri":"{silver_uri}"}},"position":{{"line":20,"character":{col_dedup}}}}}}}"#
+    ));
+    let cte_json = parse_json(&cte_out[0]).unwrap();
+    let cte_ranges = cte_json
+        .get("result")
+        .and_then(|r| r.get("ranges"))
+        .and_then(JsonValue::as_array)
+        .expect("CTE ranges array");
+    assert_eq!(
+        cte_ranges.len(),
+        2,
+        "expected 2 ranges for `deduped`: {cte_ranges:?}"
+    );
+
+    // 3. Regular SQL keyword (`SELECT` on line 31) -> null
+    let kw_out = srv.handle_message(&format!(
+        r#"{{"jsonrpc":"2.0","id":4,"method":"textDocument/linkedEditingRange","params":{{"textDocument":{{"uri":"{silver_uri}"}},"position":{{"line":31,"character":2}}}}}}"#
+    ));
+    let kw_json = parse_json(&kw_out[0]).unwrap();
+    assert_eq!(kw_json.get("result"), Some(&JsonValue::Null));
+}

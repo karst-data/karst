@@ -7,8 +7,10 @@ use std::path::PathBuf;
 use karst_catalog_gravitino::{parse_json, JsonValue};
 
 use crate::analysis::{
-    code_actions, complete_at, compute_diagnostics, document_symbols, find_references,
-    format_document, goto_definition, hover_at, prepare_rename, rename_symbol,
+    call_hierarchy_incoming_calls, call_hierarchy_outgoing_calls, code_actions, code_lenses,
+    complete_at, compute_diagnostics, document_highlights, document_links, document_symbols,
+    find_references, folding_ranges, format_document, goto_definition, hover_at, inlay_hints,
+    linked_editing_ranges, prepare_call_hierarchy, prepare_rename, rename_symbol, selection_ranges,
     semantic_tokens_full, signature_help, workspace_symbols, SEMANTIC_TOKEN_TYPES,
 };
 use crate::protocol::{
@@ -89,6 +91,20 @@ impl LspServer {
                     ("codeActionProvider", json_bool(true)),
                     ("documentSymbolProvider", json_bool(true)),
                     ("workspaceSymbolProvider", json_bool(true)),
+                    ("foldingRangeProvider", json_bool(true)),
+                    ("inlayHintProvider", json_bool(true)),
+                    ("documentHighlightProvider", json_bool(true)),
+                    ("selectionRangeProvider", json_bool(true)),
+                    ("callHierarchyProvider", json_bool(true)),
+                    ("linkedEditingRangeProvider", json_bool(true)),
+                    (
+                        "documentLinkProvider",
+                        json_obj(vec![("resolveProvider", json_bool(false))]),
+                    ),
+                    (
+                        "codeLensProvider",
+                        json_obj(vec![("resolveProvider", json_bool(false))]),
+                    ),
                     (
                         "semanticTokensProvider",
                         json_obj(vec![
@@ -476,6 +492,205 @@ impl LspServer {
                     })
                     .unwrap_or(JsonValue::Null);
                 vec![jsonrpc_response(req_id, result)]
+            }
+            "textDocument/foldingRange" => {
+                let Some(req_id) = id else {
+                    return Vec::new();
+                };
+                let uri = params
+                    .and_then(|p| p.get("textDocument"))
+                    .and_then(|td| td.get("uri"))
+                    .and_then(JsonValue::as_str);
+                let ranges = uri
+                    .and_then(|u| self.open_docs.get(u))
+                    .map(|src| folding_ranges(src))
+                    .unwrap_or_default();
+                vec![jsonrpc_response(req_id, json_arr(ranges))]
+            }
+            "textDocument/inlayHint" => {
+                let Some(req_id) = id else {
+                    return Vec::new();
+                };
+                let uri = params
+                    .and_then(|p| p.get("textDocument"))
+                    .and_then(|td| td.get("uri"))
+                    .and_then(JsonValue::as_str);
+                let start_line = params
+                    .and_then(|p| p.get("range"))
+                    .and_then(|r| r.get("start"))
+                    .and_then(|s| s.get("line"))
+                    .and_then(JsonValue::as_i64)
+                    .and_then(|v| u32::try_from(v).ok())
+                    .unwrap_or(0);
+                let end_line = params
+                    .and_then(|p| p.get("range"))
+                    .and_then(|r| r.get("end"))
+                    .and_then(|e| e.get("line"))
+                    .and_then(JsonValue::as_i64)
+                    .and_then(|v| u32::try_from(v).ok())
+                    .unwrap_or(u32::MAX);
+                let hints = uri
+                    .and_then(|u| self.open_docs.get(u).map(|src| (u, src)))
+                    .map(|(u, src)| {
+                        inlay_hints(
+                            u,
+                            src,
+                            start_line,
+                            end_line,
+                            self.workspace_root.as_deref(),
+                            &self.open_docs,
+                        )
+                    })
+                    .unwrap_or_default();
+                vec![jsonrpc_response(req_id, json_arr(hints))]
+            }
+            "textDocument/documentHighlight" => {
+                let Some(req_id) = id else {
+                    return Vec::new();
+                };
+                let Some((uri, line, character)) = extract_text_pos(params) else {
+                    return vec![jsonrpc_response(req_id, json_arr(Vec::new()))];
+                };
+                let highlights = self
+                    .open_docs
+                    .get(&uri)
+                    .map(|src| document_highlights(src, line, character))
+                    .unwrap_or_default();
+                vec![jsonrpc_response(req_id, json_arr(highlights))]
+            }
+            "textDocument/selectionRange" => {
+                let Some(req_id) = id else {
+                    return Vec::new();
+                };
+                let uri = params
+                    .and_then(|p| p.get("textDocument"))
+                    .and_then(|td| td.get("uri"))
+                    .and_then(JsonValue::as_str);
+                let mut positions: Vec<(u32, u32)> = Vec::new();
+                if let Some(pos_arr) = params
+                    .and_then(|p| p.get("positions"))
+                    .and_then(JsonValue::as_array)
+                {
+                    for p in pos_arr {
+                        let line = p
+                            .get("line")
+                            .and_then(JsonValue::as_i64)
+                            .and_then(|v| u32::try_from(v).ok())
+                            .unwrap_or(0);
+                        let ch = p
+                            .get("character")
+                            .and_then(JsonValue::as_i64)
+                            .and_then(|v| u32::try_from(v).ok())
+                            .unwrap_or(0);
+                        positions.push((line, ch));
+                    }
+                }
+                let ranges = uri
+                    .and_then(|u| self.open_docs.get(u))
+                    .map(|src| selection_ranges(src, &positions))
+                    .unwrap_or_default();
+                vec![jsonrpc_response(req_id, json_arr(ranges))]
+            }
+            "textDocument/codeLens" => {
+                let Some(req_id) = id else {
+                    return Vec::new();
+                };
+                let uri = params
+                    .and_then(|p| p.get("textDocument"))
+                    .and_then(|td| td.get("uri"))
+                    .and_then(JsonValue::as_str);
+                let lenses = uri
+                    .and_then(|u| self.open_docs.get(u).map(|src| (u, src)))
+                    .map(|(u, src)| {
+                        code_lenses(u, src, self.workspace_root.as_deref(), &self.open_docs)
+                    })
+                    .unwrap_or_default();
+                vec![jsonrpc_response(req_id, json_arr(lenses))]
+            }
+            "textDocument/prepareCallHierarchy" => {
+                let Some(req_id) = id else {
+                    return Vec::new();
+                };
+                let Some((uri, line, character)) = extract_text_pos(params) else {
+                    return vec![jsonrpc_response(req_id, json_arr(Vec::new()))];
+                };
+                let items = self
+                    .open_docs
+                    .get(&uri)
+                    .map(|src| {
+                        prepare_call_hierarchy(
+                            &uri,
+                            src,
+                            line,
+                            character,
+                            self.workspace_root.as_deref(),
+                            &self.open_docs,
+                        )
+                    })
+                    .unwrap_or_default();
+                vec![jsonrpc_response(req_id, json_arr(items))]
+            }
+            "callHierarchy/incomingCalls" => {
+                let Some(req_id) = id else {
+                    return Vec::new();
+                };
+                let calls = params
+                    .and_then(|p| p.get("item"))
+                    .map(|item| {
+                        call_hierarchy_incoming_calls(
+                            item,
+                            self.workspace_root.as_deref(),
+                            &self.open_docs,
+                        )
+                    })
+                    .unwrap_or_default();
+                vec![jsonrpc_response(req_id, json_arr(calls))]
+            }
+            "callHierarchy/outgoingCalls" => {
+                let Some(req_id) = id else {
+                    return Vec::new();
+                };
+                let calls = params
+                    .and_then(|p| p.get("item"))
+                    .map(|item| {
+                        call_hierarchy_outgoing_calls(
+                            item,
+                            self.workspace_root.as_deref(),
+                            &self.open_docs,
+                        )
+                    })
+                    .unwrap_or_default();
+                vec![jsonrpc_response(req_id, json_arr(calls))]
+            }
+            "textDocument/documentLink" => {
+                let Some(req_id) = id else {
+                    return Vec::new();
+                };
+                let uri = params
+                    .and_then(|p| p.get("textDocument"))
+                    .and_then(|td| td.get("uri"))
+                    .and_then(JsonValue::as_str);
+                let links = uri
+                    .and_then(|u| self.open_docs.get(u).map(|src| (u, src)))
+                    .map(|(u, src)| {
+                        document_links(u, src, self.workspace_root.as_deref(), &self.open_docs)
+                    })
+                    .unwrap_or_default();
+                vec![jsonrpc_response(req_id, json_arr(links))]
+            }
+            "textDocument/linkedEditingRange" => {
+                let Some(req_id) = id else {
+                    return Vec::new();
+                };
+                let Some((uri, line, character)) = extract_text_pos(params) else {
+                    return vec![jsonrpc_response(req_id, JsonValue::Null)];
+                };
+                let linked = self
+                    .open_docs
+                    .get(&uri)
+                    .and_then(|src| linked_editing_ranges(src, line, character))
+                    .unwrap_or(JsonValue::Null);
+                vec![jsonrpc_response(req_id, linked)]
             }
             other => id.map_or_else(Vec::new, |req_id| {
                 vec![jsonrpc_error(

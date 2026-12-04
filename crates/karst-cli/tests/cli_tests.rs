@@ -2275,3 +2275,1164 @@ fn cli_duckdb_transpile_inspect_and_lsp_signature_help() {
     }
     assert!(found_sig, "expected id=2 signatureHelp response");
 }
+
+#[test]
+fn cli_mysql_transpile_and_lsp_folding_inlay_hints() {
+    let dir = TempDir::new("phase4s");
+    let mysql_file = dir.path().join("mysql.sql");
+    fs::write(
+        &mysql_file,
+        "SELECT IFNULL(a, 0), ISNULL(deleted_at), JSON_UNQUOTE(JSON_EXTRACT(meta, '$.plan')), REGEXP_LIKE(p, '^/api'), CAST(x AS BIGINT UNSIGNED) FROM tbl;",
+    )
+    .expect("write mysql.sql");
+
+    let transpile_out = run_karst(&[
+        "transpile",
+        mysql_file.to_str().unwrap(),
+        "--from",
+        "mysql",
+        "--explain",
+    ]);
+    assert!(
+        transpile_out.status.success(),
+        "mysql transpile failed: {}",
+        stderr_str(&transpile_out)
+    );
+    let transpiled = stdout_str(&transpile_out);
+    assert!(
+        transpiled.contains("COALESCE")
+            && transpiled.contains("deleted_at IS NULL")
+            && transpiled.contains("JSON_EXTRACT_STRING")
+            && transpiled.contains("p REGEXP '^/api'")
+            && transpiled.contains("AS LARGEINT"),
+        "expected MySQL rewrites in:\n{transpiled}"
+    );
+    assert!(
+        stderr_str(&transpile_out).contains("mysql"),
+        "expected mysql provenance in:\n{}",
+        stderr_str(&transpile_out)
+    );
+
+    let root =
+        fs::canonicalize(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/lakehouse"))
+            .expect("canonicalize lakehouse");
+    let root_uri = format!("file://{}", root.display());
+    let doc_uri = format!("file://{}/models/cli_4s.sql", root.display());
+    let doc_src = "-- c1\n-- c2\nSELECT @safe_div(a, b) FROM t;";
+    let lsp_payload = format!(
+        "{}{}{}{}{}{}",
+        frame_lsp(&format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"rootUri":"{root_uri}","capabilities":{{}}}}}}"#
+        )),
+        frame_lsp(&format!(
+            r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"{doc_uri}","languageId":"sql","version":1,"text":{}}}}}}}"#,
+            JsonValue::String(doc_src.to_string()).to_json_string()
+        )),
+        frame_lsp(&format!(
+            r#"{{"jsonrpc":"2.0","id":2,"method":"textDocument/foldingRange","params":{{"textDocument":{{"uri":"{doc_uri}"}}}}}}"#
+        )),
+        frame_lsp(&format!(
+            r#"{{"jsonrpc":"2.0","id":3,"method":"textDocument/inlayHint","params":{{"textDocument":{{"uri":"{doc_uri}"}},"range":{{"start":{{"line":0,"character":0}},"end":{{"line":10,"character":0}}}}}}}}"#
+        )),
+        frame_lsp(r#"{"jsonrpc":"2.0","id":4,"method":"shutdown","params":null}"#),
+        frame_lsp(r#"{"jsonrpc":"2.0","method":"exit","params":null}"#),
+    );
+    let mut child = Command::new(karst_bin())
+        .arg("lsp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn karst lsp");
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(lsp_payload.as_bytes())
+        .expect("write lsp payload");
+    let lsp_out = child.wait_with_output().expect("wait karst lsp");
+    assert!(
+        lsp_out.status.success(),
+        "karst lsp failed: {}",
+        stderr_str(&lsp_out)
+    );
+    let mut reader = std::io::BufReader::new(std::io::Cursor::new(lsp_out.stdout));
+    let mut found_fold = false;
+    let mut found_inlay = false;
+    while let Some(msg) = read_lsp_message(&mut reader).expect("read lsp message") {
+        let json = parse_json(&msg).expect("parse lsp json");
+        match json.get("id").and_then(JsonValue::as_i64) {
+            Some(2) => {
+                let folds = json
+                    .get("result")
+                    .and_then(JsonValue::as_array)
+                    .expect("foldingRange array");
+                assert!(
+                    folds.iter().any(|f| {
+                        f.get("startLine").and_then(JsonValue::as_i64) == Some(0)
+                            && f.get("endLine").and_then(JsonValue::as_i64) == Some(1)
+                            && f.get("kind").and_then(JsonValue::as_str) == Some("comment")
+                    }),
+                    "expected comment fold in {folds:?}"
+                );
+                found_fold = true;
+            }
+            Some(3) => {
+                let hints = json
+                    .get("result")
+                    .and_then(JsonValue::as_array)
+                    .expect("inlayHint array");
+                let labels: Vec<&str> = hints
+                    .iter()
+                    .filter_map(|h| h.get("label").and_then(JsonValue::as_str))
+                    .collect();
+                assert!(
+                    labels.contains(&"num:") && labels.contains(&"den:"),
+                    "expected num:/den: hints in {labels:?}"
+                );
+                found_inlay = true;
+            }
+            _ => {}
+        }
+    }
+    assert!(found_fold, "expected id=2 foldingRange response");
+    assert!(found_inlay, "expected id=3 inlayHint response");
+
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    for rel in [
+        "editors/vscode/package.json",
+        "editors/vscode/language-configuration.json",
+        "editors/vscode/syntaxes/karst-sql.tmLanguage.json",
+    ] {
+        let raw = fs::read_to_string(repo_root.join(rel)).expect("read editor json");
+        parse_json(&raw).unwrap_or_else(|e| panic!("invalid JSON in {rel}: {e}"));
+    }
+}
+
+#[test]
+fn cli_redshift_transpile_explain_and_lsp_document_highlight() {
+    let dir = TempDir::new("phase4t");
+    let rs_file = dir.path().join("redshift.sql");
+    fs::write(
+        &rs_file,
+        "SELECT NVL(a, 0), GETDATE(), CHARINDEX('x', s), JSON_EXTRACT_PATH_TEXT(meta, 'a', 'b'), CAST(m AS SUPER) FROM tbl;",
+    )
+    .expect("write redshift.sql");
+
+    let transpile_out = run_karst(&[
+        "transpile",
+        rs_file.to_str().unwrap(),
+        "--from",
+        "redshift",
+        "--explain",
+    ]);
+    assert!(
+        transpile_out.status.success(),
+        "redshift transpile failed: {}",
+        stderr_str(&transpile_out)
+    );
+    let transpiled = stdout_str(&transpile_out);
+    assert!(
+        transpiled.contains("COALESCE")
+            && transpiled.contains("NOW()")
+            && transpiled.contains("LOCATE")
+            && transpiled.contains("JSON_EXTRACT_STRING")
+            && transpiled.contains("$.a.b")
+            && transpiled.contains("AS JSON"),
+        "expected Redshift rewrites in:\n{transpiled}"
+    );
+    assert!(
+        stderr_str(&transpile_out).contains("redshift"),
+        "expected redshift provenance in:\n{}",
+        stderr_str(&transpile_out)
+    );
+
+    let lakehouse = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/lakehouse");
+    let explain_json_out = run_karst(&["explain", lakehouse.to_str().unwrap(), "--json"]);
+    assert!(
+        explain_json_out.status.success(),
+        "karst explain --json failed: {}",
+        stderr_str(&explain_json_out)
+    );
+    let explain_json = parse_json(&stdout_str(&explain_json_out)).expect("parse explain JSON");
+    assert_eq!(
+        explain_json.get("project").and_then(JsonValue::as_str),
+        Some("lakehouse")
+    );
+    assert!(
+        explain_json
+            .get("step_count")
+            .and_then(JsonValue::as_i64)
+            .unwrap_or(0)
+            > 0
+    );
+    assert!(
+        explain_json
+            .get("critical_path_depth")
+            .and_then(JsonValue::as_i64)
+            .unwrap_or(0)
+            > 0
+    );
+    let steps = explain_json
+        .get("steps")
+        .and_then(JsonValue::as_array)
+        .expect("steps array");
+    assert!(!steps.is_empty());
+    assert!(steps[0]
+        .get("step_id")
+        .and_then(JsonValue::as_str)
+        .is_some());
+    assert!(steps[0]
+        .get("step_kind")
+        .and_then(JsonValue::as_str)
+        .is_some());
+    assert!(steps[0]
+        .get("task_queue")
+        .and_then(JsonValue::as_str)
+        .is_some());
+    assert!(steps[0]
+        .get("retry_safe")
+        .and_then(JsonValue::as_bool)
+        .is_some());
+    assert!(steps[0]
+        .get("depends_on")
+        .and_then(JsonValue::as_array)
+        .is_some());
+
+    let explain_txt_out = run_karst(&[
+        "explain",
+        lakehouse.to_str().unwrap(),
+        "--select",
+        "+orders_daily_mv",
+    ]);
+    assert!(
+        explain_txt_out.status.success(),
+        "karst explain text failed: {}",
+        stderr_str(&explain_txt_out)
+    );
+    let explain_txt = stdout_str(&explain_txt_out);
+    assert!(
+        explain_txt.contains("Explain Plan:") && explain_txt.contains("orders_daily_mv"),
+        "expected Explain Plan summary in:\n{explain_txt}"
+    );
+
+    let uri = "file:///cli_hl.sql";
+    let lsp_payload = format!(
+        "{}{}{}{}{}",
+        frame_lsp(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{}}}"#),
+        frame_lsp(&format!(
+            r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"{uri}","languageId":"sql","version":1,"text":"WITH cte AS (SELECT a FROM t) SELECT a FROM cte;"}}}}}}"#
+        )),
+        frame_lsp(&format!(
+            r#"{{"jsonrpc":"2.0","id":2,"method":"textDocument/documentHighlight","params":{{"textDocument":{{"uri":"{uri}"}},"position":{{"line":0,"character":6}}}}}}"#
+        )),
+        frame_lsp(r#"{"jsonrpc":"2.0","id":3,"method":"shutdown","params":null}"#),
+        frame_lsp(r#"{"jsonrpc":"2.0","method":"exit","params":null}"#),
+    );
+    let mut child = Command::new(karst_bin())
+        .arg("lsp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn karst lsp");
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(lsp_payload.as_bytes())
+        .expect("write lsp payload");
+    let lsp_out = child.wait_with_output().expect("wait karst lsp");
+    assert!(
+        lsp_out.status.success(),
+        "karst lsp failed: {}",
+        stderr_str(&lsp_out)
+    );
+    let mut reader = std::io::BufReader::new(std::io::Cursor::new(lsp_out.stdout));
+    let mut found_hl = false;
+    while let Some(msg) = read_lsp_message(&mut reader).expect("read lsp message") {
+        let json = parse_json(&msg).expect("parse lsp json");
+        if json.get("id").and_then(JsonValue::as_i64) == Some(2) {
+            let hls = json
+                .get("result")
+                .and_then(JsonValue::as_array)
+                .expect("documentHighlight array");
+            assert_eq!(hls.len(), 2, "expected 2 cte highlights in {hls:?}");
+            found_hl = true;
+        }
+    }
+    assert!(found_hl, "expected id=2 documentHighlight response");
+}
+
+#[test]
+fn cli_tsql_transpile_table_diff_and_lsp_selection_range() {
+    let dir = TempDir::new("phase4u");
+    let tsql_file = dir.path().join("tsql.sql");
+    fs::write(
+        &tsql_file,
+        "SELECT ISNULL(a, 0), IIF(ok, 1, 0), GETDATE(), DATETRUNC(day, ts), CAST(x AS NVARCHAR(MAX)) FROM tbl;",
+    )
+    .expect("write tsql.sql");
+
+    let transpile_out = run_karst(&[
+        "transpile",
+        tsql_file.to_str().unwrap(),
+        "--from",
+        "tsql",
+        "--explain",
+    ]);
+    assert!(
+        transpile_out.status.success(),
+        "tsql transpile failed: {}",
+        stderr_str(&transpile_out)
+    );
+    let transpiled = stdout_str(&transpile_out);
+    assert!(
+        transpiled.contains("COALESCE(a, 0)")
+            && transpiled.contains("IF(ok, 1, 0)")
+            && transpiled.contains("NOW()")
+            && transpiled.contains("DATE_TRUNC(ts, 'day')")
+            && transpiled.contains("AS STRING"),
+        "expected T-SQL rewrites in:\n{transpiled}"
+    );
+    assert!(
+        stderr_str(&transpile_out).contains("tsql"),
+        "expected tsql provenance in:\n{}",
+        stderr_str(&transpile_out)
+    );
+
+    let render_out = run_karst(&[
+        "table-diff",
+        "--source",
+        "prod.orders",
+        "--target",
+        "pr_99.orders",
+        "--key",
+        "order_id",
+        "--columns",
+        "amount,status",
+        "--render-only",
+        "--json",
+    ]);
+    assert!(
+        render_out.status.success(),
+        "table-diff --render-only failed: {}",
+        stderr_str(&render_out)
+    );
+    let rjson = parse_json(&stdout_str(&render_out)).expect("parse table-diff render JSON");
+    assert_eq!(
+        rjson.get("mode").and_then(JsonValue::as_str),
+        Some("render_only")
+    );
+    let queries = rjson.get("queries").expect("queries object");
+    let rc_sql = queries
+        .get("row_count")
+        .and_then(JsonValue::as_str)
+        .expect("row_count sql");
+    let miss_sql = queries
+        .get("missing_in_target")
+        .and_then(JsonValue::as_str)
+        .expect("missing_in_target sql");
+    let extra_sql = queries
+        .get("extra_in_target")
+        .and_then(JsonValue::as_str)
+        .expect("extra_in_target sql");
+    let vm_sql = queries
+        .get("value_mismatch")
+        .and_then(JsonValue::as_str)
+        .expect("value_mismatch sql");
+    assert!(miss_sql.contains("LEFT ANTI JOIN"));
+    assert!(extra_sql.contains("LEFT ANTI JOIN"));
+    assert!(vm_sql.contains("<=>"));
+    for q in [rc_sql, miss_sql, extra_sql, vm_sql] {
+        let parsed = karst_syntax::parse_file(q);
+        assert!(
+            parsed.diagnostics.is_empty(),
+            "generated table-diff SQL failed parse: {q} -> {:?}",
+            parsed.diagnostics
+        );
+    }
+
+    let dry_out = run_karst(&[
+        "table-diff",
+        "--source",
+        "prod.orders",
+        "--target",
+        "pr_99.orders",
+        "--key",
+        "order_id",
+        "--dry-run",
+        "--json",
+    ]);
+    assert!(
+        dry_out.status.success(),
+        "table-diff --dry-run failed: {}",
+        stderr_str(&dry_out)
+    );
+    let djson = parse_json(&stdout_str(&dry_out)).expect("parse table-diff dry_run JSON");
+    assert_eq!(
+        djson.get("in_sync").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+
+    let uri = "file:///cli_sel.sql";
+    let lsp_payload = format!(
+        "{}{}{}{}{}",
+        frame_lsp(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{}}}"#),
+        frame_lsp(&format!(
+            r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"{uri}","languageId":"sql","version":1,"text":"WITH cte AS (SELECT (a + 1) FROM t) SELECT * FROM cte;"}}}}}}"#
+        )),
+        frame_lsp(&format!(
+            r#"{{"jsonrpc":"2.0","id":2,"method":"textDocument/selectionRange","params":{{"textDocument":{{"uri":"{uri}"}},"positions":[{{"line":0,"character":21}}]}}}}"#
+        )),
+        frame_lsp(r#"{"jsonrpc":"2.0","id":3,"method":"shutdown","params":null}"#),
+        frame_lsp(r#"{"jsonrpc":"2.0","method":"exit","params":null}"#),
+    );
+    let mut child = Command::new(karst_bin())
+        .arg("lsp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn karst lsp");
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(lsp_payload.as_bytes())
+        .expect("write lsp payload");
+    let lsp_out = child.wait_with_output().expect("wait karst lsp");
+    assert!(
+        lsp_out.status.success(),
+        "karst lsp failed: {}",
+        stderr_str(&lsp_out)
+    );
+    let mut reader = std::io::BufReader::new(std::io::Cursor::new(lsp_out.stdout));
+    let mut found_sel = false;
+    while let Some(msg) = read_lsp_message(&mut reader).expect("read lsp message") {
+        let json = parse_json(&msg).expect("parse lsp json");
+        if json.get("id").and_then(JsonValue::as_i64) == Some(2) {
+            let arr = json
+                .get("result")
+                .and_then(JsonValue::as_array)
+                .expect("selectionRange array");
+            assert_eq!(arr.len(), 1);
+            let mut cur = Some(&arr[0]);
+            let mut depth = 0usize;
+            while let Some(node) = cur {
+                depth += 1;
+                cur = node.get("parent");
+            }
+            assert!(depth >= 3, "expected depth >= 3, got {depth}");
+            found_sel = true;
+        }
+    }
+    assert!(found_sel, "expected id=2 selectionRange response");
+}
+
+#[test]
+fn cli_oracle_transpile_ci_check_and_lsp_code_lens() {
+    let tmp = TempDir::new("karst_cli_4v_e2e");
+
+    // 1. `karst transpile --from oracle --explain`
+    let ora_path = tmp.path().join("ora_query.sql");
+    fs::write(
+        &ora_path,
+        "CREATE TABLE ora_t (id NUMBER(9), label VARCHAR2(64));\n\
+         SELECT NVL(label, 'none'), DECODE(id, 1, 'one', 'many'), SYSDATE(), label || '_v1' FROM ora_t;\n",
+    )
+    .unwrap();
+    let tr_out = run_karst(&[
+        "transpile",
+        ora_path.to_str().unwrap(),
+        "--from",
+        "oracle",
+        "--explain",
+    ]);
+    assert!(
+        tr_out.status.success(),
+        "transpile --from oracle failed: {}",
+        stderr_str(&tr_out)
+    );
+    let tr_sql = stdout_str(&tr_out);
+    assert!(tr_sql.contains("id INT"));
+    assert!(tr_sql.contains("label VARCHAR(64)"));
+    assert!(tr_sql.contains("COALESCE(label, 'none')"));
+    assert!(tr_sql.contains("CASE WHEN id <=> 1 THEN 'one' ELSE 'many' END"));
+    assert!(tr_sql.contains("NOW()"));
+    assert!(tr_sql.contains("CONCAT(label, '_v1')"));
+
+    // 2. `karst ci-check examples/lakehouse --json`
+    let lh_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/lakehouse");
+    let ci_out = run_karst(&["ci-check", lh_dir.to_str().unwrap(), "--json"]);
+    assert!(
+        ci_out.status.success(),
+        "ci-check examples/lakehouse failed: stdout={} stderr={}",
+        stdout_str(&ci_out),
+        stderr_str(&ci_out)
+    );
+    let ci_json = parse_json(&stdout_str(&ci_out)).expect("parse ci-check json");
+    assert_eq!(
+        ci_json.get("passed").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    let checks = ci_json.get("checks").expect("ci-check checks");
+    assert_eq!(
+        checks
+            .get("validate")
+            .and_then(|c| c.get("ok"))
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        checks
+            .get("test_render")
+            .and_then(|c| c.get("ok"))
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        checks
+            .get("audit_render")
+            .and_then(|c| c.get("ok"))
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        checks
+            .get("fmt")
+            .and_then(|c| c.get("skipped"))
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+
+    // 3. `karst ci-check --check-fmt` on a formatted vs unformatted temp project
+    let proj_dir = tmp.path().join("fmt_proj");
+    let init_out = run_karst(&["init", proj_dir.to_str().unwrap()]);
+    assert!(
+        init_out.status.success(),
+        "init failed: {}",
+        stderr_str(&init_out)
+    );
+    let fmt_write = run_karst(&["fmt", proj_dir.join("models").to_str().unwrap(), "--write"]);
+    assert!(fmt_write.status.success());
+    let fmt_macros = run_karst(&["fmt", proj_dir.join("macros").to_str().unwrap(), "--write"]);
+    assert!(fmt_macros.status.success());
+
+    let pass_fmt = run_karst(&[
+        "ci-check",
+        proj_dir.to_str().unwrap(),
+        "--check-fmt",
+        "--json",
+    ]);
+    assert!(
+        pass_fmt.status.success(),
+        "expected formatted ci-check --check-fmt pass: stdout={} stderr={}",
+        stdout_str(&pass_fmt),
+        stderr_str(&pass_fmt)
+    );
+    let pass_json = parse_json(&stdout_str(&pass_fmt)).unwrap();
+    assert_eq!(
+        pass_json
+            .get("checks")
+            .and_then(|c| c.get("fmt"))
+            .and_then(|f| f.get("skipped"))
+            .and_then(JsonValue::as_bool),
+        Some(false)
+    );
+
+    // Unformat `macros/math.sql` intentionally
+    fs::write(
+        proj_dir.join("macros/math.sql"),
+        "macro safe_div(num,den) as case when @den=0 or @den is null then null else @num/@den end;",
+    )
+    .unwrap();
+    let fail_fmt = run_karst(&[
+        "ci-check",
+        proj_dir.to_str().unwrap(),
+        "--check-fmt",
+        "--json",
+    ]);
+    assert!(
+        !fail_fmt.status.success(),
+        "expected unformatted ci-check --check-fmt to fail"
+    );
+    let fail_json = parse_json(&stdout_str(&fail_fmt)).unwrap();
+    assert_eq!(
+        fail_json.get("passed").and_then(JsonValue::as_bool),
+        Some(false)
+    );
+    assert_eq!(
+        fail_json
+            .get("checks")
+            .and_then(|c| c.get("fmt"))
+            .and_then(|f| f.get("ok"))
+            .and_then(JsonValue::as_bool),
+        Some(false)
+    );
+
+    // 4. `karst lsp` `textDocument/codeLens` on `examples/lakehouse/macros/math.sql`
+    let lh_canon = fs::canonicalize(&lh_dir).unwrap();
+    let root_uri = format!("file://{}", lh_canon.display());
+    let math_path = lh_canon.join("macros/math.sql");
+    let math_uri = format!("file://{}", math_path.display());
+    let math_src = fs::read_to_string(&math_path).unwrap();
+
+    let lsp_payload = format!(
+        "{}{}{}{}{}",
+        frame_lsp(&format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"rootUri":"{root_uri}","capabilities":{{}}}}}}"#
+        )),
+        frame_lsp(&format!(
+            r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"{math_uri}","languageId":"sql","version":1,"text":{}}}}}}}"#,
+            JsonValue::String(math_src).to_json_string()
+        )),
+        frame_lsp(&format!(
+            r#"{{"jsonrpc":"2.0","id":2,"method":"textDocument/codeLens","params":{{"textDocument":{{"uri":"{math_uri}"}}}}}}"#
+        )),
+        frame_lsp(r#"{"jsonrpc":"2.0","id":3,"method":"shutdown","params":null}"#),
+        frame_lsp(r#"{"jsonrpc":"2.0","method":"exit","params":null}"#),
+    );
+    let mut child = Command::new(karst_bin())
+        .arg("lsp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn karst lsp");
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(lsp_payload.as_bytes())
+        .expect("write lsp payload");
+    let lsp_out = child.wait_with_output().expect("wait karst lsp");
+    assert!(
+        lsp_out.status.success(),
+        "karst lsp failed: {}",
+        stderr_str(&lsp_out)
+    );
+    let mut reader = std::io::BufReader::new(std::io::Cursor::new(lsp_out.stdout));
+    let mut found_lens = false;
+    while let Some(msg) = read_lsp_message(&mut reader).expect("read lsp message") {
+        let json = parse_json(&msg).expect("parse lsp json");
+        if json.get("id").and_then(JsonValue::as_i64) == Some(2) {
+            let arr = json
+                .get("result")
+                .and_then(JsonValue::as_array)
+                .expect("codeLens array");
+            assert_eq!(arr.len(), 1);
+            let title = arr[0]
+                .get("command")
+                .and_then(|c| c.get("title"))
+                .and_then(JsonValue::as_str)
+                .unwrap_or("");
+            assert!(title.contains("Macro"), "unexpected title: {title}");
+            assert!(title.contains("1 reference"), "unexpected title: {title}");
+            found_lens = true;
+        }
+    }
+    assert!(found_lens, "expected id=2 codeLens response");
+}
+
+#[test]
+fn cli_databricks_transpile_impact_and_lsp_call_hierarchy() {
+    let tmp = TempDir::new("karst_cli_4w_e2e");
+
+    // 1. `karst transpile --from databricks --explain`
+    let dbx_path = tmp.path().join("dbx_query.sql");
+    fs::write(
+        &dbx_path,
+        "CREATE TABLE dbx_t (val LONG, payload VARIANT);\n\
+         SELECT TRY_DIVIDE(rev, val), CONTAINS(p, '/api'), DATE_TRUNC('DAY', ts), a || b FROM dbx_t;\n",
+    )
+    .unwrap();
+    let tr_out = run_karst(&[
+        "transpile",
+        dbx_path.to_str().unwrap(),
+        "--from",
+        "databricks",
+        "--explain",
+    ]);
+    assert!(
+        tr_out.status.success(),
+        "transpile --from databricks failed: {}",
+        stderr_str(&tr_out)
+    );
+    let tr_sql = stdout_str(&tr_out);
+    assert!(tr_sql.contains("val BIGINT"));
+    assert!(tr_sql.contains("payload JSON"));
+    assert!(tr_sql.contains("IF(val = 0 OR val IS NULL, NULL, rev / val)"));
+    assert!(tr_sql.contains("INSTR(p, '/api') > 0"));
+    assert!(tr_sql.contains("DATE_TRUNC(ts, 'day')"));
+    assert!(tr_sql.contains("CONCAT(a, b)"));
+
+    // 2. `karst impact examples/lakehouse --changed macros/math.sql --json`
+    let lh_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/lakehouse");
+    let imp_mac = run_karst(&[
+        "impact",
+        lh_dir.to_str().unwrap(),
+        "--changed",
+        "macros/math.sql",
+        "--json",
+    ]);
+    assert!(
+        imp_mac.status.success(),
+        "impact --changed macros/math.sql failed: {}",
+        stderr_str(&imp_mac)
+    );
+    let mac_json = parse_json(&stdout_str(&imp_mac)).expect("parse impact json");
+    let direct_mac: Vec<&str> = mac_json
+        .get("direct_models")
+        .and_then(JsonValue::as_array)
+        .expect("direct_models array")
+        .iter()
+        .filter_map(JsonValue::as_str)
+        .collect();
+    assert!(
+        direct_mac.contains(&"prod_ml.lakehouse.silver.orders"),
+        "expected silver.orders in direct_models: {direct_mac:?}"
+    );
+    let downstream_mac: Vec<&str> = mac_json
+        .get("downstream_models")
+        .and_then(JsonValue::as_array)
+        .expect("downstream_models array")
+        .iter()
+        .filter_map(JsonValue::as_str)
+        .collect();
+    assert!(
+        downstream_mac.contains(&"prod_ml.internal.gold.orders_daily_mv"),
+        "expected gold.orders_daily_mv in downstream_models: {downstream_mac:?}"
+    );
+    let sel_exprs: Vec<&str> = mac_json
+        .get("select_expressions")
+        .and_then(JsonValue::as_array)
+        .expect("select_expressions")
+        .iter()
+        .filter_map(JsonValue::as_str)
+        .collect();
+    assert!(sel_exprs.contains(&"prod_ml.lakehouse.silver.orders+"));
+    assert!(!mac_json
+        .get("impacted_audits")
+        .and_then(JsonValue::as_array)
+        .expect("impacted_audits")
+        .is_empty());
+    assert!(!mac_json
+        .get("impacted_tests")
+        .and_then(JsonValue::as_array)
+        .expect("impacted_tests")
+        .is_empty());
+
+    // 3. `karst impact examples/lakehouse --changed silver.orders --json`
+    let imp_mod = run_karst(&[
+        "impact",
+        lh_dir.to_str().unwrap(),
+        "--changed",
+        "silver.orders",
+        "--json",
+    ]);
+    assert!(
+        imp_mod.status.success(),
+        "impact --changed silver.orders failed: {}",
+        stderr_str(&imp_mod)
+    );
+    let mod_json = parse_json(&stdout_str(&imp_mod)).unwrap();
+    let all_mod: Vec<&str> = mod_json
+        .get("all_impacted_models")
+        .and_then(JsonValue::as_array)
+        .expect("all_impacted_models")
+        .iter()
+        .filter_map(JsonValue::as_str)
+        .collect();
+    assert!(all_mod.contains(&"prod_ml.lakehouse.silver.orders"));
+    assert!(all_mod.contains(&"prod_ml.internal.gold.orders_daily_mv"));
+
+    // 4. `karst lsp` `textDocument/prepareCallHierarchy` + `callHierarchy/incomingCalls`
+    let lh_canon = fs::canonicalize(&lh_dir).unwrap();
+    let root_uri = format!("file://{}", lh_canon.display());
+    let silver_path = lh_canon.join("models/silver_orders.sql");
+    let silver_uri = format!("file://{}", silver_path.display());
+    let silver_src = fs::read_to_string(&silver_path).unwrap();
+
+    // First send initialize + didOpen + prepareCallHierarchy to get the item
+    let prep_payload = format!(
+        "{}{}{}{}{}",
+        frame_lsp(&format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"rootUri":"{root_uri}","capabilities":{{}}}}}}"#
+        )),
+        frame_lsp(&format!(
+            r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"{silver_uri}","languageId":"sql","version":1,"text":{}}}}}}}"#,
+            JsonValue::String(silver_src).to_json_string()
+        )),
+        frame_lsp(&format!(
+            r#"{{"jsonrpc":"2.0","id":2,"method":"textDocument/prepareCallHierarchy","params":{{"textDocument":{{"uri":"{silver_uri}"}},"position":{{"line":2,"character":10}}}}}}"#
+        )),
+        frame_lsp(r#"{"jsonrpc":"2.0","id":3,"method":"shutdown","params":null}"#),
+        frame_lsp(r#"{"jsonrpc":"2.0","method":"exit","params":null}"#),
+    );
+    let mut child = Command::new(karst_bin())
+        .arg("lsp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn karst lsp");
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(prep_payload.as_bytes())
+        .expect("write prep lsp payload");
+    let prep_out = child.wait_with_output().expect("wait karst lsp");
+    assert!(
+        prep_out.status.success(),
+        "karst lsp prepareCallHierarchy failed: {}",
+        stderr_str(&prep_out)
+    );
+    let mut reader = std::io::BufReader::new(std::io::Cursor::new(prep_out.stdout));
+    let mut prep_item_json: Option<String> = None;
+    while let Some(msg) = read_lsp_message(&mut reader).expect("read lsp message") {
+        let json = parse_json(&msg).expect("parse lsp json");
+        if json.get("id").and_then(JsonValue::as_i64) == Some(2) {
+            let arr = json
+                .get("result")
+                .and_then(JsonValue::as_array)
+                .expect("prepareCallHierarchy array");
+            assert_eq!(arr.len(), 1);
+            prep_item_json = Some(arr[0].to_json_string());
+        }
+    }
+    let item_str = prep_item_json.expect("expected id=2 prepareCallHierarchy response");
+
+    let inc_payload = format!(
+        "{}{}{}{}{}",
+        frame_lsp(&format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"rootUri":"{root_uri}","capabilities":{{}}}}}}"#
+        )),
+        frame_lsp(&format!(
+            r#"{{"jsonrpc":"2.0","id":2,"method":"callHierarchy/incomingCalls","params":{{"item":{item_str}}}}}"#
+        )),
+        frame_lsp(r#"{"jsonrpc":"2.0","id":3,"method":"shutdown","params":null}"#),
+        frame_lsp(r#"{"jsonrpc":"2.0","method":"exit","params":null}"#),
+        ""
+    );
+    let mut child2 = Command::new(karst_bin())
+        .arg("lsp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn karst lsp 2");
+    child2
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(inc_payload.as_bytes())
+        .expect("write inc lsp payload");
+    let inc_out = child2.wait_with_output().expect("wait karst lsp 2");
+    assert!(
+        inc_out.status.success(),
+        "karst lsp incomingCalls failed: {}",
+        stderr_str(&inc_out)
+    );
+    let mut reader2 = std::io::BufReader::new(std::io::Cursor::new(inc_out.stdout));
+    let mut found_caller = false;
+    while let Some(msg) = read_lsp_message(&mut reader2).expect("read lsp message 2") {
+        let json = parse_json(&msg).expect("parse lsp json 2");
+        if json.get("id").and_then(JsonValue::as_i64) == Some(2) {
+            let arr = json
+                .get("result")
+                .and_then(JsonValue::as_array)
+                .expect("incomingCalls array");
+            if arr.iter().any(|c| {
+                c.get("from")
+                    .and_then(|f| f.get("name"))
+                    .and_then(JsonValue::as_str)
+                    == Some("prod_ml.internal.gold.orders_daily_mv")
+            }) {
+                found_caller = true;
+            }
+        }
+    }
+    assert!(
+        found_caller,
+        "expected prod_ml.internal.gold.orders_daily_mv in callHierarchy/incomingCalls"
+    );
+}
+
+#[test]
+fn cli_sqlite_transpile_lint_and_lsp_document_link() {
+    let tmp = TempDir::new("karst_cli_4x_e2e");
+
+    // 1. `karst transpile --from sqlite --explain`
+    let sql_path = tmp.path().join("sqlite_query.sql");
+    fs::write(
+        &sql_path,
+        "CREATE TABLE sq_t (id INTEGER, name TEXT);\n\
+         SELECT IFNULL(name, 'x'), IIF(id > 0, 1, 0), TOTAL(id), STRFTIME('%Y-%m-%d', ts), DATETIME('now'), name || '_v1' FROM sq_t;\n",
+    )
+    .unwrap();
+    let tr_out = run_karst(&[
+        "transpile",
+        sql_path.to_str().unwrap(),
+        "--from",
+        "sqlite",
+        "--explain",
+    ]);
+    assert!(
+        tr_out.status.success(),
+        "transpile --from sqlite failed: {}",
+        stderr_str(&tr_out)
+    );
+    let tr_sql = stdout_str(&tr_out);
+    assert!(tr_sql.contains("id BIGINT"));
+    assert!(tr_sql.contains("name STRING"));
+    assert!(tr_sql.contains("COALESCE(name, 'x')"));
+    assert!(tr_sql.contains("IF(id > 0, 1, 0)"));
+    assert!(tr_sql.contains("COALESCE(SUM(id), 0)"));
+    assert!(tr_sql.contains("DATE_FORMAT(ts, '%Y-%m-%d')"));
+    assert!(tr_sql.contains("NOW()"));
+    assert!(tr_sql.contains("CONCAT(name, '_v1')"));
+
+    // 2. `karst lint examples/lakehouse --json` (non-strict passes with warnings)
+    let lh_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/lakehouse");
+    let lint_ok = run_karst(&["lint", lh_dir.to_str().unwrap(), "--json"]);
+    assert!(
+        lint_ok.status.success(),
+        "lint examples/lakehouse failed: stdout={} stderr={}",
+        stdout_str(&lint_ok),
+        stderr_str(&lint_ok)
+    );
+    let lint_json = parse_json(&stdout_str(&lint_ok)).expect("parse lint json");
+    assert_eq!(
+        lint_json.get("passed").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert!(
+        lint_json
+            .get("warning_count")
+            .and_then(JsonValue::as_i64)
+            .unwrap_or(0)
+            >= 2
+    );
+
+    // 3. `karst lint examples/lakehouse --strict --json` fails because warnings exist
+    let lint_strict = run_karst(&["lint", lh_dir.to_str().unwrap(), "--strict", "--json"]);
+    assert!(
+        !lint_strict.status.success(),
+        "expected lint --strict to fail on warnings"
+    );
+    let strict_json = parse_json(&stdout_str(&lint_strict)).unwrap();
+    assert_eq!(
+        strict_json.get("passed").and_then(JsonValue::as_bool),
+        Some(false)
+    );
+
+    // 4. `karst lint` on a single temp `.sql` file with `SELECT *` -> K001
+    let star_path = tmp.path().join("star.sql");
+    fs::write(&star_path, "SELECT * FROM raw_t;\n").unwrap();
+    let star_out = run_karst(&["lint", star_path.to_str().unwrap(), "--strict", "--json"]);
+    assert!(!star_out.status.success());
+    let star_json = parse_json(&stdout_str(&star_out)).unwrap();
+    let star_diags = star_json
+        .get("diagnostics")
+        .and_then(JsonValue::as_array)
+        .expect("diagnostics array");
+    assert!(
+        star_diags
+            .iter()
+            .any(|d| d.get("rule").and_then(JsonValue::as_str) == Some("K001")),
+        "expected K001 diagnostic: {star_diags:?}"
+    );
+
+    // 5. `karst lsp` `textDocument/documentLink` on `examples/lakehouse/models/gold_orders_mv.sql`
+    let lh_canon = fs::canonicalize(&lh_dir).unwrap();
+    let root_uri = format!("file://{}", lh_canon.display());
+    let gold_path = lh_canon.join("models/gold_orders_mv.sql");
+    let gold_uri = format!("file://{}", gold_path.display());
+    let gold_src = fs::read_to_string(&gold_path).unwrap();
+
+    let lsp_payload = format!(
+        "{}{}{}{}{}",
+        frame_lsp(&format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"rootUri":"{root_uri}","capabilities":{{}}}}}}"#
+        )),
+        frame_lsp(&format!(
+            r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"{gold_uri}","languageId":"sql","version":1,"text":{}}}}}}}"#,
+            JsonValue::String(gold_src).to_json_string()
+        )),
+        frame_lsp(&format!(
+            r#"{{"jsonrpc":"2.0","id":2,"method":"textDocument/documentLink","params":{{"textDocument":{{"uri":"{gold_uri}"}}}}}}"#
+        )),
+        frame_lsp(r#"{"jsonrpc":"2.0","id":3,"method":"shutdown","params":null}"#),
+        frame_lsp(r#"{"jsonrpc":"2.0","method":"exit","params":null}"#),
+    );
+    let mut child = Command::new(karst_bin())
+        .arg("lsp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn karst lsp");
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(lsp_payload.as_bytes())
+        .expect("write lsp payload");
+    let lsp_out = child.wait_with_output().expect("wait karst lsp");
+    assert!(
+        lsp_out.status.success(),
+        "karst lsp failed: {}",
+        stderr_str(&lsp_out)
+    );
+    let mut reader = std::io::BufReader::new(std::io::Cursor::new(lsp_out.stdout));
+    let mut found_link = false;
+    while let Some(msg) = read_lsp_message(&mut reader).expect("read lsp message") {
+        let json = parse_json(&msg).expect("parse lsp json");
+        if json.get("id").and_then(JsonValue::as_i64) == Some(2) {
+            let arr = json
+                .get("result")
+                .and_then(JsonValue::as_array)
+                .expect("documentLink array");
+            if arr.iter().any(|l| {
+                l.get("target")
+                    .and_then(JsonValue::as_str)
+                    .is_some_and(|t| t.ends_with("models/silver_orders.sql"))
+            }) {
+                found_link = true;
+            }
+        }
+    }
+    assert!(
+        found_link,
+        "expected documentLink targeting models/silver_orders.sql"
+    );
+}
+
+#[test]
+fn cli_starrocks_transpile_stats_and_lsp_linked_editing() {
+    let tmp = TempDir::new("karst_cli_4y_e2e");
+
+    // 1. `karst transpile --from starrocks --explain`
+    let sr_path = tmp.path().join("sr_query.sql");
+    fs::write(
+        &sr_path,
+        "CREATE TABLE sr_t (id BIGINT(20), ok TINYINT(1));\n\
+         SELECT ARRAY_LENGTH(tags), PARSE_JSON(raw), GET_JSON_STRING(meta, '$.k'), DATE_TRUNC('DAY', ts), DAYS_ADD(ts, 3), a || b FROM sr_t;\n",
+    )
+    .unwrap();
+    let tr_out = run_karst(&[
+        "transpile",
+        sr_path.to_str().unwrap(),
+        "--from",
+        "starrocks",
+        "--explain",
+    ]);
+    assert!(
+        tr_out.status.success(),
+        "transpile --from starrocks failed: {}",
+        stderr_str(&tr_out)
+    );
+    let tr_sql = stdout_str(&tr_out);
+    assert!(tr_sql.contains("id BIGINT"));
+    assert!(tr_sql.contains("ok BOOLEAN"));
+    assert!(tr_sql.contains("ARRAY_SIZE(tags)"));
+    assert!(tr_sql.contains("JSON_PARSE(raw)"));
+    assert!(tr_sql.contains("JSON_EXTRACT_STRING(meta, '$.k')"));
+    assert!(tr_sql.contains("DATE_TRUNC(ts, 'day')"));
+    assert!(tr_sql.contains("DATE_ADD(ts, INTERVAL 3 DAY)"));
+    assert!(tr_sql.contains("CONCAT(a, b)"));
+
+    // 2. `karst stats examples/lakehouse --json`
+    let lh_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/lakehouse");
+    let stats_out = run_karst(&["stats", lh_dir.to_str().unwrap(), "--json"]);
+    assert!(
+        stats_out.status.success(),
+        "stats examples/lakehouse failed: stdout={} stderr={}",
+        stdout_str(&stats_out),
+        stderr_str(&stats_out)
+    );
+    let stats_json = parse_json(&stdout_str(&stats_out)).expect("parse stats json");
+    assert_eq!(
+        stats_json.get("model_count").and_then(JsonValue::as_i64),
+        Some(3)
+    );
+    assert_eq!(
+        stats_json.get("macro_count").and_then(JsonValue::as_i64),
+        Some(1)
+    );
+    assert_eq!(
+        stats_json
+            .get("custom_audit_count")
+            .and_then(JsonValue::as_i64),
+        Some(1)
+    );
+    let dag = stats_json.get("dag").expect("stats dag");
+    assert_eq!(dag.get("edges").and_then(JsonValue::as_i64), Some(1));
+    assert_eq!(dag.get("max_depth").and_then(JsonValue::as_i64), Some(2));
+    let cov = stats_json.get("coverage").expect("stats coverage");
+    assert_eq!(
+        cov.get("models_with_audits").and_then(JsonValue::as_i64),
+        Some(1)
+    );
+
+    // 3. `karst lsp` `textDocument/linkedEditingRange` on `examples/lakehouse/macros/math.sql`
+    let lh_canon = fs::canonicalize(&lh_dir).unwrap();
+    let root_uri = format!("file://{}", lh_canon.display());
+    let math_path = lh_canon.join("macros/math.sql");
+    let math_uri = format!("file://{}", math_path.display());
+    let math_src = fs::read_to_string(&math_path).unwrap();
+    let math_line1 = math_src.lines().nth(1).unwrap();
+    let col_den = math_line1.find("den").unwrap() + 1;
+
+    let lsp_payload = format!(
+        "{}{}{}{}{}",
+        frame_lsp(&format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"rootUri":"{root_uri}","capabilities":{{}}}}}}"#
+        )),
+        frame_lsp(&format!(
+            r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"{math_uri}","languageId":"sql","version":1,"text":{}}}}}}}"#,
+            JsonValue::String(math_src).to_json_string()
+        )),
+        frame_lsp(&format!(
+            r#"{{"jsonrpc":"2.0","id":2,"method":"textDocument/linkedEditingRange","params":{{"textDocument":{{"uri":"{math_uri}"}},"position":{{"line":1,"character":{col_den}}}}}}}"#
+        )),
+        frame_lsp(r#"{"jsonrpc":"2.0","id":3,"method":"shutdown","params":null}"#),
+        frame_lsp(r#"{"jsonrpc":"2.0","method":"exit","params":null}"#),
+    );
+    let mut child = Command::new(karst_bin())
+        .arg("lsp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn karst lsp");
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(lsp_payload.as_bytes())
+        .expect("write lsp payload");
+    let lsp_out = child.wait_with_output().expect("wait karst lsp");
+    assert!(
+        lsp_out.status.success(),
+        "karst lsp failed: {}",
+        stderr_str(&lsp_out)
+    );
+    let mut reader = std::io::BufReader::new(std::io::Cursor::new(lsp_out.stdout));
+    let mut found_linked = false;
+    while let Some(msg) = read_lsp_message(&mut reader).expect("read lsp message") {
+        let json = parse_json(&msg).expect("parse lsp json");
+        if json.get("id").and_then(JsonValue::as_i64) == Some(2) {
+            let ranges = json
+                .get("result")
+                .and_then(|r| r.get("ranges"))
+                .and_then(JsonValue::as_array)
+                .expect("linkedEditingRange ranges");
+            assert_eq!(ranges.len(), 4, "expected 4 ranges for den: {ranges:?}");
+            found_linked = true;
+        }
+    }
+    assert!(found_linked, "expected id=2 linkedEditingRange response");
+}
