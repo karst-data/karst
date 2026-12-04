@@ -737,12 +737,14 @@ pub fn populate_online_alters_from_ddl_dir(
 
         let live_ddl = std::fs::read_to_string(&ddl_path)
             .map_err(|e| format!("failed reading `{}`: {e}", ddl_path.display()))?;
+        let rendered_ddl =
+            karst_syntax::interpolate_template_vars(&live_ddl, &project.effective_vars);
         let target_table = pm
             .physical_targets
             .first()
             .map_or(pm.name.as_str(), |t| t.table_fqn.as_str());
         let cols = planned_cols_to_meta(pm);
-        let report = detect_doris_drift_from_ddl(target_table, doris_spec, &cols, &live_ddl)?;
+        let report = detect_doris_drift_from_ddl(target_table, doris_spec, &cols, &rendered_ddl)?;
         match report.status {
             DriftStatus::NoDrift => {}
             DriftStatus::OnlineAlter(stmts) => {

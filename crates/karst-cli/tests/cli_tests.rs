@@ -3822,3 +3822,87 @@ CREATE TABLE azra_lake.tenant_${TENANT_SLUG}.events (
     }
     assert!(found_hover, "expected id=2 hover response");
 }
+
+#[test]
+fn cli_phase5d_admin_ddl_and_templated_unit_test_render() {
+    let tmp = TempDir::new("karst_phase5d");
+    let ddl_dir = tmp.path().join("admin_and_tables");
+    fs::create_dir_all(&ddl_dir).unwrap();
+
+    fs::write(
+        ddl_dir.join("01_admin.sql"),
+        r#"
+CREATE WORKLOAD GROUP IF NOT EXISTS etl_ingest PROPERTIES ("max_cpu_percent" = "30");
+CREATE DATABASE IF NOT EXISTS azra_lake.terminology;
+CREATE USER IF NOT EXISTS 'atc_ingest'@'%' IDENTIFIED BY '${INGEST_PW}';
+GRANT SELECT_PRIV, LOAD_PRIV ON azra_lake.terminology.atc_codes TO 'atc_ingest'@'%';
+SET PROPERTY FOR 'atc_ingest' 'default_workload_group' = 'etl_ingest';
+"#,
+    )
+    .unwrap();
+    fs::write(
+        ddl_dir.join("02_tables.sql"),
+        r#"
+CREATE TABLE IF NOT EXISTS azra_lake.terminology.atc_codes (
+  code VARCHAR(16) NOT NULL,
+  name VARCHAR(512) NULL
+);
+CREATE TABLE IF NOT EXISTS internal.tenant_${TENANT_SLUG}.notes (
+  id VARCHAR(64) NOT NULL
+) ENGINE=OLAP
+UNIQUE KEY(id)
+DISTRIBUTED BY HASH(id) BUCKETS ${TENANT_BUCKETS};
+ALTER TABLE internal.tenant_${TENANT_SLUG}.notes ADD COLUMN body STRING NULL;
+"#,
+    )
+    .unwrap();
+
+    // 1. Offline catalog-sync succeeds on files mixing cluster/admin DDL + CREATE TABLE + ALTER
+    let cat_out = tmp.path().join("catalog.toml");
+    let sync_out = run_karst(&[
+        "catalog-sync",
+        "--ddl-dir",
+        ddl_dir.to_str().unwrap(),
+        "--var",
+        "INGEST_PW=secret",
+        "--var",
+        "TENANT_SLUG=acme",
+        "--var",
+        "TENANT_BUCKETS=8",
+        "--out",
+        cat_out.to_str().unwrap(),
+    ]);
+    assert!(
+        sync_out.status.success(),
+        "catalog-sync with admin DDL failed: stderr={}",
+        stderr_str(&sync_out)
+    );
+    let cat_toml = fs::read_to_string(&cat_out).unwrap();
+    assert!(cat_toml.contains("azra_lake.terminology.atc_codes"));
+    assert!(cat_toml.contains("internal.tenant_acme.notes"));
+
+    // 2. `karst test examples/multi_tenant --var TENANT_SLUG=acme --render-only` renders CTE test
+    let mt_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/multi_tenant");
+    let test_out = run_karst(&[
+        "test",
+        mt_dir.to_str().unwrap(),
+        "--var",
+        "TENANT_SLUG=acme",
+        "--render-only",
+    ]);
+    assert!(
+        test_out.status.success(),
+        "templated unit test render failed: stderr={}",
+        stderr_str(&test_out)
+    );
+    let test_sql = stdout_str(&test_out);
+    assert!(
+        test_sql.contains("internal.tenant_acme.silver_patients"),
+        "got {test_sql}"
+    );
+    assert!(
+        test_sql.contains("internal_tenant_acme_patients"),
+        "got {test_sql}"
+    );
+    assert!(test_sql.contains("MRN-001"), "got {test_sql}");
+}

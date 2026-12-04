@@ -8,7 +8,7 @@ A pure-Rust (`edition = "2021"`, zero external crates.io dependencies) SQL compi
 
 | Crate | Purpose |
 | --- | --- |
-| `karst-syntax` | Pure-Rust SQL lexer, parser, AST, and formatter supporting `.ksql` annotations, multi-tenant `${VAR}` templates, multi-dialect syntax, and postfix `::TYPE` casts |
+| `karst-syntax` | Pure-Rust SQL lexer, parser, AST, and formatter supporting `.ksql` annotations, multi-tenant `${VAR}` templates, Doris 4.x admin/cluster DDL (`WORKLOAD GROUP`/`USER`/`GRANT`/`CATALOG`), multi-dialect syntax, and postfix `::TYPE` casts |
 | `karst-semantics` | Logical type system, schema binding, column-level lineage tracing, and semantic validation |
 | `karst-dialects` | Multi-dialect transpiler (`spark`, `hive`, `postgres`, `trino`, `snowflake`, `bigquery`, `clickhouse`, `duckdb`, `mysql`, `redshift`, `tsql`, `oracle`, `databricks`, `sqlite`, `starrocks` -> Apache Doris 4.x) |
 | `karst-core` | Project loader, macro expansion (`expand_query_with_plugins`), SHA-256 content-addressed fingerprinting, DAG construction, and topological execution planning |

@@ -11,7 +11,7 @@ use karst_core::{
     trace_downstream_column_lineage, validate_bound_output_types, validate_project,
     ExternalMacroEvaluator, LineageHop, MacroContext, PlanOptions, PlanStep, PlannedModel,
 };
-use karst_exec::{compile_audit_sql, load_project_tests, render_model_test_sql};
+use karst_exec::{compile_audit_sql, load_project_tests_with_vars, render_model_test_sql};
 use karst_semantics::{CanonicalTableRef, CatalogProvider};
 use karst_syntax::ast::{
     Expr, FileItem, JoinConstraint, ModelDef, ModelKind, Query, SelectItem, SetExpr, Statement,
@@ -1755,7 +1755,7 @@ pub(crate) fn cmd_ci_check(root: &Path, flags: &[String]) {
 
     // 2. Render unit tests
     let mut tests_count = 0usize;
-    match load_project_tests(root) {
+    match load_project_tests_with_vars(root, &project.effective_vars) {
         Ok(specs) => {
             tests_count = specs.len();
             for spec in &specs {
@@ -2208,7 +2208,7 @@ pub(crate) fn cmd_impact(root: &Path, flags: &[String]) {
         .map(|s| s.to_ascii_lowercase())
         .collect();
     let mut impacted_tests: Vec<String> = Vec::new();
-    if let Ok(specs) = load_project_tests(root) {
+    if let Ok(specs) = load_project_tests_with_vars(root, &project.effective_vars) {
         for spec in specs {
             let spec_lower = spec.model.to_ascii_lowercase();
             let hits = impacted_set_lower
@@ -3123,7 +3123,8 @@ pub(crate) fn cmd_stats(root: &Path, flags: &[String]) {
         .checked_div(model_count)
         .unwrap_or(100);
 
-    let test_specs = load_project_tests(root).unwrap_or_default();
+    let test_specs =
+        load_project_tests_with_vars(root, &project.effective_vars).unwrap_or_default();
     let unit_test_count = test_specs.len();
     let mut tested_models: BTreeSet<String> = BTreeSet::new();
     for spec in &test_specs {

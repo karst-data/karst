@@ -214,6 +214,7 @@ pub enum Statement {
     RefreshMaterializedView(Box<RefreshMvStmt>),
     Insert(Box<InsertStmt>),
     AlterTableBranch(Box<AlterTableBranchStmt>),
+    AdminDdl { sql: String, span: Span },
     Error(Span),
 }
 

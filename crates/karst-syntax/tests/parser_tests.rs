@@ -500,3 +500,51 @@ PROPERTIES (
         "SELECT * FROM internal.tenant_acme.tbl_${OTHER} /* BUCKETS 16 */"
     );
 }
+
+#[test]
+fn parses_doris_4x_cluster_admin_ddl_and_user_host_specs() {
+    let sql = r#"
+CREATE WORKLOAD GROUP IF NOT EXISTS interactive
+PROPERTIES ("max_cpu_percent" = "70", "max_memory_percent" = "70%");
+
+ALTER WORKLOAD GROUP interactive
+PROPERTIES ("max_cpu_percent" = "60");
+
+CREATE RESOURCE IF NOT EXISTS terminology_stage
+PROPERTIES ("type" = "s3", "AWS_ENDPOINT" = "https://storage.googleapis.com");
+
+CREATE CATALOG IF NOT EXISTS azra_lake PROPERTIES ("type" = "iceberg");
+
+CREATE DATABASE IF NOT EXISTS azra_lake.terminology;
+
+CREATE USER IF NOT EXISTS 'atc_ingest'@'%' IDENTIFIED BY '${ATC_PW}';
+
+GRANT SELECT_PRIV, LOAD_PRIV ON azra_lake.terminology.atc_codes TO 'atc_ingest'@'%';
+
+SET PROPERTY FOR 'atc_ingest' 'default_workload_group' = 'terminology_ingest';
+
+REVOKE USAGE_PRIV ON WORKLOAD GROUP 'legacy_wg' FROM 'atc_ingest'@'%';
+
+DROP WORKLOAD GROUP IF EXISTS legacy_wg;
+
+ALTER TABLE internal.bronze.orders ADD COLUMN note STRING NULL;
+"#;
+
+    let parsed = parse_file(sql);
+    assert!(
+        parsed.diagnostics.is_empty(),
+        "unexpected admin DDL diagnostics: {:?}",
+        parsed.diagnostics
+    );
+    assert_eq!(parsed.value.len(), 11);
+    assert!(parsed
+        .value
+        .iter()
+        .all(|item| matches!(item, FileItem::Statement(Statement::AdminDdl { .. }))));
+
+    let fmt1 = format_sql(sql);
+    assert!(fmt1.diagnostics.is_empty());
+    let fmt2 = format_sql(&fmt1.value);
+    assert!(fmt2.diagnostics.is_empty());
+    assert_eq!(fmt1.value, fmt2.value);
+}

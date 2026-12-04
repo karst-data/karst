@@ -22,6 +22,7 @@ pub fn extract_file_dependencies(items: &[FileItem]) -> Vec<TableRef> {
                 Statement::CreateTable(_)
                 | Statement::RefreshMaterializedView(_)
                 | Statement::AlterTableBranch(_)
+                | Statement::AdminDdl { .. }
                 | Statement::Error(_),
             )
             | FileItem::Macro(_)

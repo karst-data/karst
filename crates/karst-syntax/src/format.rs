@@ -78,6 +78,7 @@ const fn item_span(item: &FileItem) -> Span {
             Statement::RefreshMaterializedView(r) => r.span,
             Statement::Insert(i) => i.span,
             Statement::AlterTableBranch(a) => a.span,
+            Statement::AdminDdl { span, .. } => *span,
             Statement::Error(sp) => *sp,
         },
         FileItem::Error(sp) => *sp,
@@ -444,6 +445,7 @@ fn format_statement(stmt: &Statement, normalize: bool, out: &mut String) {
         Statement::RefreshMaterializedView(rmv) => format_refresh_mv(rmv, normalize, out),
         Statement::Insert(ins) => format_insert(ins, normalize, out),
         Statement::AlterTableBranch(alt) => format_alter_branch(alt, normalize, out),
+        Statement::AdminDdl { sql, .. } => out.push_str(sql),
         Statement::Error(_) => out.push_str("/* <statement-error> */"),
     }
 }

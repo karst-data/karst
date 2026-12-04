@@ -109,7 +109,7 @@ impl<'a> Lexer<'a> {
                 continue;
             }
 
-            // Macro identifier `@name`
+            // Macro identifier `@name` or MySQL/Doris host separator `@` (`'user'@'%'`)
             if b == b'@' {
                 let start = self.pos;
                 self.pos += 1;
@@ -130,10 +130,7 @@ impl<'a> Lexer<'a> {
                         continue;
                     }
                 }
-                self.diagnostics.push(Diagnostic::error(
-                    Span::new(start as u32, self.pos as u32),
-                    "expected identifier after `@`",
-                ));
+                self.push_token(TokenKind::At, Span::new(start as u32, self.pos as u32));
                 continue;
             }
 

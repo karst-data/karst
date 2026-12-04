@@ -1,0 +1,19 @@
+[[test]]
+name = "silver_patients_projection"
+model = "internal.tenant_${TENANT_SLUG}.silver_patients"
+env = "dev"
+
+[test.inputs."internal.tenant_${TENANT_SLUG}.patients"]
+columns = "patient_id:VARCHAR(64), mrn:VARCHAR(64), patient_status:VARCHAR(32), updated_at:DATETIME(3)"
+rows = [
+  "'pat-1', 'MRN-001', 'active', '2026-12-01 00:00:00'",
+  "'pat-2', 'MRN-002', 'inactive', '2026-12-02 00:00:00'"
+]
+
+[test.expected]
+columns = "patient_id, mrn, patient_status, updated_at"
+ordered = true
+rows = [
+  "'pat-1', 'MRN-001', 'active', '2026-12-01 00:00:00'",
+  "'pat-2', 'MRN-002', 'inactive', '2026-12-02 00:00:00'"
+]

@@ -10,9 +10,10 @@ use karst_core::{
     ExternalMacroEvaluator, MacroContext, PlanOptions, PlanStep,
 };
 use karst_exec::{
-    compile_audit_sql, execute_plan_locally, extract_temporal_step_requests, load_project_tests,
-    populate_online_alters_live, populate_state_plan_options, query_attribution_comment,
-    render_model_test_sql, run_audit, run_model_test, EnvStrategyKind, ExecutionConfig, StepStatus,
+    compile_audit_sql, execute_plan_locally, extract_temporal_step_requests,
+    load_project_tests_with_vars, populate_online_alters_live, populate_state_plan_options,
+    query_attribution_comment, render_model_test_sql, run_audit, run_model_test, EnvStrategyKind,
+    ExecutionConfig, StepStatus,
 };
 use karst_semantics::{classify_model_diff, ModelSnapshotSummary, StorageTarget};
 use karst_state::{open_state_store, EnvBindingRecord};
@@ -852,7 +853,7 @@ pub(crate) fn cmd_test(root: &Path, flags: &[String]) {
             process::exit(1);
         }
     };
-    let specs = match load_project_tests(root) {
+    let specs = match load_project_tests_with_vars(root, &project.effective_vars) {
         Ok(s) => s,
         Err(errs) => {
             for e in errs {

@@ -61,6 +61,7 @@ pub enum TokenKind {
     Ident(String),
     QuotedIdent { value: String, quote: char },
     MacroIdent(String),
+    At,
     Hint(String),
     Number(String),
     StringLit(String),
@@ -103,6 +104,7 @@ impl TokenKind {
                 format!("quoted identifier {quote}{value}{quote}")
             }
             Self::MacroIdent(s) => format!("macro `@{s}`"),
+            Self::At => "`@`".to_string(),
             Self::Hint(_) => "optimizer hint `/*+ ... */`".to_string(),
             Self::Number(n) => format!("number `{n}`"),
             Self::StringLit(_) => "string literal".to_string(),

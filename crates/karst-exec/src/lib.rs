@@ -8,8 +8,9 @@ pub mod temporal;
 
 pub use audit::{compile_audit_sql, run_audit, AuditOutcome};
 pub use cte_test::{
-    load_project_tests, parse_test_toml, render_model_test_sql, rewrite_query_with_mock_ctes,
-    run_model_test, ExpectedOutput, MockInputColumn, MockInputTable, ModelTestSpec, TestOutcome,
+    load_project_tests, load_project_tests_with_vars, parse_test_toml, render_model_test_sql,
+    rewrite_query_with_mock_ctes, run_model_test, ExpectedOutput, MockInputColumn, MockInputTable,
+    ModelTestSpec, TestOutcome,
 };
 pub use local::{
     execute_plan_locally, populate_online_alters_from_ddl_dir, populate_online_alters_live,
