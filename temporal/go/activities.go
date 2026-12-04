@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"sort"
 	"strconv"
 	"time"
 
@@ -15,16 +16,34 @@ import (
 
 // ExecStepInput wraps a zero-secret TemporalStepRequest together with target execution mode.
 type ExecStepInput struct {
-	StatePath string              `json:"state_path,omitempty"`
-	DryRun    bool                `json:"dry_run"`
-	Step      TemporalStepRequest `json:"step"`
-	StepIndex int                 `json:"step_index"`
+	ProjectDir string              `json:"project_dir,omitempty"`
+	Env        string              `json:"env,omitempty"`
+	Vars       map[string]string   `json:"vars,omitempty"`
+	StatePath  string              `json:"state_path,omitempty"`
+	DryRun     bool                `json:"dry_run"`
+	Step       TemporalStepRequest `json:"step"`
+	StepIndex  int                 `json:"step_index"`
 }
 
 // ExecStepResult captures structured output returned by `karst exec-step`.
 type ExecStepResult struct {
 	StepID string `json:"step_id"`
 	Stdout string `json:"stdout"`
+}
+
+func appendVarArgs(args []string, vars map[string]string) []string {
+	if len(vars) == 0 {
+		return args
+	}
+	keys := make([]string, 0, len(vars))
+	for k := range vars {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		args = append(args, "--var", fmt.Sprintf("%s=%s", k, vars[k]))
+	}
+	return args
 }
 
 func appendDorisEnvArgs(args []string, dryRun bool) []string {
@@ -80,6 +99,13 @@ func ExecStepActivity(ctx context.Context, input ExecStepInput) (ExecStepResult,
 	}
 
 	args := []string{"exec-step", "--payload", payloadPath}
+	if input.ProjectDir != "" {
+		args = append(args, "--project", input.ProjectDir)
+	}
+	if input.Env != "" {
+		args = append(args, "--env", input.Env)
+	}
+	args = appendVarArgs(args, input.Vars)
 	if input.StatePath != "" {
 		args = append(args, "--state", input.StatePath)
 	}
@@ -140,16 +166,17 @@ func CancelStepActivity(ctx context.Context, connectionID uint32, dryRun bool) e
 
 // ExportStepsInput configures dynamic plan compilation via `karst export-steps` inside a Temporal activity.
 type ExportStepsInput struct {
-	ProjectDir string `json:"project_dir"`
-	Env        string `json:"env,omitempty"`
-	StatePath  string `json:"state_path,omitempty"`
-	WorkflowID string `json:"workflow_id,omitempty"`
-	Select     string `json:"select,omitempty"`
-	StartTS    string `json:"start_ts,omitempty"`
-	EndTS      string `json:"end_ts,omitempty"`
-	LiveDDLDir string `json:"live_ddl_dir,omitempty"`
-	Restate    bool   `json:"restate,omitempty"`
-	TaskQueue  string `json:"task_queue,omitempty"`
+	ProjectDir string            `json:"project_dir"`
+	Env        string            `json:"env,omitempty"`
+	Vars       map[string]string `json:"vars,omitempty"`
+	StatePath  string            `json:"state_path,omitempty"`
+	WorkflowID string            `json:"workflow_id,omitempty"`
+	Select     string            `json:"select,omitempty"`
+	StartTS    string            `json:"start_ts,omitempty"`
+	EndTS      string            `json:"end_ts,omitempty"`
+	LiveDDLDir string            `json:"live_ddl_dir,omitempty"`
+	Restate    bool              `json:"restate,omitempty"`
+	TaskQueue  string            `json:"task_queue,omitempty"`
 }
 
 // ExportStepsActivity runs `karst export-steps` and unmarshals the resulting DAG step payloads.
@@ -163,6 +190,7 @@ func ExportStepsActivity(ctx context.Context, input ExportStepsInput) ([]Tempora
 	if input.Env != "" {
 		args = append(args, "--env", input.Env)
 	}
+	args = appendVarArgs(args, input.Vars)
 	if input.StatePath != "" {
 		args = append(args, "--state", input.StatePath)
 	}

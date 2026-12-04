@@ -286,6 +286,30 @@ pub fn sync_catalog_from_ddl_dir_with_options(
     Ok(CatalogSnapshot { tables: merged })
 }
 
+/// Ingest multiple offline DDL directories/files in argument order into a unified `CatalogSnapshot`.
+pub fn sync_catalog_from_ddl_dirs_with_options(
+    paths: &[&Path],
+    vars: &BTreeMap<String, String>,
+    options: &DdlCatalogSyncOptions,
+) -> Result<CatalogSnapshot, Vec<String>> {
+    let mut merged = BTreeMap::new();
+    let mut errors = Vec::new();
+    for path in paths {
+        match sync_catalog_from_ddl_dir_with_options(path, vars, options) {
+            Ok(snap) => {
+                for (k, v) in snap.tables {
+                    merged.insert(k, v);
+                }
+            }
+            Err(errs) => errors.extend(errs),
+        }
+    }
+    if !errors.is_empty() {
+        return Err(errors);
+    }
+    Ok(CatalogSnapshot { tables: merged })
+}
+
 /// Ingest an offline directory (or single `.sql` file) of `CREATE TABLE` DDL files in lexical
 /// order into a frozen `CatalogSnapshot` without connecting to a live cluster.
 pub fn sync_catalog_from_ddl_dir(

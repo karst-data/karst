@@ -6,8 +6,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use karst_adapter_doris::AlterPollConfig;
 use karst_catalog_gravitino::{GravitinoClient, HttpAuth, JsonValue, PromotionMetadata};
 use karst_core::{
-    build_dry_run_plan, build_dry_run_plan_with_options, load_project, load_project_with_vars,
-    render_plan_sql, ExternalMacroEvaluator, MacroContext, PlanOptions, PlanStep,
+    build_dry_run_plan, build_dry_run_plan_with_options, load_project_with_vars, render_plan_sql,
+    ExternalMacroEvaluator, MacroContext, PlanOptions, PlanStep,
 };
 use karst_exec::{
     compile_audit_sql, execute_plan_locally, extract_temporal_step_requests, load_project_tests,
@@ -791,26 +791,9 @@ pub(crate) fn cmd_apply(root: &Path, flags: &[String]) {
 }
 
 pub(crate) fn cmd_test(root: &Path, flags: &[String]) {
-    let project = match load_project(root) {
-        Ok(p) => p,
-        Err(errs) => {
-            for e in errs {
-                eprintln!("{e}");
-            }
-            process::exit(1);
-        }
-    };
-    let specs = match load_project_tests(root) {
-        Ok(s) => s,
-        Err(errs) => {
-            for e in errs {
-                eprintln!("test parse error: {e}");
-            }
-            process::exit(1);
-        }
-    };
-
     let mut filter: Option<String> = None;
+    let mut env_override: Option<String> = None;
+    let mut vars: BTreeMap<String, String> = BTreeMap::new();
     let mut render_only = false;
     let mut doris = DorisCliOpts::default();
 
@@ -831,6 +814,24 @@ pub(crate) fn cmd_test(root: &Path, flags: &[String]) {
                     process::exit(2);
                 }
             }
+            "--env" => {
+                if let Some(v) = flags.get(i + 1) {
+                    env_override = Some(v.clone());
+                    i += 2;
+                } else {
+                    eprintln!("error: `--env` requires a value");
+                    process::exit(2);
+                }
+            }
+            "--var" => {
+                if let Some(pair) = flags.get(i + 1) {
+                    parse_var_arg(pair, &mut vars);
+                    i += 2;
+                } else {
+                    eprintln!("error: `--var` requires `KEY=VAL`");
+                    process::exit(2);
+                }
+            }
             "--render-only" => {
                 render_only = true;
                 i += 1;
@@ -841,6 +842,25 @@ pub(crate) fn cmd_test(root: &Path, flags: &[String]) {
             }
         }
     }
+
+    let project = match load_project_with_vars(root, env_override.as_deref(), &vars) {
+        Ok(p) => p,
+        Err(errs) => {
+            for e in errs {
+                eprintln!("{e}");
+            }
+            process::exit(1);
+        }
+    };
+    let specs = match load_project_tests(root) {
+        Ok(s) => s,
+        Err(errs) => {
+            for e in errs {
+                eprintln!("test parse error: {e}");
+            }
+            process::exit(1);
+        }
+    };
 
     if !render_only && doris.host.is_none() {
         eprintln!("error: `test` requires `--render-only` or `--doris-host <host>`");
@@ -901,18 +921,9 @@ pub(crate) fn cmd_test(root: &Path, flags: &[String]) {
 }
 
 pub(crate) fn cmd_audit(root: &Path, flags: &[String]) {
-    let project = match load_project(root) {
-        Ok(p) => p,
-        Err(errs) => {
-            for e in errs {
-                eprintln!("{e}");
-            }
-            process::exit(1);
-        }
-    };
-
     let mut model_filter: Option<String> = None;
-    let mut env_name = project.config.default_env.clone();
+    let mut env_override: Option<String> = None;
+    let mut vars: BTreeMap<String, String> = BTreeMap::new();
     let mut state_path: Option<String> = None;
     let mut render_only = false;
     let mut dry_run = false;
@@ -938,10 +949,19 @@ pub(crate) fn cmd_audit(root: &Path, flags: &[String]) {
             }
             "--env" => {
                 if let Some(v) = flags.get(i + 1) {
-                    env_name = v.clone();
+                    env_override = Some(v.clone());
                     i += 2;
                 } else {
                     eprintln!("error: `--env` requires a value");
+                    process::exit(2);
+                }
+            }
+            "--var" => {
+                if let Some(pair) = flags.get(i + 1) {
+                    parse_var_arg(pair, &mut vars);
+                    i += 2;
+                } else {
+                    eprintln!("error: `--var` requires `KEY=VAL`");
                     process::exit(2);
                 }
             }
@@ -972,6 +992,17 @@ pub(crate) fn cmd_audit(root: &Path, flags: &[String]) {
             }
         }
     }
+
+    let project = match load_project_with_vars(root, env_override.as_deref(), &vars) {
+        Ok(p) => p,
+        Err(errs) => {
+            for e in errs {
+                eprintln!("{e}");
+            }
+            process::exit(1);
+        }
+    };
+    let env_name = env_override.unwrap_or_else(|| project.config.default_env.clone());
 
     if !render_only && !dry_run && doris.host.is_none() {
         eprintln!("error: `audit` requires `--render-only`, `--dry-run`, or `--doris-host <host>`");

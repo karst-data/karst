@@ -6,12 +6,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use karst_adapter_doris::{
     detect_doris_drift, detect_doris_drift_from_ddl, stream_load,
-    sync_catalog_from_ddl_dir_with_options, sync_doris_schema, DdlCatalogSyncOptions, DriftStatus,
+    sync_catalog_from_ddl_dirs_with_options, sync_doris_schema, DdlCatalogSyncOptions, DriftStatus,
     StreamLoadConfig, StreamLoadFormat,
 };
 use karst_catalog_gravitino::{GravitinoClient, HttpAuth, JsonValue};
 use karst_core::{
-    build_dry_run_plan, build_dry_run_plan_with_options, load_project, load_project_with_vars,
+    build_dry_run_plan, build_dry_run_plan_with_options, load_project_with_vars,
     render_catalog_toml, ExternalMacroEvaluator, MacroContext, PlanOptions,
 };
 use karst_exec::{
@@ -25,7 +25,7 @@ use crate::common::*;
 
 pub(crate) fn cmd_catalog_sync(flags: &[String]) {
     let mut gravitino_url: Option<String> = None;
-    let mut ddl_dir: Option<String> = None;
+    let mut ddl_dirs: Vec<String> = Vec::new();
     let mut vars: BTreeMap<String, String> = BTreeMap::new();
     let mut metalake: Option<String> = None;
     let mut catalog: Option<String> = None;
@@ -57,7 +57,7 @@ pub(crate) fn cmd_catalog_sync(flags: &[String]) {
                 i += 2;
             }
             "--ddl-dir" => {
-                ddl_dir = Some(next_val());
+                ddl_dirs.push(next_val());
                 i += 2;
             }
             "--var" => {
@@ -108,12 +108,12 @@ pub(crate) fn cmd_catalog_sync(flags: &[String]) {
         }
     }
 
-    if ddl_dir.is_some() && (gravitino_url.is_some() || doris.host.is_some()) {
+    if !ddl_dirs.is_empty() && (gravitino_url.is_some() || doris.host.is_some()) {
         eprintln!("error: `--ddl-dir` cannot be combined with `--gravitino` or `--doris-host`");
         process::exit(2);
     }
 
-    let (snapshot, scope_label) = if let Some(dir) = ddl_dir {
+    let (snapshot, scope_label) = if !ddl_dirs.is_empty() {
         let cat = catalog.as_deref().unwrap_or("internal");
         let opts = DdlCatalogSyncOptions {
             default_metalake: metalake.clone(),
@@ -121,14 +121,15 @@ pub(crate) fn cmd_catalog_sync(flags: &[String]) {
             default_schema: schema.clone(),
             iceberg_catalogs,
         };
-        let snap = sync_catalog_from_ddl_dir_with_options(Path::new(&dir), &vars, &opts)
+        let path_refs: Vec<&Path> = ddl_dirs.iter().map(Path::new).collect();
+        let snap = sync_catalog_from_ddl_dirs_with_options(&path_refs, &vars, &opts)
             .unwrap_or_else(|errs| {
                 for e in errs {
                     eprintln!("ddl catalog-sync error: {e}");
                 }
                 process::exit(1);
             });
-        (snap, dir)
+        (snap, ddl_dirs.join(", "))
     } else if doris.host.is_some() && gravitino_url.is_none() {
         let Some(sch) = schema else {
             eprintln!("error: Doris `catalog-sync` requires `--schema <sch>`");
@@ -561,6 +562,8 @@ pub(crate) fn cmd_exec_step(flags: &[String]) {
     let mut payload_path: Option<String> = None;
     let mut project_path: Option<String> = None;
     let mut state_path: Option<String> = None;
+    let mut env_override: Option<String> = None;
+    let mut vars: BTreeMap<String, String> = BTreeMap::new();
     let mut dry_run = false;
     let mut doris = DorisCliOpts::default();
 
@@ -587,6 +590,24 @@ pub(crate) fn cmd_exec_step(flags: &[String]) {
                     i += 2;
                 } else {
                     eprintln!("error: `--project` requires a value");
+                    process::exit(2);
+                }
+            }
+            "--env" => {
+                if let Some(v) = flags.get(i + 1) {
+                    env_override = Some(v.clone());
+                    i += 2;
+                } else {
+                    eprintln!("error: `--env` requires a value");
+                    process::exit(2);
+                }
+            }
+            "--var" => {
+                if let Some(pair) = flags.get(i + 1) {
+                    parse_var_arg(pair, &mut vars);
+                    i += 2;
+                } else {
+                    eprintln!("error: `--var` requires `KEY=VAL`");
                     process::exit(2);
                 }
             }
@@ -628,9 +649,10 @@ pub(crate) fn cmd_exec_step(flags: &[String]) {
         process::exit(1);
     });
 
+    let effective_env = env_override.unwrap_or_else(|| req.env_name.clone());
     let custom_audits = project_path
         .map(|dir| {
-            load_project(Path::new(&dir))
+            load_project_with_vars(Path::new(&dir), Some(&effective_env), &vars)
                 .unwrap_or_else(|errs| {
                     eprintln!("project load error `{dir}`: {}", errs.join("; "));
                     process::exit(1);

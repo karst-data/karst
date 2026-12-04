@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process;
 
 use karst_catalog_gravitino::JsonValue;
-use karst_core::{build_dry_run_plan, load_project, MacroContext};
+use karst_core::{build_dry_run_plan, load_project_with_vars, MacroContext};
 use karst_dialects::{transpile_sql, SourceDialect};
 use karst_wasm::{build_static_abi_v1_plugin, MacroRequest, WasmPlugin, ABI_VERSION, DEFAULT_FUEL};
 
@@ -145,6 +145,7 @@ pub(crate) fn cmd_plugin(args: &[String]) {
             };
             let mut wasm_path: Option<String> = None;
             let mut env_name: Option<String> = None;
+            let mut vars: BTreeMap<String, String> = BTreeMap::new();
             let mut fuel = DEFAULT_FUEL;
             let mut i = 2usize;
             while i < args.len() {
@@ -156,6 +157,15 @@ pub(crate) fn cmd_plugin(args: &[String]) {
                     "--env" => {
                         env_name = args.get(i + 1).cloned();
                         i += 2;
+                    }
+                    "--var" => {
+                        if let Some(pair) = args.get(i + 1) {
+                            parse_var_arg(pair, &mut vars);
+                            i += 2;
+                        } else {
+                            eprintln!("error: `--var` requires `KEY=VAL`");
+                            process::exit(2);
+                        }
                     }
                     "--fuel" => {
                         if let Some(v) = args.get(i + 1).and_then(|s| s.parse().ok()) {
@@ -173,12 +183,13 @@ pub(crate) fn cmd_plugin(args: &[String]) {
                 eprintln!("error: `plugin lint` requires `--wasm <file.wasm>`");
                 process::exit(2);
             };
-            let project = load_project(Path::new(proj_dir)).unwrap_or_else(|errs| {
-                for e in errs {
-                    eprintln!("{e}");
-                }
-                process::exit(1);
-            });
+            let project = load_project_with_vars(Path::new(proj_dir), env_name.as_deref(), &vars)
+                .unwrap_or_else(|errs| {
+                    for e in errs {
+                        eprintln!("{e}");
+                    }
+                    process::exit(1);
+                });
             let env = env_name.unwrap_or_else(|| project.config.default_env.clone());
             let ctx = MacroContext::default_for_env(&env, "");
             let plan = build_dry_run_plan(&project, &env, &ctx).unwrap_or_else(|errs| {

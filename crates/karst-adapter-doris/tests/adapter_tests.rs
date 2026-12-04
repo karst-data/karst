@@ -790,3 +790,66 @@ CREATE TABLE custom_warehouse.tenant_${TENANT_SLUG}.claims (
     };
     assert_eq!(snap.tables[&custom_key].storage, StorageKind::Iceberg);
 }
+
+#[test]
+fn sync_catalog_from_ddl_dirs_merges_platform_and_tenant_dirs() {
+    use std::collections::BTreeMap;
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use karst_adapter_doris::{sync_catalog_from_ddl_dirs_with_options, DdlCatalogSyncOptions};
+    use karst_semantics::{CanonicalTableRef, StorageKind};
+
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let base = std::env::temp_dir().join(format!(
+        "karst_ddl_dirs_merge_{}_{}",
+        std::process::id(),
+        nonce
+    ));
+    let d1 = base.join("platform");
+    let d2 = base.join("tenant");
+    fs::create_dir_all(&d1).unwrap();
+    fs::create_dir_all(&d2).unwrap();
+
+    fs::write(
+        d1.join("01_codes.sql"),
+        "CREATE TABLE internal.platform.codes (code VARCHAR(16) NOT NULL) DUPLICATE KEY(code) DISTRIBUTED BY HASH(code) BUCKETS 4;\n\
+         CREATE TABLE internal.tenant_${TENANT_SLUG}.shared (id BIGINT NOT NULL) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 4;\n",
+    )
+    .unwrap();
+    fs::write(
+        d2.join("01_override.sql"),
+        "CREATE TABLE internal.tenant_${TENANT_SLUG}.shared (id BIGINT NOT NULL, note STRING NULL) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 8;\n\
+         CREATE TABLE azra_lake.tenant_${TENANT_SLUG}.audit_log (id STRING NOT NULL) PROPERTIES (\"compression_codec\" = \"zstd\");\n",
+    )
+    .unwrap();
+
+    let mut vars = BTreeMap::new();
+    vars.insert("TENANT_SLUG".to_string(), "beta".to_string());
+    let opts = DdlCatalogSyncOptions {
+        default_catalog: Some("internal".to_string()),
+        ..DdlCatalogSyncOptions::default()
+    };
+    let snap = sync_catalog_from_ddl_dirs_with_options(&[d1.as_path(), d2.as_path()], &vars, &opts)
+        .expect("multi-dir merge succeeds");
+    let _ = fs::remove_dir_all(&base);
+
+    assert_eq!(snap.tables.len(), 3);
+    let shared_key = CanonicalTableRef {
+        metalake: None,
+        catalog: Some("internal".to_string()),
+        schema: Some("tenant_beta".to_string()),
+        table: "shared".to_string(),
+    };
+    assert_eq!(snap.tables[&shared_key].columns.len(), 2);
+    let ice_key = CanonicalTableRef {
+        metalake: None,
+        catalog: Some("azra_lake".to_string()),
+        schema: Some("tenant_beta".to_string()),
+        table: "audit_log".to_string(),
+    };
+    assert_eq!(snap.tables[&ice_key].storage, StorageKind::Iceberg);
+}

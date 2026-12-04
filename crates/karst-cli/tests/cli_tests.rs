@@ -3667,3 +3667,158 @@ fn cli_phase5b_multitenant_vars_lifecycle_and_iceberg_detection() {
         Some(true)
     );
 }
+
+#[test]
+fn cli_phase5c_multidir_catalog_sync_var_audit_test_and_lsp_hover() {
+    let tmp = TempDir::new("karst_phase5c");
+    let dir1 = tmp.path().join("platform_ddl");
+    let dir2 = tmp.path().join("tenant_ddl");
+    fs::create_dir_all(&dir1).unwrap();
+    fs::create_dir_all(&dir2).unwrap();
+
+    fs::write(
+        dir1.join("shared.sql"),
+        r#"
+CREATE TABLE internal.platform.lookup_codes (
+  code VARCHAR(32) NOT NULL
+) ENGINE=OLAP
+DUPLICATE KEY(code)
+DISTRIBUTED BY HASH(code) BUCKETS 4;
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir2.join("events.sql"),
+        r#"
+CREATE TABLE azra_lake.tenant_${TENANT_SLUG}.events (
+  id VARCHAR(64) NOT NULL
+) PROPERTIES ("compression_codec" = "zstd");
+"#,
+    )
+    .unwrap();
+
+    // 1. Repeatable `--ddl-dir` merges tables from both directories
+    let cat_out = tmp.path().join("merged_catalog.toml");
+    let sync_out = run_karst(&[
+        "catalog-sync",
+        "--ddl-dir",
+        dir1.to_str().unwrap(),
+        "--ddl-dir",
+        dir2.to_str().unwrap(),
+        "--var",
+        "TENANT_SLUG=acme",
+        "--var",
+        "TENANT_BUCKETS=8",
+        "--out",
+        cat_out.to_str().unwrap(),
+    ]);
+    assert!(
+        sync_out.status.success(),
+        "multi-dir catalog-sync failed: stderr={}",
+        stderr_str(&sync_out)
+    );
+    let cat_toml = fs::read_to_string(&cat_out).unwrap();
+    assert!(cat_toml.contains("internal.platform.lookup_codes"));
+    assert!(cat_toml.contains("azra_lake.tenant_acme.events"));
+    assert!(cat_toml.contains("storage = \"iceberg\""));
+
+    // 2. `karst audit` and `karst test` with `--var TENANT_SLUG=acme`
+    let mt_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/multi_tenant");
+    let audit_out = run_karst(&[
+        "audit",
+        mt_dir.to_str().unwrap(),
+        "--var",
+        "TENANT_SLUG=acme",
+        "--render-only",
+        "--json",
+    ]);
+    assert!(
+        audit_out.status.success(),
+        "audit --var failed: stdout={} stderr={}",
+        stdout_str(&audit_out),
+        stderr_str(&audit_out)
+    );
+    let audit_stdout = stdout_str(&audit_out);
+    assert!(
+        audit_stdout.contains("internal.tenant_acme.silver_patients"),
+        "got {audit_stdout}"
+    );
+
+    let test_out = run_karst(&[
+        "test",
+        mt_dir.to_str().unwrap(),
+        "--var",
+        "TENANT_SLUG=acme",
+        "--render-only",
+    ]);
+    assert!(
+        test_out.status.success(),
+        "test --var failed: stderr={}",
+        stderr_str(&test_out)
+    );
+
+    // 3. `karst lsp` stdio hover on `${TENANT_SLUG}` in `examples/multi_tenant/models/silver_patients.sql`
+    let mt_canon = fs::canonicalize(&mt_dir).unwrap();
+    let root_uri = format!("file://{}", mt_canon.display());
+    let silver_path = mt_canon.join("models/silver_patients.sql");
+    let silver_uri = format!("file://{}", silver_path.display());
+    let silver_src = fs::read_to_string(&silver_path).unwrap();
+    let line_idx = silver_src
+        .lines()
+        .position(|l| l.contains("${TENANT_SLUG}"))
+        .unwrap();
+    let col = silver_src
+        .lines()
+        .nth(line_idx)
+        .unwrap()
+        .find("${TENANT_SLUG}")
+        .unwrap()
+        + 3;
+
+    let payload = format!(
+        "{}{}{}{}{}",
+        frame_lsp(&format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"rootUri":"{root_uri}","capabilities":{{}}}}}}"#
+        )),
+        frame_lsp(&format!(
+            r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"{silver_uri}","languageId":"sql","version":1,"text":{}}}}}}}"#,
+            JsonValue::String(silver_src).to_json_string()
+        )),
+        frame_lsp(&format!(
+            r#"{{"jsonrpc":"2.0","id":2,"method":"textDocument/hover","params":{{"textDocument":{{"uri":"{silver_uri}"}},"position":{{"line":{line_idx},"character":{col}}}}}}}"#
+        )),
+        frame_lsp(r#"{"jsonrpc":"2.0","id":3,"method":"shutdown","params":null}"#),
+        frame_lsp(r#"{"jsonrpc":"2.0","method":"exit","params":null}"#),
+    );
+    let mut child = Command::new(karst_bin())
+        .arg("lsp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn karst lsp");
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(payload.as_bytes())
+        .unwrap();
+    let lsp_out = child.wait_with_output().unwrap();
+    assert!(lsp_out.status.success());
+    let mut reader = std::io::BufReader::new(std::io::Cursor::new(lsp_out.stdout));
+    let mut found_hover = false;
+    while let Some(msg) = read_lsp_message(&mut reader).unwrap() {
+        let json = parse_json(&msg).unwrap();
+        if json.get("id").and_then(JsonValue::as_i64) == Some(2) {
+            let val = json
+                .get("result")
+                .and_then(|r| r.get("contents"))
+                .and_then(|c| c.get("value"))
+                .and_then(JsonValue::as_str)
+                .unwrap_or("");
+            assert!(val.contains("demo"), "expected var hover value, got {val}");
+            found_hover = true;
+        }
+    }
+    assert!(found_hover, "expected id=2 hover response");
+}

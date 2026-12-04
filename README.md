@@ -17,7 +17,7 @@ A pure-Rust (`edition = "2021"`, zero external crates.io dependencies) SQL compi
 | `karst-adapter-doris` | Apache Doris 4.x DDL/DML SQL rendering, `drift` detection against live DDL, and execution helpers |
 | `karst-exec` | `LocalExecutor` step runner, data quality audit execution, and CTE unit test runner |
 | `karst-wasm` | Pure-Rust WASM 1.0 interpreter, ABI v1 host bindings (`WasmPlugin`, `WasmPluginSet`), Tier-1 plan linting (`lint_plan`), and Tier-2 macro evaluation (`eval_macro`) |
-| `karst-lsp` | Pure-Rust Language Server Protocol server over stdio (diagnostics, formatting, hover, go-to-definition, completion, documentSymbol, references, prepareRename, rename, workspaceSymbol, codeAction, semanticTokens, signatureHelp, foldingRange, inlayHint, documentHighlight, selectionRange, codeLens, callHierarchy, documentLink, linkedEditingRange) |
+| `karst-lsp` | Pure-Rust Language Server Protocol server over stdio (diagnostics, formatting, hover for models/`${VAR}`/catalog tables, go-to-definition, completion, documentSymbol, references, prepareRename, rename, workspaceSymbol, codeAction, semanticTokens, signatureHelp, foldingRange, inlayHint, documentHighlight, selectionRange, codeLens, callHierarchy, documentLink, linkedEditingRange) |
 | `karst-cli` | `karst` CLI binary exposing compilation, planning, execution, transpilation, LSP, and plugin subcommands |
 
 ### Temporal Orchestrator (`temporal/go/`)
@@ -70,12 +70,12 @@ cargo run -q -p karst-cli -- history --state karst.db --env prod --limit 20
 cargo run -q -p karst-cli -- rollback --state karst.db --env pr_42 --dry-run
 cargo run -q -p karst-cli -- expire-env --state karst.db --env pr_42
 cargo run -q -p karst-cli -- gc --state karst.db --keep-recent 3 --dry-run
-cargo run -q -p karst-cli -- test examples/lakehouse --render-only
-cargo run -q -p karst-cli -- audit examples/lakehouse [--model <name>] [--state karst.db] <--render-only | --dry-run | --doris-host <h>> [--json]
+cargo run -q -p karst-cli -- test examples/lakehouse [--env <env>] [--var KEY=VAL] --render-only
+cargo run -q -p karst-cli -- audit examples/lakehouse [--model <name>] [--env <env>] [--var KEY=VAL] [--state karst.db] <--render-only | --dry-run | --doris-host <h>> [--json]
 
 # Catalog sync (Gravitino, live Doris, or offline DDL dirs like atlas-doris / proto2type), drift, Stream Load, dialects, Temporal steps, and WASM plugins
 cargo run -q -p karst-cli -- catalog-sync --gravitino <url> --metalake <ml> --catalog <cat> --schema <sch>
-cargo run -q -p karst-cli -- catalog-sync --ddl-dir migrations/ --var TENANT_SLUG=acme --var TENANT_BUCKETS=8 [--iceberg-catalog azra_lake] --out catalog.toml
+cargo run -q -p karst-cli -- catalog-sync [--ddl-dir platform_ddl/]... --ddl-dir migrations/ --var TENANT_SLUG=acme --var TENANT_BUCKETS=8 [--iceberg-catalog azra_lake] --out catalog.toml
 cargo run -q -p karst-cli -- drift examples/lakehouse --model <name> <--live-ddl <sql_file> | --doris-host <h>>
 cargo run -q -p karst-cli -- stream-load data.csv --database <db> --table <tbl> --fe-host <h> [--dry-run]
 cargo run -q -p karst-cli -- fmt examples/lakehouse/models [--check | --write]

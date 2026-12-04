@@ -39,7 +39,9 @@ type TemporalStepRequest struct {
 // to preserve Karst's single-writer-per-environment guarantee.
 // Connection credentials remain strictly on workers rather than workflow history.
 type EnvApplyInput struct {
+	ProjectDir string                `json:"project_dir,omitempty"`
 	Env        string                `json:"env"`
+	Vars       map[string]string     `json:"vars,omitempty"`
 	WorkflowID string                `json:"workflow_id"`
 	StatePath  string                `json:"state_path,omitempty"`
 	DryRun     bool                  `json:"dry_run"`
@@ -84,10 +86,13 @@ func EnvApplyWorkflow(ctx workflow.Context, input EnvApplyInput) error {
 		actCtx := workflow.WithActivityOptions(ctx, actOpts)
 
 		payload := ExecStepInput{
-			StatePath: input.StatePath,
-			DryRun:    input.DryRun,
-			Step:      step,
-			StepIndex: i,
+			ProjectDir: input.ProjectDir,
+			Env:        input.Env,
+			Vars:       input.Vars,
+			StatePath:  input.StatePath,
+			DryRun:     input.DryRun,
+			Step:       step,
+			StepIndex:  i,
 		}
 
 		var result ExecStepResult
