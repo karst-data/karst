@@ -288,6 +288,15 @@ pub fn types_equivalent_for_target(
         if is_iceberg_string_equiv(desired) && is_iceberg_string_equiv(live) {
             return true;
         }
+        if let (
+            DataType::Timestamp { precision: p1, .. },
+            DataType::Timestamp { precision: p2, .. },
+        ) = (desired, live)
+        {
+            if *p1 == *p2 || *p1 == 0 || *p2 == 0 {
+                return true;
+            }
+        }
     }
 
     match (desired, live) {
