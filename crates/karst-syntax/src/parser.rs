@@ -25,6 +25,7 @@ pub struct ParseResult<T> {
 pub fn parse_file(source: &str) -> ParseResult<Vec<FileItem>> {
     let lex = tokenize(source);
     let mut parser = Parser {
+        src: source,
         tokens: lex.tokens,
         pos: 0,
         diagnostics: lex.diagnostics,
@@ -41,6 +42,7 @@ pub fn parse_file(source: &str) -> ParseResult<Vec<FileItem>> {
 pub fn parse_query(source: &str) -> ParseResult<Option<Query>> {
     let lex = tokenize(source);
     let mut parser = Parser {
+        src: source,
         tokens: lex.tokens,
         pos: 0,
         diagnostics: lex.diagnostics,
@@ -58,13 +60,14 @@ pub fn parse_query(source: &str) -> ParseResult<Option<Query>> {
     }
 }
 
-struct Parser {
+struct Parser<'a> {
+    src: &'a str,
     tokens: Vec<Token>,
     pos: usize,
     diagnostics: Vec<Diagnostic>,
 }
 
-impl Parser {
+impl Parser<'_> {
     fn parse_file_items(&mut self) -> Vec<FileItem> {
         let mut items = Vec::new();
         while !self.at_eof() {
@@ -622,6 +625,15 @@ impl Parser {
     fn parse_doris_buckets(&mut self) -> Result<DorisBuckets, ()> {
         if self.eat_keyword(Keyword::Auto) {
             Ok(DorisBuckets::Auto)
+        } else if let TokenKind::Ident(s) = self.peek_kind() {
+            if s.starts_with("${") && s.ends_with('}') {
+                let tpl = s.clone();
+                self.advance();
+                return Ok(DorisBuckets::Template(tpl));
+            }
+            let span = self.current_span();
+            self.error(span, "expected integer bucket count, AUTO, or `${VAR}`");
+            Err(())
         } else {
             let n = self.parse_number_str()?;
             let count = n.parse::<u32>().map_err(|_| {
@@ -717,7 +729,104 @@ impl Parser {
         })
     }
 
+    fn parse_admin_ddl(&mut self, start: Span) -> Statement {
+        while !matches!(self.peek_kind(), TokenKind::Semicolon | TokenKind::Eof) {
+            self.advance();
+        }
+        let end = if self.prev_span().end >= start.start {
+            self.prev_span()
+        } else {
+            start
+        };
+        let sql = self.src[start.start as usize..end.end as usize]
+            .trim()
+            .to_string();
+        Statement::AdminDdl {
+            sql,
+            span: start.merge(end),
+        }
+    }
+
+    fn is_admin_create_target(&self) -> bool {
+        self.at_keyword(Keyword::Index)
+            || (self.at_keyword(Keyword::External)
+                && !matches!(
+                    self.peek_kind_at(1),
+                    Some(TokenKind::Keyword(Keyword::Table))
+                ))
+            || matches!(
+                self.peek_kind(),
+                TokenKind::Ident(s) if matches!(
+                    s.to_ascii_uppercase().as_str(),
+                    "DATABASE"
+                        | "SCHEMA"
+                        | "CATALOG"
+                        | "RESOURCE"
+                        | "WORKLOAD"
+                        | "STORAGE"
+                        | "USER"
+                        | "ROLE"
+                        | "REPOSITORY"
+                        | "POLICY"
+                        | "FUNCTION"
+                )
+            )
+    }
+
+    fn is_alter_table_branch(&self) -> bool {
+        if !matches!(
+            self.peek_kind_at(1),
+            Some(TokenKind::Keyword(Keyword::Table))
+        ) {
+            return false;
+        }
+        let mut idx = 2usize;
+        if !matches!(
+            self.peek_kind_at(idx),
+            Some(TokenKind::Ident(_) | TokenKind::QuotedIdent { .. } | TokenKind::Keyword(_))
+        ) {
+            return false;
+        }
+        idx += 1;
+        while matches!(self.peek_kind_at(idx), Some(TokenKind::Dot)) {
+            idx += 1;
+            if matches!(
+                self.peek_kind_at(idx),
+                Some(TokenKind::Ident(_) | TokenKind::QuotedIdent { .. } | TokenKind::Keyword(_))
+            ) {
+                idx += 1;
+            } else {
+                break;
+            }
+        }
+        match self.peek_kind_at(idx) {
+            Some(TokenKind::Keyword(Keyword::Create)) => {
+                let next_idx = if matches!(
+                    self.peek_kind_at(idx + 1),
+                    Some(TokenKind::Keyword(Keyword::Or))
+                ) && matches!(
+                    self.peek_kind_at(idx + 2),
+                    Some(TokenKind::Keyword(Keyword::Replace))
+                ) {
+                    idx + 3
+                } else {
+                    idx + 1
+                };
+                matches!(
+                    self.peek_kind_at(next_idx),
+                    Some(TokenKind::Keyword(Keyword::Branch | Keyword::Tag))
+                )
+            }
+            Some(TokenKind::Keyword(Keyword::Replace | Keyword::Drop)) => matches!(
+                self.peek_kind_at(idx + 1),
+                Some(TokenKind::Keyword(Keyword::Branch | Keyword::Tag))
+            ),
+            _ => false,
+        }
+    }
+
     fn parse_statement(&mut self) -> Result<Statement, ()> {
+        let start = self.current_span();
         if self.at_keyword(Keyword::Create) {
             return self.parse_create_statement();
         }
@@ -730,9 +839,23 @@ impl Parser {
             )));
         }
         if self.at_keyword(Keyword::Alter) {
-            return Ok(Statement::AlterTableBranch(Box::new(
-                self.parse_alter_table_branch()?,
-            )));
+            if self.is_alter_table_branch() {
+                return Ok(Statement::AlterTableBranch(Box::new(
+                    self.parse_alter_table_branch()?,
+                )));
+            }
+            return Ok(self.parse_admin_ddl(start));
+        }
+        if self.at_keyword(Keyword::Drop)
+            || matches!(
+                self.peek_kind(),
+                TokenKind::Ident(s) if matches!(
+                    s.to_ascii_uppercase().as_str(),
+                    "GRANT" | "REVOKE" | "SET" | "USE" | "SWITCH" | "SHOW" | "KILL" | "TRUNCATE" | "ADMIN" | "UPDATE" | "DELETE" | "MERGE"
+                )
+            )
+        {
+            return Ok(self.parse_admin_ddl(start));
         }
         let query = self.parse_query()?;
         Ok(Statement::Query(Box::new(query)))
@@ -759,6 +882,10 @@ impl Parser {
             return Ok(Statement::CreateView(Box::new(
                 self.parse_create_view(start, or_replace)?,
             )));
+        }
+
+        if !or_replace && self.is_admin_create_target() {
+            return Ok(self.parse_admin_ddl(start));
         }
 
         Ok(Statement::CreateTable(Box::new(
@@ -1197,6 +1324,16 @@ impl Parser {
                     }
                     depth -= 1;
                     type_parts.push(")".to_string());
+                    self.advance();
+                }
+                TokenKind::Lt => {
+                    depth += 1;
+                    type_parts.push("<".to_string());
+                    self.advance();
+                }
+                TokenKind::Gt => {
+                    depth = depth.saturating_sub(1);
+                    type_parts.push(">".to_string());
                     self.advance();
                 }
                 _ => {
@@ -1738,6 +1875,25 @@ impl Parser {
                     continue;
                 }
                 if negated {
+                    let neg_op = if self.eat_keyword(Keyword::Like) {
+                        Some(BinaryOperator::NotLike)
+                    } else if self.eat_keyword(Keyword::Ilike) {
+                        Some(BinaryOperator::NotIlike)
+                    } else if self.eat_keyword(Keyword::Regexp) || self.eat_keyword(Keyword::Rlike)
+                    {
+                        Some(BinaryOperator::NotRegexp)
+                    } else {
+                        None
+                    };
+                    if let Some(op) = neg_op {
+                        let rhs = self.parse_expr_bp(16)?;
+                        lhs = Expr::BinaryOp {
+                            left: Box::new(lhs),
+                            op,
+                            right: Box::new(rhs),
+                        };
+                        continue;
+                    }
                     self.pos = save;
                 }
             }
@@ -2582,6 +2738,7 @@ impl Parser {
 fn parse_hint_body(raw: &str) -> Vec<Hint> {
     let lex = tokenize(raw);
     let mut parser = Parser {
+        src: raw,
         tokens: lex.tokens,
         pos: 0,
         diagnostics: Vec::new(),
@@ -2663,10 +2820,13 @@ fn format_type_tokens(parts: &[String]) -> String {
             && p != ")"
             && p != "["
             && p != "]"
+            && p != "<"
+            && p != ">"
             && p != ","
             && p != "."
             && !parts[i - 1].ends_with('(')
             && !parts[i - 1].ends_with('[')
+            && !parts[i - 1].ends_with('<')
             && !parts[i - 1].ends_with('.')
         {
             out.push(' ');

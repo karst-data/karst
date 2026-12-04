@@ -3,7 +3,7 @@ use karst_syntax::ast::{
     HotTierSpec, HybridWriteMode, ModelKind, SetExpr, Statement, StorageSpec, TableFactor,
     TimeTravel,
 };
-use karst_syntax::{format_sql, normalize_sql, parse_file, parse_query};
+use karst_syntax::{format_sql, interpolate_template_vars, normalize_sql, parse_file, parse_query};
 
 #[test]
 fn parses_and_preserves_doris_hints() {
@@ -427,4 +427,200 @@ fn formatter_is_idempotent_across_example_models_and_complex_sql() {
             "formatter not idempotent on corpus[{idx}]"
         );
     }
+}
+
+#[test]
+fn parses_and_interpolates_multi_tenant_template_ddl_and_ann_index() {
+    use std::collections::BTreeMap;
+
+    let ddl = r#"
+CREATE TABLE IF NOT EXISTS internal.tenant_${TENANT_SLUG}.part2_consents (
+  `id` VARCHAR(64) NOT NULL,
+  `embedding` ARRAY<FLOAT> NOT NULL,
+  `updated_at` DATETIMEV2(3) NOT NULL,
+  INDEX idx_vec (`embedding`) USING ANN PROPERTIES ("index_type" = "hnsw", "metric_type" = "cosine", "dim" = "1536")
+) ENGINE=OLAP
+UNIQUE KEY(`id`)
+DISTRIBUTED BY HASH(`id`) BUCKETS ${TENANT_BUCKETS}
+PROPERTIES (
+  "function_column.sequence_col" = "updated_at",
+  "replication_num" = "3"
+);
+"#;
+
+    let parsed = parse_file(ddl);
+    assert!(
+        parsed.diagnostics.is_empty(),
+        "unexpected template DDL diagnostics: {:?}",
+        parsed.diagnostics
+    );
+    assert_eq!(parsed.value.len(), 1);
+    let FileItem::Statement(Statement::CreateTable(ct)) = &parsed.value[0] else {
+        panic!("expected CreateTableStmt");
+    };
+    assert_eq!(
+        ct.name.display_name(),
+        "internal.tenant_${TENANT_SLUG}.part2_consents"
+    );
+    let Some(StorageSpec::Doris(doris)) = &ct.storage else {
+        panic!("expected DorisStorageSpec");
+    };
+    let Some(DorisDistribution::Hash { columns, buckets }) = &doris.distributed_by else {
+        panic!("expected HASH distribution, got {:?}", doris.distributed_by);
+    };
+    assert_eq!(columns.len(), 1);
+    assert_eq!(columns[0].value, "id");
+    assert_eq!(
+        *buckets,
+        DorisBuckets::Template("${TENANT_BUCKETS}".to_string())
+    );
+    assert_eq!(doris.indexes.len(), 1);
+    assert_eq!(doris.indexes[0].using.as_deref(), Some("ANN"));
+    assert_eq!(doris.indexes[0].properties.len(), 3);
+
+    let formatted = format_sql(ddl);
+    assert!(formatted.diagnostics.is_empty());
+    let reparsed = parse_file(&formatted.value);
+    assert!(
+        reparsed.diagnostics.is_empty(),
+        "formatted template DDL failed reparse: {:?}\n{}",
+        reparsed.diagnostics,
+        formatted.value
+    );
+
+    let mut vars = BTreeMap::new();
+    vars.insert("TENANT_SLUG".to_string(), "acme".to_string());
+    vars.insert("TENANT_BUCKETS".to_string(), "16".to_string());
+    let interpolated = interpolate_template_vars(
+        "SELECT * FROM internal.tenant_${TENANT_SLUG}.tbl_${OTHER} /* BUCKETS ${TENANT_BUCKETS} */",
+        &vars,
+    );
+    assert_eq!(
+        interpolated,
+        "SELECT * FROM internal.tenant_acme.tbl_${OTHER} /* BUCKETS 16 */"
+    );
+}
+
+#[test]
+fn parses_doris_4x_cluster_admin_ddl_and_user_host_specs() {
+    let sql = r#"
+CREATE WORKLOAD GROUP IF NOT EXISTS interactive
+PROPERTIES ("max_cpu_percent" = "70", "max_memory_percent" = "70%");
+
+ALTER WORKLOAD GROUP interactive
+PROPERTIES ("max_cpu_percent" = "60");
+
+CREATE RESOURCE IF NOT EXISTS terminology_stage
+PROPERTIES ("type" = "s3", "AWS_ENDPOINT" = "https://storage.googleapis.com");
+
+CREATE CATALOG IF NOT EXISTS azra_lake PROPERTIES ("type" = "iceberg");
+
+CREATE DATABASE IF NOT EXISTS azra_lake.terminology;
+
+CREATE USER IF NOT EXISTS 'atc_ingest'@'%' IDENTIFIED BY '${ATC_PW}';
+
+GRANT SELECT_PRIV, LOAD_PRIV ON azra_lake.terminology.atc_codes TO 'atc_ingest'@'%';
+
+SET PROPERTY FOR 'atc_ingest' 'default_workload_group' = 'terminology_ingest';
+
+REVOKE USAGE_PRIV ON WORKLOAD GROUP 'legacy_wg' FROM 'atc_ingest'@'%';
+
+DROP WORKLOAD GROUP IF EXISTS legacy_wg;
+
+ALTER TABLE internal.bronze.orders ADD COLUMN note STRING NULL;
+"#;
+
+    let parsed = parse_file(sql);
+    assert!(
+        parsed.diagnostics.is_empty(),
+        "unexpected admin DDL diagnostics: {:?}",
+        parsed.diagnostics
+    );
+    assert_eq!(parsed.value.len(), 11);
+    assert!(parsed
+        .value
+        .iter()
+        .all(|item| matches!(item, FileItem::Statement(Statement::AdminDdl { .. }))));
+
+    let fmt1 = format_sql(sql);
+    assert!(fmt1.diagnostics.is_empty());
+    let fmt2 = format_sql(&fmt1.value);
+    assert!(fmt2.diagnostics.is_empty());
+    assert_eq!(fmt1.value, fmt2.value);
+}
+
+#[test]
+fn parses_not_like_external_catalog_and_update_from_dml() {
+    let sql = r#"
+CREATE EXTERNAL CATALOG IF NOT EXISTS azra_lake PROPERTIES ("type" = "iceberg");
+
+CREATE EXTERNAL CATALOG IF NOT EXISTS clinical_oltp PROPERTIES ("type" = "jdbc");
+
+UPDATE internal.terminology.snomed_concept_rollup r
+SET active = FALSE
+FROM azra_lake.terminology.active_release ar
+WHERE ar.code_system = 'SNOMED' AND r.code NOT LIKE 'C97%';
+
+DELETE FROM internal.terminology.icd10_concept_rollup
+WHERE description NOT ILIKE '%neoplasm%' AND code NOT REGEXP '^Z[0-9]+';
+
+SELECT
+  (code LIKE 'C%' AND code NOT LIKE 'C97%') AS is_malignant,
+  description NOT ILIKE '%excluded%' AS keep_row
+FROM internal.terminology.icd10_codes;
+"#;
+
+    let parsed = parse_file(sql);
+    assert!(
+        parsed.diagnostics.is_empty(),
+        "unexpected Phase 5E parser diagnostics: {:?}",
+        parsed.diagnostics
+    );
+    assert_eq!(parsed.value.len(), 5);
+    assert!(matches!(
+        parsed.value[0],
+        FileItem::Statement(Statement::AdminDdl { .. })
+    ));
+    assert!(matches!(
+        parsed.value[1],
+        FileItem::Statement(Statement::AdminDdl { .. })
+    ));
+    assert!(matches!(
+        parsed.value[2],
+        FileItem::Statement(Statement::AdminDdl { .. })
+    ));
+    assert!(matches!(
+        parsed.value[3],
+        FileItem::Statement(Statement::AdminDdl { .. })
+    ));
+    assert!(matches!(
+        parsed.value[4],
+        FileItem::Statement(Statement::Query(_))
+    ));
+
+    let fmt1 = format_sql(sql);
+    assert!(fmt1.diagnostics.is_empty());
+    assert!(fmt1.value.contains("NOT LIKE"));
+    assert!(fmt1.value.contains("NOT ILIKE"));
+    let fmt2 = format_sql(&fmt1.value);
+    assert!(fmt2.diagnostics.is_empty());
+    assert_eq!(fmt1.value, fmt2.value);
+}
+
+#[test]
+fn parses_generic_array_and_map_column_types_without_spaces() {
+    let sql = "CREATE TABLE t (embedding ARRAY<FLOAT> NOT NULL, tags ARRAY<VARCHAR(32)> NULL, attrs MAP<STRING, INT> NULL);";
+    let parsed = parse_file(sql);
+    assert!(
+        parsed.diagnostics.is_empty(),
+        "unexpected generic column type diagnostics: {:?}",
+        parsed.diagnostics
+    );
+    let FileItem::Statement(Statement::CreateTable(ct)) = &parsed.value[0] else {
+        panic!("expected CREATE TABLE");
+    };
+    assert_eq!(ct.columns.len(), 3);
+    assert_eq!(ct.columns[0].data_type, "ARRAY<FLOAT>");
+    assert_eq!(ct.columns[1].data_type, "ARRAY<VARCHAR(32)>");
+    assert_eq!(ct.columns[2].data_type, "MAP<STRING, INT>");
 }

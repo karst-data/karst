@@ -83,6 +83,7 @@ pub enum StorageKind {
     Iceberg,
     Hive,
     Paimon,
+    Jdbc,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -1,12 +1,12 @@
 //! Project loader walking `karst.toml`, `macros/`, `models/`, and `audits/`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use karst_semantics::{CanonicalTableRef, CatalogSnapshot};
 use karst_syntax::ast::{AuditDef, FileItem, ModelDef};
-use karst_syntax::{parse_file, Severity};
+use karst_syntax::{interpolate_template_vars, parse_file, Severity};
 
 use crate::catalog_file::parse_catalog_toml;
 use crate::config::{parse_karst_toml, ProjectConfig};
@@ -28,14 +28,25 @@ pub struct LoadedProject {
     pub macros: MacroRegistry,
     pub models: Vec<LoadedModel>,
     pub audits: Vec<AuditDef>,
+    pub effective_vars: BTreeMap<String, String>,
 }
 
-/// Load a `karst` project directory into parsed models, macros, and audits.
+/// Load a `karst` project directory using default environment variables from `karst.toml`.
 pub fn load_project(root: &Path) -> Result<LoadedProject, Vec<String>> {
+    load_project_with_vars(root, None, &BTreeMap::new())
+}
+
+/// Load a `karst` project directory, merging `[vars]`, `[environments.<env>.vars]`, and CLI
+/// `--var` overrides across config defaults, `catalog.toml`, macros, models, and audits.
+pub fn load_project_with_vars(
+    root: &Path,
+    env_override: Option<&str>,
+    cli_vars: &BTreeMap<String, String>,
+) -> Result<LoadedProject, Vec<String>> {
     let mut errors = Vec::new();
 
     let toml_path = root.join("karst.toml");
-    let config = if toml_path.exists() {
+    let mut config = if toml_path.exists() {
         match fs::read_to_string(&toml_path) {
             Ok(raw) => match parse_karst_toml(&raw) {
                 Ok(c) => c,
@@ -53,16 +64,36 @@ pub fn load_project(root: &Path) -> Result<LoadedProject, Vec<String>> {
         ProjectConfig::default()
     };
 
+    let env_name = env_override.unwrap_or(&config.default_env).to_string();
+    let effective_vars = config.effective_vars(&env_name, cli_vars);
+    if !effective_vars.is_empty() {
+        config.default_metalake = config
+            .default_metalake
+            .as_deref()
+            .map(|s| interpolate_template_vars(s, &effective_vars));
+        config.default_catalog = config
+            .default_catalog
+            .as_deref()
+            .map(|s| interpolate_template_vars(s, &effective_vars));
+        config.default_schema = config
+            .default_schema
+            .as_deref()
+            .map(|s| interpolate_template_vars(s, &effective_vars));
+    }
+
     let catalog_path = root.join("catalog.toml");
     let catalog = if catalog_path.exists() {
         match fs::read_to_string(&catalog_path) {
-            Ok(raw) => match parse_catalog_toml(&raw) {
-                Ok(c) => c,
-                Err(err) => {
-                    errors.push(err);
-                    CatalogSnapshot::default()
+            Ok(raw) => {
+                let interpolated = interpolate_template_vars(&raw, &effective_vars);
+                match parse_catalog_toml(&interpolated) {
+                    Ok(c) => c,
+                    Err(err) => {
+                        errors.push(err);
+                        CatalogSnapshot::default()
+                    }
                 }
-            },
+            }
             Err(err) => {
                 errors.push(format!(
                     "failed to read `{}`: {err}",
@@ -93,9 +124,10 @@ pub fn load_project(root: &Path) -> Result<LoadedProject, Vec<String>> {
             errors.push(format!("failed to read `{}`", path.display()));
             continue;
         };
+        let rendered = interpolate_template_vars(&source, &effective_vars);
         ingest_file_source(
             &path,
-            &source,
+            &rendered,
             &config,
             &mut macros,
             &mut models,
@@ -113,6 +145,7 @@ pub fn load_project(root: &Path) -> Result<LoadedProject, Vec<String>> {
             macros,
             models,
             audits,
+            effective_vars,
         })
     } else {
         Err(errors)
@@ -132,9 +165,10 @@ pub fn inject_virtual_model(
         .map(|m| m.canonical_name.clone())
         .collect();
     let mut errors = Vec::new();
+    let rendered = interpolate_template_vars(sql, &project.effective_vars);
     ingest_file_source(
         Path::new(virtual_path),
-        sql,
+        &rendered,
         &project.config,
         &mut project.macros,
         &mut project.models,

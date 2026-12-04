@@ -24,4 +24,5 @@ Workflow histories carry zero database credentials. State stores can be local SQ
    ```sh
    karst export-steps examples/lakehouse --env prod --workflow-id env-apply-prod > steps.json
    ```
+   For multi-tenant templated projects (`examples/multi_tenant`), populate `Vars` (and optionally `ProjectDir`) on `EnvApplyInput`, `ExportStepsInput`, or `ExecStepInput` to forward sorted `--var KEY=VAL` overrides cleanly to every `export-steps` and `exec-step` invocation.
 2. Start a worker (`KARST_BIN` overrides the `karst` executable path on `$PATH`), ensuring callers start workflows with ID `env-apply-<env>` for single-writer serialization per environment.

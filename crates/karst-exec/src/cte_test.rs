@@ -12,7 +12,7 @@ use karst_syntax::ast::{
     SetOperator, Statement, TableFactor, TableRef,
 };
 use karst_syntax::token::TriviaStore;
-use karst_syntax::{format_file, parse_query, Span};
+use karst_syntax::{format_file, interpolate_template_vars, parse_query, Span};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MockInputColumn {
@@ -55,8 +55,16 @@ pub struct TestOutcome {
     pub diff_message: Option<String>,
 }
 
-/// Load all `.toml` test specs from `<root>/tests`.
+/// Load all `.toml` test specs from `<root>/tests`, without template variable substitution.
 pub fn load_project_tests(root: &Path) -> Result<Vec<ModelTestSpec>, Vec<String>> {
+    load_project_tests_with_vars(root, &BTreeMap::new())
+}
+
+/// Load all `.toml` test specs from `<root>/tests`, interpolating `${VAR}` placeholders with `vars`.
+pub fn load_project_tests_with_vars(
+    root: &Path,
+    vars: &BTreeMap<String, String>,
+) -> Result<Vec<ModelTestSpec>, Vec<String>> {
     let tests_dir = root.join("tests");
     if !tests_dir.exists() {
         return Ok(Vec::new());
@@ -72,7 +80,8 @@ pub fn load_project_tests(root: &Path) -> Result<Vec<ModelTestSpec>, Vec<String>
             errors.push(format!("failed to read `{}`", path.display()));
             continue;
         };
-        match parse_test_toml(&raw) {
+        let rendered = interpolate_template_vars(&raw, vars);
+        match parse_test_toml(&rendered) {
             Ok(mut parsed) => specs.append(&mut parsed),
             Err(e) => errors.push(format!("{}: {e}", path.display())),
         }

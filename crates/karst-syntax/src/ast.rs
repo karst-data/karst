@@ -143,10 +143,11 @@ pub enum DorisDistribution {
     },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DorisBuckets {
     Count(u32),
     Auto,
+    Template(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -213,6 +214,7 @@ pub enum Statement {
     RefreshMaterializedView(Box<RefreshMvStmt>),
     Insert(Box<InsertStmt>),
     AlterTableBranch(Box<AlterTableBranchStmt>),
+    AdminDdl { sql: String, span: Span },
     Error(Span),
 }
 
@@ -455,8 +457,11 @@ pub enum BinaryOperator {
     And,
     Or,
     Like,
+    NotLike,
     Ilike,
+    NotIlike,
     Regexp,
+    NotRegexp,
     MatchAny,
     MatchAll,
     MatchPhrase,

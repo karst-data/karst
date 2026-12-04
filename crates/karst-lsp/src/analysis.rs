@@ -9,14 +9,16 @@ use karst_core::{
     build_dag, build_project_lineage, expand_query, load_project, validate_project, LoadedModel,
     LoadedProject, MacroContext, ProjectLineage,
 };
-use karst_semantics::{extract_file_dependencies, CanonicalTableRef};
+use karst_semantics::{extract_file_dependencies, CanonicalTableRef, StorageKind};
 use karst_syntax::ast::{
     Expr, FileItem, MacroDef, ModelDef, ModelKind, Query, SelectItem, SetExpr, Statement,
     TableFactor,
 };
 use karst_syntax::lexer::tokenize;
 use karst_syntax::token::{Keyword, TokenKind, TriviaKind, TriviaStore};
-use karst_syntax::{format_file, format_sql, parse_file, Severity, Span};
+use karst_syntax::{
+    format_file, format_sql, interpolate_template_vars, parse_file, Severity, Span,
+};
 
 use crate::protocol::{
     full_document_range, json_arr, json_bool, json_int, json_obj, json_str, lsp_pos_to_offset,
@@ -100,7 +102,8 @@ pub fn load_project_with_overrides(
             continue;
         };
         let canon_doc = fs::canonicalize(&doc_path).unwrap_or_else(|_| doc_path.clone());
-        let parsed = parse_file(src);
+        let rendered = interpolate_template_vars(src, &project.effective_vars);
+        let parsed = parse_file(&rendered);
         for item in parsed.value {
             if let FileItem::Model(m) = item {
                 let Some(cn) = CanonicalTableRef::resolve(
@@ -116,13 +119,13 @@ pub fn load_project_with_overrides(
                     lm_canon == canon_doc || lm.canonical_name == cn
                 }) {
                     existing.def = *m;
-                    existing.source = src.clone();
+                    existing.source = rendered.clone();
                 } else {
                     project.models.push(LoadedModel {
                         path: doc_path.clone(),
                         canonical_name: cn,
                         def: *m,
-                        source: src.clone(),
+                        source: rendered.clone(),
                     });
                 }
             }
@@ -235,6 +238,37 @@ pub fn hover_at(
     workspace_root: Option<&Path>,
     open_docs: &BTreeMap<String, String>,
 ) -> Option<JsonValue> {
+    if let Some(var_name) = extract_template_var_at(source, line, character) {
+        if let Some(root) = resolve_project_root(uri, workspace_root) {
+            if let Some(project) = load_project_with_overrides(&root, open_docs) {
+                let default_env = &project.config.default_env;
+                let cur_val = project.effective_vars.get(&var_name);
+                let env_overrides: Vec<(&String, &String)> = project
+                    .config
+                    .environments
+                    .iter()
+                    .filter_map(|(env, cfg)| cfg.vars.get(&var_name).map(|v| (env, v)))
+                    .collect();
+                if cur_val.is_some() || !env_overrides.is_empty() {
+                    let mut md = if let Some(val) = cur_val {
+                        format!(
+                            "**Template Variable** `\x24{{{var_name}}}` = `{val}` (env=`{default_env}`)"
+                        )
+                    } else {
+                        format!("**Template Variable** `\x24{{{var_name}}}`")
+                    };
+                    if !env_overrides.is_empty() {
+                        md.push_str("\n\nEnvironment overrides:");
+                        for (env, val) in env_overrides {
+                            md.push_str(&format!("\n- `{env}`: `{val}`"));
+                        }
+                    }
+                    return Some(hover_markdown(&md));
+                }
+            }
+        }
+    }
+
     let word = extract_word_at(source, line, character);
     if word.is_empty() {
         return None;
@@ -278,6 +312,32 @@ pub fn hover_at(
                         .map_or_else(|| "UNKNOWN".to_string(), |d| d.display_sql());
                     md.push_str(&format!("\n- `{}`: `{ty}`", col.name));
                 }
+            }
+        }
+        return Some(hover_markdown(&md));
+    }
+
+    if let Some(meta) = match_catalog_table(&project, &word) {
+        let storage_label = match meta.storage {
+            StorageKind::DorisInternal => "doris_internal",
+            StorageKind::Iceberg => "iceberg",
+            StorageKind::Hive => "hive",
+            StorageKind::Paimon => "paimon",
+            StorageKind::Jdbc => "jdbc",
+        };
+        let mut md = format!(
+            "**Catalog Table** `{}` (`{storage_label}`)",
+            meta.table.display_fqn()
+        );
+        if !meta.columns.is_empty() {
+            md.push_str("\n\nColumns:");
+            for col in &meta.columns {
+                let null_str = if col.nullable { "NULL" } else { "NOT NULL" };
+                md.push_str(&format!(
+                    "\n- `{}`: `{} {null_str}`",
+                    col.name,
+                    col.data_type.display_sql()
+                ));
             }
         }
         return Some(hover_markdown(&md));
@@ -798,6 +858,36 @@ pub fn complete_at(
 
     let project = resolve_project_root(uri, workspace_root)
         .and_then(|root| load_project_with_overrides(&root, open_docs));
+
+    if let Some(dollar_idx) = prefix.rfind("${") {
+        let typed_after = &prefix[dollar_idx + 2..];
+        if !typed_after.contains('}') {
+            let var_prefix = typed_after.to_ascii_lowercase();
+            if let Some(ref proj) = project {
+                for (k, v) in &proj.effective_vars {
+                    if k.to_ascii_lowercase().starts_with(&var_prefix) {
+                        let label = format!("${{{k}}}");
+                        if seen.insert(label.clone()) {
+                            let detail = format!("karst.toml var = {v}");
+                            items.push(completion_item(&label, 6, Some(&detail), None));
+                        }
+                    }
+                }
+            }
+            return items;
+        }
+    } else if prefix == "$" {
+        if let Some(ref proj) = project {
+            for (k, v) in &proj.effective_vars {
+                let label = format!("${{{k}}}");
+                if seen.insert(label.clone()) {
+                    let detail = format!("karst.toml var = {v}");
+                    items.push(completion_item(&label, 6, Some(&detail), None));
+                }
+            }
+        }
+        return items;
+    }
 
     if prefix.starts_with('@') {
         for (name, sig, desc) in BUILTIN_MACROS {
@@ -3243,18 +3333,84 @@ fn search_macro_in_dir(dir: &Path, macro_name: &str) -> Option<JsonValue> {
 
 fn match_project_model<'a>(project: &'a LoadedProject, token: &str) -> Option<&'a LoadedModel> {
     let needle = token.to_ascii_lowercase();
+    let expanded_needle =
+        interpolate_template_vars(token, &project.effective_vars).to_ascii_lowercase();
     for m in &project.models {
         let fqn = m.canonical_name.display_fqn().to_ascii_lowercase();
         let declared = m.def.header.name.display_name().to_ascii_lowercase();
-        if fqn == needle || declared == needle || fqn.ends_with(&format!(".{needle}")) {
+        if fqn == needle
+            || declared == needle
+            || fqn.ends_with(&format!(".{needle}"))
+            || fqn == expanded_needle
+            || declared == expanded_needle
+            || fqn.ends_with(&format!(".{expanded_needle}"))
+        {
             return Some(m);
         }
     }
     None
 }
 
+fn match_catalog_table<'a>(
+    project: &'a LoadedProject,
+    token: &str,
+) -> Option<&'a karst_semantics::TableMeta> {
+    let needle = interpolate_template_vars(token, &project.effective_vars).to_ascii_lowercase();
+    for (tbl_ref, meta) in &project.catalog.tables {
+        let fqn = tbl_ref.display_fqn().to_ascii_lowercase();
+        if fqn == needle || fqn.ends_with(&format!(".{needle}")) {
+            return Some(meta);
+        }
+    }
+    None
+}
+
+fn extract_template_var_at(source: &str, line: u32, character: u32) -> Option<String> {
+    let bytes = source.as_bytes();
+    if bytes.is_empty() {
+        return None;
+    }
+    let pos = lsp_pos_to_offset(source, line, character).min(bytes.len());
+    let mut dollar_idx = pos;
+    while dollar_idx > 0 {
+        let prev = bytes[dollar_idx - 1];
+        if prev.is_ascii_whitespace() || prev == b'}' {
+            break;
+        }
+        if prev == b'$' && bytes.get(dollar_idx) == Some(&b'{') {
+            dollar_idx -= 1;
+            let key_start = dollar_idx + 2;
+            let mut close_idx = key_start;
+            while close_idx < bytes.len() {
+                let c = bytes[close_idx];
+                if c == b'}' {
+                    if close_idx > key_start && pos <= close_idx {
+                        let key = &source[key_start..close_idx];
+                        let mut chars = key.bytes();
+                        if chars
+                            .next()
+                            .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+                            && chars.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                        {
+                            return Some(key.to_string());
+                        }
+                    }
+                    return None;
+                }
+                if !(c.is_ascii_alphanumeric() || c == b'_') {
+                    return None;
+                }
+                close_idx += 1;
+            }
+            return None;
+        }
+        dollar_idx -= 1;
+    }
+    None
+}
+
 fn is_token_char(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_' || b == b'.'
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'.' || b == b'$' || b == b'{' || b == b'}'
 }
 
 fn extract_word_at(source: &str, line: u32, character: u32) -> String {

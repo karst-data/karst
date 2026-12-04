@@ -215,6 +215,7 @@ fn detects_dependency_cycles() {
         macros: MacroRegistry::default(),
         models: vec![a, b],
         audits: Vec::new(),
+        effective_vars: BTreeMap::new(),
     };
     let err = build_dag(&project).unwrap_err();
     assert!(err[0].contains("cycle"));
@@ -288,6 +289,7 @@ SELECT ts FROM raw.t;
         macros: MacroRegistry::default(),
         models: vec![unsafe_iceberg],
         audits: Vec::new(),
+        effective_vars: BTreeMap::new(),
     };
     assert!(!validate_project(&p_bad).is_empty());
 
@@ -298,6 +300,7 @@ SELECT ts FROM raw.t;
         macros: MacroRegistry::default(),
         models: vec![safe_iceberg, safe_hybrid],
         audits: Vec::new(),
+        effective_vars: BTreeMap::new(),
     };
     assert!(validate_project(&p_good).is_empty());
 
@@ -308,6 +311,7 @@ SELECT ts FROM raw.t;
         macros: MacroRegistry::default(),
         models: vec![bad_retention_hybrid],
         audits: Vec::new(),
+        effective_vars: BTreeMap::new(),
     };
     assert!(!validate_project(&p_ret).is_empty());
 }
@@ -352,6 +356,7 @@ SELECT 1 AS user_id;
         macros: MacroRegistry::default(),
         models: vec![m1, m2],
         audits: Vec::new(),
+        effective_vars: BTreeMap::new(),
     };
     let errs = validate_project(&project);
     assert_eq!(errs.len(), 1);
@@ -381,6 +386,7 @@ SELECT dt, user_id, SUM(cnt) AS cnt FROM raw.events GROUP BY dt, user_id;
         macros: MacroRegistry::default(),
         models: vec![agg],
         audits: Vec::new(),
+        effective_vars: BTreeMap::new(),
     };
     let plan =
         build_dry_run_plan(&project, "dev", &MacroContext::default_for_env("dev", "")).unwrap();
@@ -457,6 +463,7 @@ fn select_star_expands_from_upstream_model_schema() {
         macros: MacroRegistry::default(),
         models: vec![up, down],
         audits: Vec::new(),
+        effective_vars: BTreeMap::new(),
     };
 
     let plan =
@@ -493,6 +500,7 @@ SELECT CAST(1 AS LARGEINT) AS big_id, BITMAP_UNION(b) AS bm FROM raw.t;
         macros: MacroRegistry::default(),
         models: vec![bad],
         audits: Vec::new(),
+        effective_vars: BTreeMap::new(),
     };
     let errs =
         build_dry_run_plan(&project, "dev", &MacroContext::default_for_env("dev", "")).unwrap_err();
@@ -559,6 +567,7 @@ FROM raw.customers;
         macros: MacroRegistry::default(),
         models: vec![scd],
         audits: Vec::new(),
+        effective_vars: BTreeMap::new(),
     };
 
     let ctx = MacroContext::default_for_env("prod", "");
@@ -716,6 +725,7 @@ MODEL (
         macros: MacroRegistry::default(),
         models: vec![model],
         audits: Vec::new(),
+        effective_vars: BTreeMap::new(),
     };
 
     let ctx = MacroContext::default_for_env("dev", "");
@@ -849,6 +859,7 @@ SELECT * FROM lakehouse.raw.tiers;
         macros: MacroRegistry::default(),
         models: vec![seed_model, downstream],
         audits: Vec::new(),
+        effective_vars: BTreeMap::new(),
     };
 
     let ctx = MacroContext::default_for_env("prod", "");
@@ -901,6 +912,7 @@ SELECT CAST(1 AS BIGINT) AS id;
         macros: MacroRegistry::default(),
         models: vec![model],
         audits: Vec::new(),
+        effective_vars: BTreeMap::new(),
     };
 
     let mut opts = PlanOptions::default();
@@ -1122,4 +1134,503 @@ fn downstream_column_lineage_traces_impact_from_bronze_to_gold_mv() {
         }),
         "missing gold MV hop in {hops:?}"
     );
+}
+
+#[test]
+fn project_vars_precedence_and_tenant_fingerprint_isolation() {
+    use karst_core::load_project_with_vars;
+
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/multi_tenant");
+
+    // 1. Default (`dev`): TENANT_SLUG=demo, TENANT_BUCKETS=8
+    let p_dev = load_project(&root).expect("dev multi_tenant loads");
+    let ctx_dev = MacroContext::default_for_env("dev", "");
+    let plan_dev = build_dry_run_plan(&p_dev, "dev", &ctx_dev).expect("dev plan succeeds");
+    assert!(plan_dev
+        .models
+        .iter()
+        .any(|m| m.name == "internal.tenant_demo.silver_patients"));
+    let sql_dev = render_plan_sql(&p_dev, &plan_dev, "2026-12-01 00:00:00");
+    assert!(sql_dev
+        .iter()
+        .any(|s| s.sql.contains("tenant_demo") && s.sql.contains("BUCKETS 8")));
+
+    // 2. Prod environment override (`[environments.prod.vars]`): TENANT_SLUG=demo, TENANT_BUCKETS=32
+    let no_cli = BTreeMap::new();
+    let p_prod =
+        load_project_with_vars(&root, Some("prod"), &no_cli).expect("prod multi_tenant loads");
+    let ctx_prod = MacroContext::default_for_env("prod", "");
+    let plan_prod = build_dry_run_plan(&p_prod, "prod", &ctx_prod).expect("prod plan succeeds");
+    let sql_prod = render_plan_sql(&p_prod, &plan_prod, "2026-12-01 00:00:00");
+    assert!(sql_prod
+        .iter()
+        .any(|s| s.sql.contains("tenant_demo") && s.sql.contains("BUCKETS 32")));
+
+    // 3. CLI `--var` overrides `[vars]` and `[environments.<env>.vars]`: acme, buckets 16
+    let mut cli_vars = BTreeMap::new();
+    cli_vars.insert("TENANT_SLUG".to_string(), "acme".to_string());
+    cli_vars.insert("TENANT_BUCKETS".to_string(), "16".to_string());
+    let p_acme =
+        load_project_with_vars(&root, Some("prod"), &cli_vars).expect("acme multi_tenant loads");
+    let plan_acme = build_dry_run_plan(&p_acme, "prod", &ctx_prod).expect("acme plan succeeds");
+    let m_demo = plan_dev
+        .models
+        .iter()
+        .find(|m| m.name == "internal.tenant_demo.silver_patients")
+        .unwrap();
+    let m_acme = plan_acme
+        .models
+        .iter()
+        .find(|m| m.name == "internal.tenant_acme.silver_patients")
+        .unwrap();
+    assert_ne!(
+        m_demo.fingerprints.snapshot_id,
+        m_acme.fingerprints.snapshot_id
+    );
+    let sql_acme = render_plan_sql(&p_acme, &plan_acme, "2026-12-01 00:00:00");
+    assert!(sql_acme
+        .iter()
+        .any(|s| s.sql.contains("tenant_acme") && s.sql.contains("BUCKETS 16")));
+}
+
+#[test]
+fn atlas_hcl_catalog_sync_parses_pg_tables_and_arrays() {
+    use karst_core::{sync_catalog_from_atlas_hcl_str, AtlasHclSyncOptions};
+    use karst_semantics::{DataType, StorageKind};
+
+    let hcl = r#"
+schema "tenant" {}
+schema "modelregistry" {}
+
+table "tenantservice__entitlements" {
+  schema = schema.tenant
+  column "singleton" {
+    type    = boolean
+    null    = false
+    default = true
+  }
+  column "scopes" {
+    type = sql("text[]")
+    null = false
+  }
+  column "external_id" {
+    type = uuid
+    null = true
+  }
+  primary_key {
+    columns = [column.singleton]
+  }
+  check "one_row" {
+    expr = "singleton"
+  }
+}
+
+table "model_versions" {
+  schema = schema.modelregistry
+  column "program_type_key" {
+    null = false
+    type = text
+  }
+  column "released_at" {
+    null    = false
+    type    = timestamptz
+    default = sql("now()")
+  }
+}
+"#;
+
+    let mut vars = BTreeMap::new();
+    vars.insert("TENANT_SLUG".to_string(), "acme".to_string());
+    let opts = AtlasHclSyncOptions::default();
+    let snap = sync_catalog_from_atlas_hcl_str(hcl, &vars, &opts).expect("atlas hcl parses");
+
+    assert_eq!(snap.tables.len(), 2);
+    let ent_key = CanonicalTableRef {
+        metalake: None,
+        catalog: Some("clinical_oltp".to_string()),
+        schema: Some("tenant_acme".to_string()),
+        table: "tenantservice__entitlements".to_string(),
+    };
+    let ent = snap.tables.get(&ent_key).expect("entitlements table");
+    assert_eq!(ent.storage, StorageKind::Jdbc);
+    assert!(ent.tags.contains("source:atlas_hcl"));
+    assert_eq!(ent.columns.len(), 3);
+    assert_eq!(ent.columns[0].name, "singleton");
+    assert_eq!(ent.columns[0].data_type, DataType::Boolean);
+    assert!(!ent.columns[0].nullable);
+    assert_eq!(ent.columns[1].name, "scopes");
+    assert_eq!(
+        ent.columns[1].data_type,
+        DataType::Array(Box::new(DataType::String))
+    );
+    assert_eq!(ent.columns[2].name, "external_id");
+    assert_eq!(ent.columns[2].data_type, DataType::String);
+    assert!(ent.columns[2].nullable);
+
+    let mv_key = CanonicalTableRef {
+        metalake: None,
+        catalog: Some("clinical_oltp".to_string()),
+        schema: Some("modelregistry".to_string()),
+        table: "model_versions".to_string(),
+    };
+    assert!(snap.tables.contains_key(&mv_key));
+}
+
+#[test]
+fn proto_schema_catalog_sync_flattens_inline_nested_and_emits_dual_catalogs() {
+    use karst_core::{sync_catalog_from_proto_sources, ProtoCatalogSyncOptions};
+    use karst_semantics::{DataType, StorageKind};
+
+    let common_proto = r#"
+syntax = "proto3";
+package azra.clinical.eligibility.v1;
+
+message SkillProvenance {
+  string skill_name = 1 [(azra.common.v1.column_meta) = {
+    doris_type: "VARCHAR(64)"
+    iceberg_type: "STRING"
+  }];
+  optional float skill_confidence = 2 [(azra.common.v1.column_meta) = {
+    doris_type: "FLOAT"
+    iceberg_type: "FLOAT"
+  }];
+}
+"#;
+
+    let table_proto = r#"
+syntax = "proto3";
+package azra.clinical.eligibility.v1;
+
+message EligibilityCriterionResult {
+  option (azra.common.v1.table_meta) = {
+    table_name: "eligibility_criterion_results"
+    database_scope: LAKEHOUSE_DATABASE_SCOPE_TENANT
+    sync_tier: LAKEHOUSE_SYNC_TIER_WHOLE_TABLE
+    partition_by_columns: ["event_month"]
+    writer_service: "eligibility-worker"
+    reader_services: ["cohort-explorer-wk", "shell-bff"]
+  };
+
+  string patient_id = 1 [
+    (buf.validate.field) = { string: { min_len: 1 } },
+    (azra.common.v1.column_meta) = {
+      doris_type: "VARCHAR(64)"
+      iceberg_type: "STRING"
+      nullable: false
+    }
+  ];
+  string subword_count = 2 [(azra.common.v1.column_meta) = {
+    doris_type: "INT"
+    iceberg_type: "INT"
+    column_name: "token_count"
+  }];
+  SkillProvenance skill_provenance = 3 [(azra.common.v1.column_meta) = {
+    inline_nested: true
+  }];
+  string event_month = 4 [(azra.common.v1.column_meta) = {
+    doris_type: "DATEV2"
+    iceberg_type: "DATE"
+    is_partition_key: true
+  }];
+}
+
+message ClinicalConceptSearch {
+  option (azra.common.v1.table_meta) = {
+    table_name: "clinical_concept_search"
+    database_scope: LAKEHOUSE_DATABASE_SCOPE_GLOBAL_TERMINOLOGY_RAG
+    sync_tier: LAKEHOUSE_SYNC_TIER_INTERNAL_ONLY
+  };
+  string concept_id = 1 [(azra.common.v1.column_meta) = {
+    doris_type: "VARCHAR(64)"
+    nullable: false
+  }];
+}
+"#;
+
+    let mut vars = BTreeMap::new();
+    vars.insert("TENANT_SLUG".to_string(), "acme".to_string());
+    let opts = ProtoCatalogSyncOptions::default();
+    let snap = sync_catalog_from_proto_sources(&[common_proto, table_proto], &vars, &opts)
+        .expect("proto sources sync");
+
+    let doris_key = CanonicalTableRef {
+        metalake: None,
+        catalog: Some("internal".to_string()),
+        schema: Some("tenant_acme".to_string()),
+        table: "eligibility_criterion_results".to_string(),
+    };
+    let ice_key = CanonicalTableRef {
+        metalake: None,
+        catalog: Some("azra_lake".to_string()),
+        schema: Some("tenant_acme".to_string()),
+        table: "eligibility_criterion_results".to_string(),
+    };
+    let rag_key = CanonicalTableRef {
+        metalake: None,
+        catalog: Some("internal".to_string()),
+        schema: Some("terminology_rag".to_string()),
+        table: "clinical_concept_search".to_string(),
+    };
+
+    let doris_tbl = snap.tables.get(&doris_key).expect("doris proto table");
+    assert_eq!(doris_tbl.storage, StorageKind::DorisInternal);
+    assert_eq!(doris_tbl.partition_keys, vec!["event_month".to_string()]);
+    assert!(doris_tbl.tags.contains("source:proto"));
+    assert!(doris_tbl.tags.contains("writer:eligibility-worker"));
+    assert!(doris_tbl.tags.contains("reader:cohort-explorer-wk"));
+    let col_names: Vec<&str> = doris_tbl.columns.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(
+        col_names,
+        vec![
+            "patient_id",
+            "token_count",
+            "skill_name",
+            "skill_confidence",
+            "event_month"
+        ]
+    );
+    assert_eq!(doris_tbl.columns[0].data_type, DataType::VarChar(64));
+    assert!(!doris_tbl.columns[0].nullable);
+    assert_eq!(doris_tbl.columns[4].data_type, DataType::Date);
+
+    let ice_tbl = snap.tables.get(&ice_key).expect("iceberg proto table");
+    assert_eq!(ice_tbl.storage, StorageKind::Iceberg);
+    assert_eq!(ice_tbl.columns[0].data_type, DataType::String);
+
+    let rag_tbl = snap.tables.get(&rag_key).expect("rag proto table");
+    assert_eq!(rag_tbl.storage, StorageKind::DorisInternal);
+    assert!(!snap.tables.contains_key(&CanonicalTableRef {
+        metalake: None,
+        catalog: Some("azra_lake".to_string()),
+        schema: Some("terminology_rag".to_string()),
+        table: "clinical_concept_search".to_string(),
+    }));
+}
+
+#[test]
+fn contract_drift_detects_missing_tables_type_mismatches_and_iceberg_widening() {
+    use karst_core::{diff_catalog_snapshots, diff_table_against_contract};
+    use karst_semantics::{ColumnMeta, DataType, StorageKind, TableMeta};
+    use std::collections::BTreeSet;
+
+    let mut expected = CatalogSnapshot::default();
+    let mut actual = CatalogSnapshot::default();
+
+    // 1. Iceberg lossless widening: SmallInt/VarChar vs Int/String should be clean
+    let ice_ref = CanonicalTableRef {
+        metalake: None,
+        catalog: Some("azra_lake".to_string()),
+        schema: Some("tenant_acme".to_string()),
+        table: "events".to_string(),
+    };
+    expected.tables.insert(
+        ice_ref.clone(),
+        TableMeta {
+            table: ice_ref.clone(),
+            storage: StorageKind::Iceberg,
+            columns: vec![
+                ColumnMeta {
+                    name: "id".to_string(),
+                    data_type: DataType::VarChar(64),
+                    nullable: false,
+                    comment: None,
+                    field_id: None,
+                },
+                ColumnMeta {
+                    name: "sev".to_string(),
+                    data_type: DataType::SmallInt,
+                    nullable: true,
+                    comment: None,
+                    field_id: None,
+                },
+            ],
+            partition_keys: Vec::new(),
+            properties: BTreeMap::new(),
+            tags: BTreeSet::new(),
+            upstream_version: None,
+        },
+    );
+    actual.tables.insert(
+        ice_ref.clone(),
+        TableMeta {
+            table: ice_ref,
+            storage: StorageKind::Iceberg,
+            columns: vec![
+                ColumnMeta {
+                    name: "id".to_string(),
+                    data_type: DataType::String,
+                    nullable: false,
+                    comment: None,
+                    field_id: None,
+                },
+                ColumnMeta {
+                    name: "sev".to_string(),
+                    data_type: DataType::Int,
+                    nullable: true,
+                    comment: None,
+                    field_id: None,
+                },
+            ],
+            partition_keys: Vec::new(),
+            properties: BTreeMap::new(),
+            tags: BTreeSet::new(),
+            upstream_version: None,
+        },
+    );
+
+    // 2. Doris table with missing column and type mismatch
+    let doris_ref = CanonicalTableRef {
+        metalake: None,
+        catalog: Some("internal".to_string()),
+        schema: Some("tenant_acme".to_string()),
+        table: "patients".to_string(),
+    };
+    expected.tables.insert(
+        doris_ref.clone(),
+        TableMeta {
+            table: doris_ref.clone(),
+            storage: StorageKind::DorisInternal,
+            columns: vec![
+                ColumnMeta {
+                    name: "patient_id".to_string(),
+                    data_type: DataType::VarChar(64),
+                    nullable: false,
+                    comment: None,
+                    field_id: None,
+                },
+                ColumnMeta {
+                    name: "age".to_string(),
+                    data_type: DataType::Int,
+                    nullable: true,
+                    comment: None,
+                    field_id: None,
+                },
+            ],
+            partition_keys: Vec::new(),
+            properties: BTreeMap::new(),
+            tags: BTreeSet::new(),
+            upstream_version: None,
+        },
+    );
+    actual.tables.insert(
+        doris_ref.clone(),
+        TableMeta {
+            table: doris_ref,
+            storage: StorageKind::DorisInternal,
+            columns: vec![
+                ColumnMeta {
+                    name: "patient_id".to_string(),
+                    data_type: DataType::BigInt,
+                    nullable: false,
+                    comment: None,
+                    field_id: None,
+                },
+                ColumnMeta {
+                    name: "extra_note".to_string(),
+                    data_type: DataType::String,
+                    nullable: true,
+                    comment: None,
+                    field_id: None,
+                },
+            ],
+            partition_keys: Vec::new(),
+            properties: BTreeMap::new(),
+            tags: BTreeSet::new(),
+            upstream_version: None,
+        },
+    );
+
+    // 3. Missing table in actual & extra table in actual
+    let missing_ref = CanonicalTableRef {
+        metalake: None,
+        catalog: Some("internal".to_string()),
+        schema: Some("tenant_acme".to_string()),
+        table: "absent_tbl".to_string(),
+    };
+    expected.tables.insert(
+        missing_ref.clone(),
+        TableMeta {
+            table: missing_ref,
+            storage: StorageKind::DorisInternal,
+            columns: Vec::new(),
+            partition_keys: Vec::new(),
+            properties: BTreeMap::new(),
+            tags: BTreeSet::new(),
+            upstream_version: None,
+        },
+    );
+    let extra_ref = CanonicalTableRef {
+        metalake: None,
+        catalog: Some("internal".to_string()),
+        schema: Some("tenant_acme".to_string()),
+        table: "scratch_tbl".to_string(),
+    };
+    actual.tables.insert(
+        extra_ref.clone(),
+        TableMeta {
+            table: extra_ref,
+            storage: StorageKind::DorisInternal,
+            columns: Vec::new(),
+            partition_keys: Vec::new(),
+            properties: BTreeMap::new(),
+            tags: BTreeSet::new(),
+            upstream_version: None,
+        },
+    );
+
+    let report = diff_catalog_snapshots(&expected, &actual);
+    assert_eq!(report.matched_tables, 1);
+    assert!(report.has_breaking_drift());
+    assert!(!report.is_clean());
+    assert_eq!(
+        report.missing_tables,
+        vec!["internal.tenant_acme.absent_tbl".to_string()]
+    );
+    assert_eq!(
+        report.extra_tables,
+        vec!["internal.tenant_acme.scratch_tbl".to_string()]
+    );
+    assert_eq!(report.table_diffs.len(), 1);
+    let td = &report.table_diffs[0];
+    assert_eq!(td.table, "internal.tenant_acme.patients");
+    assert_eq!(td.missing_columns, vec!["age".to_string()]);
+    assert_eq!(td.extra_columns, vec!["extra_note".to_string()]);
+    assert_eq!(td.type_mismatches.len(), 1);
+    assert_eq!(td.type_mismatches[0].column, "patient_id");
+
+    // Non-breaking diff check (extra column + nullability mismatch only -> has_breaking_drift == false)
+    let non_breaking = diff_table_against_contract(
+        "t",
+        StorageKind::DorisInternal,
+        &[ColumnMeta {
+            name: "id".to_string(),
+            data_type: DataType::Int,
+            nullable: false,
+            comment: None,
+            field_id: None,
+        }],
+        &[
+            ColumnMeta {
+                name: "id".to_string(),
+                data_type: DataType::Int,
+                nullable: true,
+                comment: None,
+                field_id: None,
+            },
+            ColumnMeta {
+                name: "note".to_string(),
+                data_type: DataType::String,
+                nullable: true,
+                comment: None,
+                field_id: None,
+            },
+        ],
+    );
+    assert!(!non_breaking.is_empty());
+    assert!(!non_breaking.has_breaking_drift());
+
+    let json = report.to_json();
+    assert!(json.contains("\"matched_tables\": 1"));
+    assert!(json.contains("\"has_breaking_drift\": true"));
+    assert!(json.contains("\"missing_columns\": [\"age\"]"));
 }

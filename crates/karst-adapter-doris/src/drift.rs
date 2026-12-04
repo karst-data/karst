@@ -5,11 +5,49 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use karst_semantics::{parse_data_type, types_equivalent_for_target, ColumnMeta, StorageTarget};
 use karst_syntax::ast::{
-    DorisBuckets, DorisDistribution, DorisStorageSpec, FileItem, Statement, StorageSpec,
+    DorisBuckets, DorisDistribution, DorisIndex, DorisStorageSpec, FileItem, Statement, StorageSpec,
 };
 use karst_syntax::parse_file;
 
 use crate::executor::SqlExecutor;
+
+const IMMUTABLE_PROPS: &[&str] = &[
+    "function_column.sequence_col",
+    "storage_vault_name",
+    "enable_unique_key_merge_on_write",
+    "colocate_with",
+];
+
+fn format_add_index_sql(table: &str, idx: &DorisIndex) -> String {
+    let cols: Vec<&str> = idx.columns.iter().map(|c| c.value.as_str()).collect();
+    let using_clause = idx
+        .using
+        .as_deref()
+        .map(|u| format!(" USING {u}"))
+        .unwrap_or_default();
+    let props_clause = if idx.properties.is_empty() {
+        String::new()
+    } else {
+        let pairs: Vec<String> = idx
+            .properties
+            .iter()
+            .map(|(k, v)| format!("'{k}' = '{v}'"))
+            .collect();
+        format!(" PROPERTIES ({})", pairs.join(", "))
+    };
+    format!(
+        "ALTER TABLE {table} ADD INDEX {} ({}){using_clause}{props_clause};",
+        idx.name.value,
+        cols.join(", ")
+    )
+}
+
+fn index_props_map(props: &[(String, String)]) -> BTreeMap<String, String> {
+    props
+        .iter()
+        .map(|(k, v)| (k.to_ascii_lowercase(), v.clone()))
+        .collect()
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DriftStatus {
@@ -140,6 +178,14 @@ pub fn detect_doris_drift_from_ddl(
                                 "bucket count changed from {ln} to {dn} (immutable in Doris)"
                             ));
                         }
+                    } else if let (DorisBuckets::Template(dt), DorisBuckets::Template(lt)) =
+                        (d_b, l_b)
+                    {
+                        if dt != lt {
+                            immutable_reasons.push(format!(
+                                "bucket template changed from {lt} to {dt} (immutable in Doris)"
+                            ));
+                        }
                     }
                 }
                 (
@@ -150,6 +196,14 @@ pub fn detect_doris_drift_from_ddl(
                         if dn != ln {
                             immutable_reasons.push(format!(
                                 "random bucket count changed from {ln} to {dn} (immutable)"
+                            ));
+                        }
+                    } else if let (DorisBuckets::Template(dt), DorisBuckets::Template(lt)) =
+                        (d_b, l_b)
+                    {
+                        if dt != lt {
+                            immutable_reasons.push(format!(
+                                "random bucket template changed from {lt} to {dt} (immutable)"
                             ));
                         }
                     }
@@ -214,6 +268,36 @@ pub fn detect_doris_drift_from_ddl(
         }
     }
 
+    let live_props: BTreeMap<String, &str> = live_doris
+        .properties
+        .iter()
+        .map(|(k, v)| (k.to_ascii_lowercase(), v.as_str()))
+        .collect();
+
+    if let Some(d_colocate) = &desired_storage.colocate_with {
+        let live_colocate = live_doris
+            .colocate_with
+            .as_deref()
+            .or_else(|| live_props.get("colocate_with").copied());
+        if live_colocate != Some(d_colocate.as_str()) {
+            immutable_reasons.push(format!(
+                "immutable property `colocate_with` changed (live={live_colocate:?}, desired={d_colocate:?})"
+            ));
+        }
+    }
+
+    for (k, v) in &desired_storage.properties {
+        let k_lc = k.to_ascii_lowercase();
+        if IMMUTABLE_PROPS.contains(&k_lc.as_str()) {
+            let live_val = live_props.get(&k_lc).copied();
+            if live_val != Some(v.as_str()) {
+                immutable_reasons.push(format!(
+                    "immutable property `{k}` changed (live={live_val:?}, desired={v:?})"
+                ));
+            }
+        }
+    }
+
     if !immutable_reasons.is_empty() {
         return Ok(DriftReport {
             table: table.to_string(),
@@ -222,36 +306,51 @@ pub fn detect_doris_drift_from_ddl(
         });
     }
 
-    // 4. Online-alterable missing indexes
-    let live_idx_names: BTreeSet<String> = live_doris
+    // 4. Online-alterable missing or changed indexes (including ANN/INVERTED properties)
+    let live_idx_map: BTreeMap<String, &DorisIndex> = live_doris
         .indexes
         .iter()
-        .map(|i| i.name.value.to_ascii_lowercase())
+        .map(|i| (i.name.value.to_ascii_lowercase(), i))
         .collect();
     for idx in &desired_storage.indexes {
-        if !live_idx_names.contains(&idx.name.value.to_ascii_lowercase()) {
-            let cols: Vec<&str> = idx.columns.iter().map(|c| c.value.as_str()).collect();
-            let using_clause = idx
-                .using
-                .as_deref()
-                .map(|u| format!(" USING {u}"))
-                .unwrap_or_default();
-            online_alters.push(format!(
-                "ALTER TABLE {table} ADD INDEX {} ({}){using_clause};",
-                idx.name.value,
-                cols.join(", ")
-            ));
+        match live_idx_map.get(&idx.name.value.to_ascii_lowercase()) {
+            None => {
+                online_alters.push(format_add_index_sql(table, idx));
+            }
+            Some(live_idx) => {
+                let d_cols: Vec<String> = idx
+                    .columns
+                    .iter()
+                    .map(|c| c.value.to_ascii_lowercase())
+                    .collect();
+                let l_cols: Vec<String> = live_idx
+                    .columns
+                    .iter()
+                    .map(|c| c.value.to_ascii_lowercase())
+                    .collect();
+                let d_using = idx.using.as_deref().map(str::to_ascii_uppercase);
+                let l_using = live_idx.using.as_deref().map(str::to_ascii_uppercase);
+                if d_cols != l_cols
+                    || d_using != l_using
+                    || index_props_map(&idx.properties) != index_props_map(&live_idx.properties)
+                {
+                    online_alters.push(format!(
+                        "ALTER TABLE {table} DROP INDEX {};",
+                        idx.name.value
+                    ));
+                    online_alters.push(format_add_index_sql(table, idx));
+                }
+            }
         }
     }
 
     // 5. Online-alterable properties
-    let live_props: BTreeMap<String, &str> = live_doris
-        .properties
-        .iter()
-        .map(|(k, v)| (k.clone(), v.as_str()))
-        .collect();
     for (k, v) in &desired_storage.properties {
-        if live_props.get(k).copied() != Some(v.as_str()) {
+        let k_lc = k.to_ascii_lowercase();
+        if IMMUTABLE_PROPS.contains(&k_lc.as_str()) {
+            continue;
+        }
+        if live_props.get(&k_lc).copied() != Some(v.as_str()) {
             online_alters.push(format!("ALTER TABLE {table} SET ('{k}' = '{v}');"));
         }
     }

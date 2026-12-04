@@ -7,6 +7,7 @@ pub struct EnvConfig {
     pub virtual_strategy: String,
     pub doris_profile: Option<String>,
     pub gravitino_profile: Option<String>,
+    pub vars: BTreeMap<String, String>,
 }
 
 impl Default for EnvConfig {
@@ -15,6 +16,7 @@ impl Default for EnvConfig {
             virtual_strategy: "doris_view".to_string(),
             doris_profile: None,
             gravitino_profile: None,
+            vars: BTreeMap::new(),
         }
     }
 }
@@ -30,6 +32,7 @@ pub struct ProjectConfig {
     pub audits_dir: String,
     pub default_env: String,
     pub environments: BTreeMap<String, EnvConfig>,
+    pub vars: BTreeMap<String, String>,
 }
 
 impl Default for ProjectConfig {
@@ -46,7 +49,29 @@ impl Default for ProjectConfig {
             audits_dir: "audits".to_string(),
             default_env: "dev".to_string(),
             environments,
+            vars: BTreeMap::new(),
         }
+    }
+}
+
+impl ProjectConfig {
+    /// Merge `[vars]`, `[environments.<env>.vars]`, and CLI `--var` overrides in precedence order.
+    #[must_use]
+    pub fn effective_vars(
+        &self,
+        env_name: &str,
+        cli_vars: &BTreeMap<String, String>,
+    ) -> BTreeMap<String, String> {
+        let mut merged = self.vars.clone();
+        if let Some(env_cfg) = self.environments.get(env_name) {
+            for (k, v) in &env_cfg.vars {
+                merged.insert(k.clone(), v.clone());
+            }
+        }
+        for (k, v) in cli_vars {
+            merged.insert(k.clone(), v.clone());
+        }
+        merged
     }
 }
 
@@ -65,7 +90,8 @@ pub fn parse_karst_toml(source: &str) -> Result<ProjectConfig, String> {
         }
         if line.starts_with('[') && line.ends_with(']') {
             section = line[1..line.len() - 1].trim().to_string();
-            if let Some(env_name) = section.strip_prefix("environments.") {
+            if let Some(rest) = section.strip_prefix("environments.") {
+                let env_name = rest.strip_suffix(".vars").unwrap_or(rest);
                 cfg.environments.entry(env_name.to_string()).or_default();
             }
             continue;
@@ -98,6 +124,14 @@ pub fn parse_karst_toml(source: &str) -> Result<ProjectConfig, String> {
                 "audits" => cfg.audits_dir = val,
                 _ => {}
             },
+            "vars" => {
+                cfg.vars.insert(key.to_string(), val);
+            }
+            s if s.starts_with("environments.") && s.ends_with(".vars") => {
+                let env_name = &s["environments.".len()..s.len() - ".vars".len()];
+                let env_cfg = cfg.environments.entry(env_name.to_string()).or_default();
+                env_cfg.vars.insert(key.to_string(), val);
+            }
             s if s.starts_with("environments.") => {
                 let env_name = &s["environments.".len()..];
                 let env_cfg = cfg.environments.entry(env_name.to_string()).or_default();

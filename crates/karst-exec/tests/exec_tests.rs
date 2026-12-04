@@ -813,6 +813,7 @@ FROM lakehouse.bronze.orders_raw;
         macros: karst_core::MacroRegistry::default(),
         models: vec![loaded],
         audits: Vec::new(),
+        effective_vars: std::collections::BTreeMap::new(),
     };
 
     let tmp_dir = std::env::temp_dir().join(format!("karst_exec_ddl_dir_{}", std::process::id()));
@@ -1099,4 +1100,77 @@ fn temporal_custom_audit_executes_standalone_without_project_context() {
     assert_eq!(fail_resp.status, "non_retryable");
     assert_eq!(fail_resp.audit_passed, Some(false));
     assert_eq!(fail_resp.rows_affected, 1);
+}
+
+#[test]
+fn templated_unit_tests_and_live_ddl_dir_interpolate_project_vars() {
+    use std::collections::BTreeMap;
+
+    use karst_core::load_project_with_vars;
+    use karst_exec::load_project_tests_with_vars;
+
+    let mt_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/multi_tenant");
+    let mut vars = BTreeMap::new();
+    vars.insert("TENANT_SLUG".to_string(), "acme".to_string());
+    vars.insert("TENANT_BUCKETS".to_string(), "16".to_string());
+
+    let project = load_project_with_vars(&mt_root, Some("dev"), &vars)
+        .expect("multi_tenant project loads with vars");
+    let specs = load_project_tests_with_vars(&mt_root, &project.effective_vars)
+        .expect("templated test spec loads");
+    assert_eq!(specs.len(), 1);
+    assert_eq!(specs[0].model, "internal.tenant_acme.silver_patients");
+
+    let sql = render_model_test_sql(&project, &specs[0]).expect("render templated unit test");
+    assert!(
+        sql.contains("internal_tenant_acme_patients"),
+        "expected CTE alias for tenant_acme.patients: {sql}"
+    );
+    assert!(sql.contains("MRN-001"), "expected mock row in SQL: {sql}");
+
+    let tmp_dir = std::env::temp_dir().join(format!("karst_exec_tpl_ddl_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    std::fs::write(
+        tmp_dir.join("silver_patients.sql"),
+        "CREATE TABLE internal.tenant_${TENANT_SLUG}.silver_patients (\n\
+           patient_id VARCHAR(64) NOT NULL,\n\
+           mrn VARCHAR(64) NOT NULL,\n\
+           patient_status VARCHAR(32) NOT NULL,\n\
+           updated_at DATETIME(3) NOT NULL\n\
+         ) ENGINE=OLAP\n\
+         UNIQUE KEY(patient_id)\n\
+         DISTRIBUTED BY HASH(patient_id) BUCKETS ${TENANT_BUCKETS};\n",
+    )
+    .unwrap();
+
+    let ctx = MacroContext::default_for_env("dev", "");
+    let baseline = build_dry_run_plan(&project, "dev", &ctx).expect("baseline plan succeeds");
+    let mut opts = karst_core::PlanOptions::default();
+    let warnings =
+        populate_online_alters_from_ddl_dir(&project, &baseline, &tmp_dir, &mut opts).unwrap();
+    assert!(warnings.is_empty(), "expected NoDrift match: {warnings:?}");
+    assert!(opts.online_alters.is_empty());
+
+    // Mismatched templated column triggers interpolated drift warning on `internal.tenant_acme.silver_patients`
+    std::fs::write(
+        tmp_dir.join("silver_patients.sql"),
+        "CREATE TABLE internal.tenant_${TENANT_SLUG}.silver_patients (\n\
+           patient_id VARCHAR(64) NOT NULL,\n\
+           mrn VARCHAR(64) NOT NULL,\n\
+           patient_status VARCHAR(32) NOT NULL\n\
+         ) ENGINE=OLAP\n\
+         UNIQUE KEY(patient_id)\n\
+         DISTRIBUTED BY HASH(patient_id) BUCKETS ${TENANT_BUCKETS};\n",
+    )
+    .unwrap();
+    let drift_warnings =
+        populate_online_alters_from_ddl_dir(&project, &baseline, &tmp_dir, &mut opts).unwrap();
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    assert_eq!(drift_warnings.len(), 1);
+    assert!(
+        drift_warnings[0].contains("internal.tenant_acme.silver_patients")
+            && drift_warnings[0].contains("updated_at"),
+        "got {drift_warnings:?}"
+    );
 }

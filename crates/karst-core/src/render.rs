@@ -418,6 +418,7 @@ fn append_doris_clauses(out: &mut String, d: &DorisStorageSpec, include_key_and_
                 let b = match buckets {
                     DorisBuckets::Count(n) => n.to_string(),
                     DorisBuckets::Auto => "AUTO".to_string(),
+                    DorisBuckets::Template(t) => t.clone(),
                 };
                 let _ = write!(
                     out,
@@ -429,6 +430,7 @@ fn append_doris_clauses(out: &mut String, d: &DorisStorageSpec, include_key_and_
                 let b = match buckets {
                     DorisBuckets::Count(n) => n.to_string(),
                     DorisBuckets::Auto => "AUTO".to_string(),
+                    DorisBuckets::Template(t) => t.clone(),
                 };
                 let _ = write!(out, "\nDISTRIBUTED BY RANDOM BUCKETS {b}");
             }
@@ -439,6 +441,16 @@ fn append_doris_clauses(out: &mut String, d: &DorisStorageSpec, include_key_and_
         let _ = write!(out, "\nINDEX {} ({})", idx.name.value, cols.join(", "));
         if let Some(u) = &idx.using {
             let _ = write!(out, " USING {u}");
+        }
+        if !idx.properties.is_empty() {
+            out.push_str(" PROPERTIES (");
+            for (i, (k, v)) in idx.properties.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                let _ = write!(out, "'{k}' = '{v}'");
+            }
+            out.push(')');
         }
     }
     if !d.properties.is_empty() {

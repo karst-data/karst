@@ -10,7 +10,12 @@ pub mod stream_load;
 pub mod virtual_env;
 
 pub use alter::{parse_alter_state_row, poll_alter_table_column, AlterJobState, AlterPollConfig};
-pub use catalog::{parse_doris_ddl_to_table_meta, sync_doris_schema};
+pub use catalog::{
+    parse_doris_ddl_to_table_meta, sync_catalog_from_ddl_dir,
+    sync_catalog_from_ddl_dir_with_options, sync_catalog_from_ddl_dirs_with_options,
+    sync_catalog_from_ddl_str, sync_catalog_from_ddl_str_with_options, sync_doris_schema,
+    DdlCatalogSyncOptions,
+};
 pub use drift::{detect_doris_drift, detect_doris_drift_from_ddl, DriftReport, DriftStatus};
 pub use executor::{MockSqlExecutor, QueryResult, SqlExecutor};
 pub use mysql_wire::{mysql_native_password_scramble, sha1, DorisMysqlConfig, DorisMysqlExecutor};

@@ -549,7 +549,9 @@ fn validate_colocate_group(
 
 fn extract_hash_dist(doris: &DorisStorageSpec) -> Option<(DorisBuckets, usize)> {
     match &doris.distributed_by {
-        Some(DorisDistribution::Hash { columns, buckets }) => Some((*buckets, columns.len())),
+        Some(DorisDistribution::Hash { columns, buckets }) => {
+            Some((buckets.clone(), columns.len()))
+        }
         _ => None,
     }
 }

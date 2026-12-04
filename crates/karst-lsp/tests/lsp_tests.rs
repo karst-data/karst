@@ -1469,3 +1469,136 @@ fn lsp_linked_editing_range_links_macro_params_and_local_ctes() {
     let kw_json = parse_json(&kw_out[0]).unwrap();
     assert_eq!(kw_json.get("result"), Some(&JsonValue::Null));
 }
+
+#[test]
+fn lsp_multitenant_template_var_hover_catalog_hover_goto_def_and_completion() {
+    use karst_lsp::analysis::{complete_at, goto_definition, hover_at};
+
+    let root = fs::canonicalize(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/multi_tenant"),
+    )
+    .unwrap();
+    let silver_path = root.join("models/silver_patients.sql");
+    let silver_uri = path_to_uri(&silver_path);
+    let silver_src = fs::read_to_string(&silver_path).unwrap();
+
+    let gold_path = root.join("models/gold_patient_summary.sql");
+    let gold_uri = path_to_uri(&gold_path);
+    let gold_src = fs::read_to_string(&gold_path).unwrap();
+
+    let mut open_docs = std::collections::BTreeMap::new();
+    open_docs.insert(silver_uri.clone(), silver_src.clone());
+    open_docs.insert(gold_uri.clone(), gold_src.clone());
+
+    // 1. Hover on `${TENANT_SLUG}` and `${TENANT_BUCKETS}` in `silver_patients.sql`
+    let slug_line_idx = silver_src
+        .lines()
+        .position(|l| l.contains("${TENANT_SLUG}"))
+        .unwrap() as u32;
+    let slug_line = silver_src.lines().nth(slug_line_idx as usize).unwrap();
+    let slug_col = (slug_line.find("${TENANT_SLUG}").unwrap() + 3) as u32;
+    let slug_hover = hover_at(
+        &silver_uri,
+        &silver_src,
+        slug_line_idx,
+        slug_col,
+        Some(&root),
+        &open_docs,
+    )
+    .expect("hover on TENANT_SLUG");
+    let slug_md = slug_hover
+        .get("contents")
+        .and_then(|c| c.get("value"))
+        .and_then(JsonValue::as_str)
+        .unwrap();
+    assert!(slug_md.contains("TENANT_SLUG"), "got {slug_md}");
+    assert!(slug_md.contains("demo"), "got {slug_md}");
+
+    let bkt_line_idx = silver_src
+        .lines()
+        .position(|l| l.contains("${TENANT_BUCKETS}"))
+        .unwrap() as u32;
+    let bkt_line = silver_src.lines().nth(bkt_line_idx as usize).unwrap();
+    let bkt_col = (bkt_line.find("${TENANT_BUCKETS}").unwrap() + 4) as u32;
+    let bkt_hover = hover_at(
+        &silver_uri,
+        &silver_src,
+        bkt_line_idx,
+        bkt_col,
+        Some(&root),
+        &open_docs,
+    )
+    .expect("hover on TENANT_BUCKETS");
+    let bkt_md = bkt_hover
+        .get("contents")
+        .and_then(|c| c.get("value"))
+        .and_then(JsonValue::as_str)
+        .unwrap();
+    assert!(bkt_md.contains('8'), "got {bkt_md}");
+    assert!(bkt_md.contains("prod"), "got {bkt_md}");
+    assert!(bkt_md.contains("32"), "got {bkt_md}");
+
+    // 2. Hover on `azra_lake.tenant_${TENANT_SLUG}.patients` in `gold_patient_summary.sql`
+    let ice_line_idx = gold_src
+        .lines()
+        .position(|l| l.contains("azra_lake.tenant_${TENANT_SLUG}.patients"))
+        .unwrap() as u32;
+    let ice_line = gold_src.lines().nth(ice_line_idx as usize).unwrap();
+    let ice_col = (ice_line.find("patients").unwrap() + 1) as u32;
+    let ice_hover = hover_at(
+        &gold_uri,
+        &gold_src,
+        ice_line_idx,
+        ice_col,
+        Some(&root),
+        &open_docs,
+    )
+    .expect("hover on Iceberg catalog table");
+    let ice_md = ice_hover
+        .get("contents")
+        .and_then(|c| c.get("value"))
+        .and_then(JsonValue::as_str)
+        .unwrap();
+    assert!(ice_md.contains("iceberg"), "got {ice_md}");
+    assert!(ice_md.contains("patient_id"), "got {ice_md}");
+
+    // 3. Goto definition on `internal.tenant_${TENANT_SLUG}.silver_patients` in `gold_patient_summary.sql`
+    let ref_line_idx = gold_src
+        .lines()
+        .position(|l| l.contains("FROM internal.tenant_${TENANT_SLUG}.silver_patients"))
+        .unwrap() as u32;
+    let ref_line = gold_src.lines().nth(ref_line_idx as usize).unwrap();
+    let ref_col = (ref_line.find("silver_patients").unwrap() + 2) as u32;
+    let def_loc = goto_definition(
+        &gold_uri,
+        &gold_src,
+        ref_line_idx,
+        ref_col,
+        Some(&root),
+        &open_docs,
+    )
+    .expect("goto definition on templated model");
+    assert_eq!(
+        def_loc.get("uri").and_then(JsonValue::as_str),
+        Some(silver_uri.as_str())
+    );
+
+    // 4. Completion at `tenant_${` returns `[vars]`
+    let comp_src = format!("{gold_src}\n-- FROM tenant_${{");
+    let last_line_idx = (comp_src.lines().count() - 1) as u32;
+    let last_line_len = comp_src.lines().last().unwrap().len() as u32;
+    let comp_items = complete_at(
+        &gold_uri,
+        &comp_src,
+        last_line_idx,
+        last_line_len,
+        Some(&root),
+        &open_docs,
+    );
+    let labels: Vec<&str> = comp_items
+        .iter()
+        .filter_map(|it| it.get("label").and_then(JsonValue::as_str))
+        .collect();
+    assert!(labels.contains(&"${TENANT_SLUG}"), "got {labels:?}");
+    assert!(labels.contains(&"${TENANT_BUCKETS}"), "got {labels:?}");
+}

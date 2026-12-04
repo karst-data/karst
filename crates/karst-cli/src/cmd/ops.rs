@@ -1,22 +1,27 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 use std::process;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use karst_adapter_doris::{
-    detect_doris_drift, detect_doris_drift_from_ddl, stream_load, sync_doris_schema, DriftStatus,
+    detect_doris_drift, detect_doris_drift_from_ddl, stream_load,
+    sync_catalog_from_ddl_dirs_with_options, sync_doris_schema, DdlCatalogSyncOptions, DriftStatus,
     StreamLoadConfig, StreamLoadFormat,
 };
 use karst_catalog_gravitino::{GravitinoClient, HttpAuth, JsonValue};
 use karst_core::{
-    build_dry_run_plan, build_dry_run_plan_with_options, load_project, render_catalog_toml,
-    ExternalMacroEvaluator, MacroContext, PlanOptions,
+    build_dry_run_plan, build_dry_run_plan_with_options, diff_catalog_snapshots,
+    diff_table_against_contract, load_project_with_vars, parse_catalog_toml, render_catalog_toml,
+    sync_catalog_from_atlas_hcl_dirs, sync_catalog_from_proto_dirs, AtlasHclSyncOptions,
+    ContractDriftReport, ExternalMacroEvaluator, MacroContext, PlanOptions,
+    ProtoCatalogSyncOptions,
 };
 use karst_exec::{
     cancel_temporal_step, execute_temporal_step, extract_temporal_step_requests,
     populate_state_plan_options, TemporalStepRequest,
 };
+use karst_semantics::{CatalogSnapshot, StorageKind};
 use karst_state::open_state_store;
 use karst_syntax::ast::StorageSpec;
 
@@ -24,11 +29,17 @@ use crate::common::*;
 
 pub(crate) fn cmd_catalog_sync(flags: &[String]) {
     let mut gravitino_url: Option<String> = None;
+    let mut ddl_dirs: Vec<String> = Vec::new();
+    let mut atlas_hcl_dirs: Vec<String> = Vec::new();
+    let mut proto_dirs: Vec<String> = Vec::new();
+    let mut vars: BTreeMap<String, String> = BTreeMap::new();
     let mut metalake: Option<String> = None;
     let mut catalog: Option<String> = None;
     let mut schema: Option<String> = None;
     let mut iceberg_url: Option<String> = None;
     let mut iceberg_prefix: Option<String> = None;
+    let mut iceberg_catalogs: BTreeSet<String> = BTreeSet::new();
+    let mut jdbc_catalog: Option<String> = None;
     let mut user: Option<String> = None;
     let mut token: Option<String> = None;
     let mut out_path: Option<String> = None;
@@ -50,6 +61,31 @@ pub(crate) fn cmd_catalog_sync(flags: &[String]) {
         match flag {
             "--gravitino" => {
                 gravitino_url = Some(next_val());
+                i += 2;
+            }
+            "--ddl-dir" => {
+                ddl_dirs.push(next_val());
+                i += 2;
+            }
+            "--atlas-hcl-dir" => {
+                atlas_hcl_dirs.push(next_val());
+                i += 2;
+            }
+            "--proto-dir" => {
+                proto_dirs.push(next_val());
+                i += 2;
+            }
+            "--var" => {
+                let pair = next_val();
+                parse_var_arg(&pair, &mut vars);
+                i += 2;
+            }
+            "--iceberg-catalog" => {
+                iceberg_catalogs.insert(next_val().to_ascii_lowercase());
+                i += 2;
+            }
+            "--jdbc-catalog" => {
+                jdbc_catalog = Some(next_val().to_ascii_lowercase());
                 i += 2;
             }
             "--metalake" => {
@@ -91,7 +127,85 @@ pub(crate) fn cmd_catalog_sync(flags: &[String]) {
         }
     }
 
-    let (snapshot, scope_label) = if doris.host.is_some() && gravitino_url.is_none() {
+    let has_offline = !ddl_dirs.is_empty() || !atlas_hcl_dirs.is_empty() || !proto_dirs.is_empty();
+    if has_offline && (gravitino_url.is_some() || doris.host.is_some()) {
+        eprintln!(
+            "error: `--ddl-dir`, `--atlas-hcl-dir`, and `--proto-dir` cannot be combined with `--gravitino` or `--doris-host`"
+        );
+        process::exit(2);
+    }
+
+    let (snapshot, scope_label) = if has_offline {
+        let mut merged = CatalogSnapshot::default();
+        let mut labels = Vec::new();
+        let doris_cat = catalog.as_deref().unwrap_or("internal").to_string();
+
+        if !proto_dirs.is_empty() {
+            let ice_cat = iceberg_catalogs
+                .iter()
+                .next()
+                .cloned()
+                .unwrap_or_else(|| "azra_lake".to_string());
+            let proto_opts = ProtoCatalogSyncOptions {
+                default_metalake: metalake.clone(),
+                doris_catalog: doris_cat.clone(),
+                iceberg_catalog: ice_cat,
+                default_schema: schema.clone(),
+            };
+            let path_refs: Vec<&Path> = proto_dirs.iter().map(Path::new).collect();
+            let snap = sync_catalog_from_proto_dirs(&path_refs, &vars, &proto_opts).unwrap_or_else(
+                |errs| {
+                    for e in errs {
+                        eprintln!("proto catalog-sync error: {e}");
+                    }
+                    process::exit(1);
+                },
+            );
+            merged.tables.extend(snap.tables);
+            labels.extend(proto_dirs.iter().cloned());
+        }
+
+        if !ddl_dirs.is_empty() {
+            let opts = DdlCatalogSyncOptions {
+                default_metalake: metalake.clone(),
+                default_catalog: Some(doris_cat.clone()),
+                default_schema: schema.clone(),
+                iceberg_catalogs,
+            };
+            let path_refs: Vec<&Path> = ddl_dirs.iter().map(Path::new).collect();
+            let snap = sync_catalog_from_ddl_dirs_with_options(&path_refs, &vars, &opts)
+                .unwrap_or_else(|errs| {
+                    for e in errs {
+                        eprintln!("ddl catalog-sync error: {e}");
+                    }
+                    process::exit(1);
+                });
+            merged.tables.extend(snap.tables);
+            labels.extend(ddl_dirs.iter().cloned());
+        }
+
+        if !atlas_hcl_dirs.is_empty() {
+            let hcl_opts = AtlasHclSyncOptions {
+                default_metalake: metalake.clone(),
+                default_catalog: Some(jdbc_catalog.unwrap_or_else(|| "clinical_oltp".to_string())),
+                default_schema: schema.clone(),
+                tenant_schema_prefix: None,
+                storage: StorageKind::Jdbc,
+            };
+            let path_refs: Vec<&Path> = atlas_hcl_dirs.iter().map(Path::new).collect();
+            let snap = sync_catalog_from_atlas_hcl_dirs(&path_refs, &vars, &hcl_opts)
+                .unwrap_or_else(|errs| {
+                    for e in errs {
+                        eprintln!("atlas-hcl catalog-sync error: {e}");
+                    }
+                    process::exit(1);
+                });
+            merged.tables.extend(snap.tables);
+            labels.extend(atlas_hcl_dirs.iter().cloned());
+        }
+
+        (merged, labels.join(", "))
+    } else if doris.host.is_some() && gravitino_url.is_none() {
         let Some(sch) = schema else {
             eprintln!("error: Doris `catalog-sync` requires `--schema <sch>`");
             process::exit(2);
@@ -113,7 +227,7 @@ pub(crate) fn cmd_catalog_sync(flags: &[String]) {
             (gravitino_url, metalake, catalog, schema)
         else {
             eprintln!(
-                "error: `catalog-sync` requires --gravitino, --metalake, --catalog, and --schema (or --doris-host and --schema)"
+                "error: `catalog-sync` requires --ddl-dir <dir>, --atlas-hcl-dir <dir>, --proto-dir <dir>, --doris-host <h> --schema <sch>, or --gravitino <url> --metalake <ml> --catalog <cat> --schema <sch>"
             );
             process::exit(2);
         };
@@ -156,19 +270,137 @@ pub(crate) fn cmd_catalog_sync(flags: &[String]) {
     }
 }
 
-pub(crate) fn cmd_drift(root: &Path, flags: &[String]) {
-    let project = match load_project(root) {
-        Ok(p) => p,
-        Err(errs) => {
-            for e in errs {
-                eprintln!("{e}");
-            }
+#[allow(clippy::too_many_arguments)]
+fn load_contract_snapshot(
+    proto_dirs: &[String],
+    atlas_hcl_dirs: &[String],
+    contract_catalog: Option<&str>,
+    vars: &BTreeMap<String, String>,
+    metalake: Option<&str>,
+    doris_catalog: &str,
+    iceberg_catalog: &str,
+    jdbc_catalog: &str,
+    schema: Option<&str>,
+) -> CatalogSnapshot {
+    let mut merged = CatalogSnapshot::default();
+
+    if !proto_dirs.is_empty() {
+        let proto_opts = ProtoCatalogSyncOptions {
+            default_metalake: metalake.map(str::to_string),
+            doris_catalog: doris_catalog.to_string(),
+            iceberg_catalog: iceberg_catalog.to_string(),
+            default_schema: schema.map(str::to_string),
+        };
+        let path_refs: Vec<&Path> = proto_dirs.iter().map(Path::new).collect();
+        let snap =
+            sync_catalog_from_proto_dirs(&path_refs, vars, &proto_opts).unwrap_or_else(|errs| {
+                for e in errs {
+                    eprintln!("proto contract error: {e}");
+                }
+                process::exit(1);
+            });
+        merged.tables.extend(snap.tables);
+    }
+
+    if !atlas_hcl_dirs.is_empty() {
+        let hcl_opts = AtlasHclSyncOptions {
+            default_metalake: metalake.map(str::to_string),
+            default_catalog: Some(jdbc_catalog.to_string()),
+            default_schema: schema.map(str::to_string),
+            tenant_schema_prefix: None,
+            storage: StorageKind::Jdbc,
+        };
+        let path_refs: Vec<&Path> = atlas_hcl_dirs.iter().map(Path::new).collect();
+        let snap =
+            sync_catalog_from_atlas_hcl_dirs(&path_refs, vars, &hcl_opts).unwrap_or_else(|errs| {
+                for e in errs {
+                    eprintln!("atlas-hcl contract error: {e}");
+                }
+                process::exit(1);
+            });
+        merged.tables.extend(snap.tables);
+    }
+
+    if let Some(cat_path) = contract_catalog {
+        let raw = fs::read_to_string(cat_path).unwrap_or_else(|e| {
+            eprintln!("error reading `{cat_path}`: {e}");
             process::exit(1);
+        });
+        let snap = parse_catalog_toml(&raw).unwrap_or_else(|e| {
+            eprintln!("error parsing `{cat_path}`: {e}");
+            process::exit(1);
+        });
+        merged.tables.extend(snap.tables);
+    }
+
+    merged
+}
+
+fn print_contract_drift_report(report: &ContractDriftReport) {
+    if report.is_clean() {
+        println!(
+            "NO_CONTRACT_DRIFT: {} table(s) match contract cleanly",
+            report.matched_tables
+        );
+        return;
+    }
+
+    println!(
+        "CONTRACT_DRIFT: matched={}, missing_tables={}, extra_tables={}, table_diffs={}",
+        report.matched_tables,
+        report.missing_tables.len(),
+        report.extra_tables.len(),
+        report.table_diffs.len()
+    );
+    for t in &report.missing_tables {
+        println!("  MISSING_TABLE: {t}");
+    }
+    for t in &report.extra_tables {
+        println!("  EXTRA_TABLE: {t}");
+    }
+    for td in &report.table_diffs {
+        println!("  TABLE {} ({}):", td.table, td.storage);
+        for col in &td.missing_columns {
+            println!("    - missing column `{col}`");
         }
+        for col in &td.extra_columns {
+            println!("    + extra column `{col}`");
+        }
+        for tm in &td.type_mismatches {
+            println!(
+                "    ~ type mismatch `{}`: expected {}, actual {}",
+                tm.column, tm.expected_type, tm.actual_type
+            );
+        }
+        for nm in &td.nullability_mismatches {
+            println!(
+                "    ~ nullability mismatch `{}`: expected nullable={}, actual nullable={}",
+                nm.column, nm.expected_nullable, nm.actual_nullable
+            );
+        }
+    }
+}
+
+pub(crate) fn cmd_drift(args: &[String]) {
+    let (project_root, flags): (Option<&Path>, &[String]) = match args.first() {
+        Some(first) if !first.starts_with('-') => (Some(Path::new(first)), &args[1..]),
+        _ => (None, args),
     };
 
+    let mut env_override: Option<String> = None;
+    let mut vars: BTreeMap<String, String> = BTreeMap::new();
     let mut model_query: Option<String> = None;
     let mut live_ddl_path: Option<String> = None;
+    let mut proto_dirs: Vec<String> = Vec::new();
+    let mut atlas_hcl_dirs: Vec<String> = Vec::new();
+    let mut contract_catalog: Option<String> = None;
+    let mut ddl_dirs: Vec<String> = Vec::new();
+    let mut iceberg_catalogs: BTreeSet<String> = BTreeSet::new();
+    let mut jdbc_catalog: Option<String> = None;
+    let mut catalog: Option<String> = None;
+    let mut schema: Option<String> = None;
+    let mut strict = false;
+    let mut json_mode = false;
     let mut doris = DorisCliOpts::default();
 
     let mut i = 0;
@@ -178,24 +410,69 @@ pub(crate) fn cmd_drift(root: &Path, flags: &[String]) {
             i += consumed;
             continue;
         }
+        let next_val = || {
+            flags.get(i + 1).cloned().unwrap_or_else(|| {
+                eprintln!("error: `{flag}` requires a value");
+                process::exit(2);
+            })
+        };
         match flag {
+            "--env" => {
+                env_override = Some(next_val());
+                i += 2;
+            }
+            "--var" => {
+                let pair = next_val();
+                parse_var_arg(&pair, &mut vars);
+                i += 2;
+            }
             "--model" => {
-                if let Some(v) = flags.get(i + 1) {
-                    model_query = Some(v.clone());
-                    i += 2;
-                } else {
-                    eprintln!("error: `--model` requires a value");
-                    process::exit(2);
-                }
+                model_query = Some(next_val());
+                i += 2;
             }
             "--live-ddl" => {
-                if let Some(v) = flags.get(i + 1) {
-                    live_ddl_path = Some(v.clone());
-                    i += 2;
-                } else {
-                    eprintln!("error: `--live-ddl` requires a value");
-                    process::exit(2);
-                }
+                live_ddl_path = Some(next_val());
+                i += 2;
+            }
+            "--proto-dir" => {
+                proto_dirs.push(next_val());
+                i += 2;
+            }
+            "--atlas-hcl-dir" => {
+                atlas_hcl_dirs.push(next_val());
+                i += 2;
+            }
+            "--contract-catalog" => {
+                contract_catalog = Some(next_val());
+                i += 2;
+            }
+            "--ddl-dir" => {
+                ddl_dirs.push(next_val());
+                i += 2;
+            }
+            "--iceberg-catalog" => {
+                iceberg_catalogs.insert(next_val().to_ascii_lowercase());
+                i += 2;
+            }
+            "--jdbc-catalog" => {
+                jdbc_catalog = Some(next_val().to_ascii_lowercase());
+                i += 2;
+            }
+            "--catalog" => {
+                catalog = Some(next_val());
+                i += 2;
+            }
+            "--schema" => {
+                schema = Some(next_val());
+                i += 2;
+            }
+            "--strict" => {
+                strict = true;
+                i += 1;
+            }
+            "--json" => {
+                json_mode = true;
+                i += 1;
             }
             other => {
                 eprintln!("error: unknown flag `{other}`");
@@ -204,18 +481,78 @@ pub(crate) fn cmd_drift(root: &Path, flags: &[String]) {
         }
     }
 
+    let has_contract =
+        !proto_dirs.is_empty() || !atlas_hcl_dirs.is_empty() || contract_catalog.is_some();
+
+    // Mode C: Standalone contract vs DDL directories
+    if project_root.is_none() || (!ddl_dirs.is_empty() && model_query.is_none()) {
+        if !has_contract || ddl_dirs.is_empty() {
+            eprintln!(
+                "error: standalone `drift` requires a contract source (--proto-dir, --atlas-hcl-dir, or --contract-catalog) and at least one --ddl-dir"
+            );
+            process::exit(2);
+        }
+        let doris_cat = catalog.as_deref().unwrap_or("internal");
+        let ice_cat = iceberg_catalogs
+            .iter()
+            .next()
+            .map(String::as_str)
+            .unwrap_or("azra_lake");
+        let jdbc_cat = jdbc_catalog.as_deref().unwrap_or("clinical_oltp");
+        let expected = load_contract_snapshot(
+            &proto_dirs,
+            &atlas_hcl_dirs,
+            contract_catalog.as_deref(),
+            &vars,
+            None,
+            doris_cat,
+            ice_cat,
+            jdbc_cat,
+            schema.as_deref(),
+        );
+        let ddl_opts = DdlCatalogSyncOptions {
+            default_metalake: None,
+            default_catalog: Some(doris_cat.to_string()),
+            default_schema: schema.clone(),
+            iceberg_catalogs,
+        };
+        let ddl_refs: Vec<&Path> = ddl_dirs.iter().map(Path::new).collect();
+        let actual = sync_catalog_from_ddl_dirs_with_options(&ddl_refs, &vars, &ddl_opts)
+            .unwrap_or_else(|errs| {
+                for e in errs {
+                    eprintln!("ddl catalog-sync error: {e}");
+                }
+                process::exit(1);
+            });
+        let report = diff_catalog_snapshots(&expected, &actual);
+        if json_mode {
+            println!("{}", report.to_json());
+        } else {
+            print_contract_drift_report(&report);
+        }
+        if report.has_breaking_drift() || (strict && !report.is_clean()) {
+            process::exit(1);
+        }
+        return;
+    }
+
+    let root = project_root.expect("project_root checked above");
+    let project = match load_project_with_vars(root, env_override.as_deref(), &vars) {
+        Ok(p) => p,
+        Err(errs) => {
+            for e in errs {
+                eprintln!("{e}");
+            }
+            process::exit(1);
+        }
+    };
+
     let Some(model_name) = model_query else {
         eprintln!(
-            "error: `drift` requires `--model <name>` and either `--live-ddl <sql_file>` or `--doris-host <host>`"
+            "error: `drift` requires `--model <name>` and `--live-ddl <sql_file>`, `--doris-host <host>`, or a contract flag (`--proto-dir`/`--atlas-hcl-dir`/`--contract-catalog`)"
         );
         process::exit(2);
     };
-    if live_ddl_path.is_none() && doris.host.is_none() {
-        eprintln!(
-            "error: `drift` requires either `--live-ddl <sql_file>` or `--doris-host <host>`"
-        );
-        process::exit(2);
-    }
 
     let query_lower = model_name.to_ascii_lowercase();
     let loaded_model = project
@@ -229,6 +566,113 @@ pub(crate) fn cmd_drift(root: &Path, flags: &[String]) {
             eprintln!("error: model `{model_name}` not found in project");
             process::exit(1);
         });
+
+    let env_name = env_override.unwrap_or_else(|| project.config.default_env.clone());
+    let ctx = MacroContext::default_for_env(&env_name, "");
+    let plan = build_dry_run_plan(&project, &env_name, &ctx).unwrap_or_else(|e| {
+        eprintln!("plan error: {}", e.join("; "));
+        process::exit(1);
+    });
+    let fqn = loaded_model.canonical_name.display_fqn();
+    let planned_cols = plan
+        .models
+        .iter()
+        .find(|m| m.name == fqn)
+        .map(planned_to_column_metas)
+        .unwrap_or_default();
+
+    // Mode B: Project model vs contract
+    if has_contract {
+        let doris_cat = catalog
+            .as_deref()
+            .or(project.config.default_catalog.as_deref())
+            .unwrap_or("internal");
+        let ice_cat = iceberg_catalogs
+            .iter()
+            .next()
+            .map(String::as_str)
+            .unwrap_or("azra_lake");
+        let jdbc_cat = jdbc_catalog.as_deref().unwrap_or("clinical_oltp");
+        let expected = load_contract_snapshot(
+            &proto_dirs,
+            &atlas_hcl_dirs,
+            contract_catalog.as_deref(),
+            &project.effective_vars,
+            project.config.default_metalake.as_deref(),
+            doris_cat,
+            ice_cat,
+            jdbc_cat,
+            schema.as_deref(),
+        );
+
+        let target_cat = loaded_model.canonical_name.catalog.as_deref();
+        let target_sch = loaded_model.canonical_name.schema.as_deref();
+        let target_tbl = loaded_model.canonical_name.table.as_str();
+        let found_meta = expected
+            .tables
+            .get(&loaded_model.canonical_name)
+            .or_else(|| {
+                expected
+                    .tables
+                    .iter()
+                    .find(|(k, _)| {
+                        k.catalog.as_deref() == target_cat
+                            && k.schema.as_deref() == target_sch
+                            && k.table == target_tbl
+                    })
+                    .or_else(|| {
+                        expected.tables.iter().find(|(k, _)| {
+                            k.schema.as_deref() == target_sch && k.table == target_tbl
+                        })
+                    })
+                    .or_else(|| expected.tables.iter().find(|(k, _)| k.table == target_tbl))
+                    .map(|(_, v)| v)
+            });
+
+        let report = match found_meta {
+            None => ContractDriftReport {
+                matched_tables: 0,
+                missing_tables: vec![fqn.clone()],
+                extra_tables: Vec::new(),
+                table_diffs: Vec::new(),
+            },
+            Some(meta) => {
+                let diff =
+                    diff_table_against_contract(&fqn, meta.storage, &meta.columns, &planned_cols);
+                if diff.is_empty() {
+                    ContractDriftReport {
+                        matched_tables: 1,
+                        ..ContractDriftReport::default()
+                    }
+                } else {
+                    ContractDriftReport {
+                        matched_tables: 0,
+                        missing_tables: Vec::new(),
+                        extra_tables: Vec::new(),
+                        table_diffs: vec![diff],
+                    }
+                }
+            }
+        };
+
+        if json_mode {
+            println!("{}", report.to_json());
+        } else {
+            print_contract_drift_report(&report);
+        }
+        if report.has_breaking_drift() || (strict && !report.is_clean()) {
+            process::exit(1);
+        }
+        return;
+    }
+
+    // Mode A: Doris physical DDL drift (--live-ddl or --doris-host)
+    if live_ddl_path.is_none() && doris.host.is_none() {
+        eprintln!(
+            "error: `drift` requires either `--live-ddl <sql_file>`, `--doris-host <host>`, or a contract flag"
+        );
+        process::exit(2);
+    }
 
     let doris_spec = match &loaded_model.def.header.storage {
         Some(StorageSpec::Doris(d)) => d.clone(),
@@ -245,26 +689,14 @@ pub(crate) fn cmd_drift(root: &Path, flags: &[String]) {
         }
     };
 
-    let ctx = MacroContext::default_for_env(&project.config.default_env, "");
-    let plan =
-        build_dry_run_plan(&project, &project.config.default_env, &ctx).unwrap_or_else(|e| {
-            eprintln!("plan error: {}", e.join("; "));
-            process::exit(1);
-        });
-    let fqn = loaded_model.canonical_name.display_fqn();
-    let planned_cols = plan
-        .models
-        .iter()
-        .find(|m| m.name == fqn)
-        .map(planned_to_column_metas)
-        .unwrap_or_default();
-
     let report = if let Some(ddl_file) = live_ddl_path {
         let live_ddl = fs::read_to_string(&ddl_file).unwrap_or_else(|e| {
             eprintln!("error reading `{ddl_file}`: {e}");
             process::exit(1);
         });
-        detect_doris_drift_from_ddl(&fqn, &doris_spec, &planned_cols, &live_ddl)
+        let rendered_live_ddl =
+            karst_syntax::interpolate_template_vars(&live_ddl, &project.effective_vars);
+        detect_doris_drift_from_ddl(&fqn, &doris_spec, &planned_cols, &rendered_live_ddl)
     } else {
         let mut exec = open_executor(false, &doris);
         detect_doris_drift(exec.as_mut(), &fqn, &doris_spec, &planned_cols)
@@ -273,6 +705,32 @@ pub(crate) fn cmd_drift(root: &Path, flags: &[String]) {
         eprintln!("drift error: {e}");
         process::exit(1);
     });
+
+    if json_mode {
+        let (status_str, details): (&str, Vec<JsonValue>) = match &report.status {
+            DriftStatus::NoDrift => ("no_drift", Vec::new()),
+            DriftStatus::OnlineAlter(stmts) => (
+                "online_alter",
+                stmts.iter().cloned().map(JsonValue::String).collect(),
+            ),
+            DriftStatus::ImmutableRebuild(reasons) => (
+                "immutable_rebuild",
+                reasons.iter().cloned().map(JsonValue::String).collect(),
+            ),
+        };
+        let mut obj = BTreeMap::new();
+        obj.insert("table".to_string(), JsonValue::String(fqn.clone()));
+        obj.insert(
+            "status".to_string(),
+            JsonValue::String(status_str.to_string()),
+        );
+        obj.insert("details".to_string(), JsonValue::Array(details));
+        println!("{}", JsonValue::Object(obj).to_json_string());
+        if matches!(report.status, DriftStatus::ImmutableRebuild(_)) {
+            process::exit(1);
+        }
+        return;
+    }
 
     match report.status {
         DriftStatus::NoDrift => {
@@ -295,20 +753,13 @@ pub(crate) fn cmd_drift(root: &Path, flags: &[String]) {
 }
 
 pub(crate) fn cmd_export_steps(root: &Path, flags: &[String]) {
-    let mut project = match load_project(root) {
-        Ok(p) => p,
-        Err(errs) => {
-            for e in errs {
-                eprintln!("{e}");
-            }
-            process::exit(1);
-        }
-    };
-
-    let mut env_name = project.config.default_env.clone();
+    let mut env_override: Option<String> = None;
+    let mut vars: BTreeMap<String, String> = BTreeMap::new();
     let mut state_path: Option<String> = None;
     let mut live_ddl_dir: Option<String> = None;
-    let mut workflow_id = format!("env-apply-{env_name}");
+    let mut workflow_id_override: Option<String> = None;
+    let mut start_override: Option<String> = None;
+    let mut end_override: Option<String> = None;
     let mut cutoff_override: Option<String> = None;
     let mut evict_hot_before: Option<String> = None;
     let mut restate = false;
@@ -316,7 +767,6 @@ pub(crate) fn cmd_export_steps(root: &Path, flags: &[String]) {
     let mut plugin_paths: Vec<String> = Vec::new();
     let mut task_queue = "karst-exec".to_string();
     let mut doris_profile: Option<String> = None;
-    let mut ctx = MacroContext::default_for_env(&env_name, "");
 
     let mut i = 0;
     while i < flags.len() {
@@ -329,9 +779,12 @@ pub(crate) fn cmd_export_steps(root: &Path, flags: &[String]) {
         };
         match flag {
             "--env" => {
-                env_name = next_val();
-                ctx.env = env_name.clone();
-                workflow_id = format!("env-apply-{env_name}");
+                env_override = Some(next_val());
+                i += 2;
+            }
+            "--var" => {
+                let pair = next_val();
+                parse_var_arg(&pair, &mut vars);
                 i += 2;
             }
             "--state" => {
@@ -339,19 +792,15 @@ pub(crate) fn cmd_export_steps(root: &Path, flags: &[String]) {
                 i += 2;
             }
             "--start" => {
-                let v = next_val();
-                ctx.start_ts = v.clone();
-                ctx.start_ds = v.chars().take(10).collect();
+                start_override = Some(next_val());
                 i += 2;
             }
             "--end" => {
-                let v = next_val();
-                ctx.end_ts = v.clone();
-                ctx.end_ds = v.chars().take(10).collect();
+                end_override = Some(next_val());
                 i += 2;
             }
             "--workflow-id" => {
-                workflow_id = next_val();
+                workflow_id_override = Some(next_val());
                 i += 2;
             }
             "--cutoff" => {
@@ -391,6 +840,27 @@ pub(crate) fn cmd_export_steps(root: &Path, flags: &[String]) {
                 process::exit(2);
             }
         }
+    }
+
+    let mut project = match load_project_with_vars(root, env_override.as_deref(), &vars) {
+        Ok(p) => p,
+        Err(errs) => {
+            for e in errs {
+                eprintln!("{e}");
+            }
+            process::exit(1);
+        }
+    };
+    let env_name = env_override.unwrap_or_else(|| project.config.default_env.clone());
+    let workflow_id = workflow_id_override.unwrap_or_else(|| format!("env-apply-{env_name}"));
+    let mut ctx = MacroContext::default_for_env(&env_name, "");
+    if let Some(v) = start_override {
+        ctx.start_ts = v.clone();
+        ctx.start_ds = v.chars().take(10).collect();
+    }
+    if let Some(v) = end_override {
+        ctx.end_ts = v.clone();
+        ctx.end_ds = v.chars().take(10).collect();
     }
 
     if doris_profile.is_none() {
@@ -489,6 +959,8 @@ pub(crate) fn cmd_exec_step(flags: &[String]) {
     let mut payload_path: Option<String> = None;
     let mut project_path: Option<String> = None;
     let mut state_path: Option<String> = None;
+    let mut env_override: Option<String> = None;
+    let mut vars: BTreeMap<String, String> = BTreeMap::new();
     let mut dry_run = false;
     let mut doris = DorisCliOpts::default();
 
@@ -515,6 +987,24 @@ pub(crate) fn cmd_exec_step(flags: &[String]) {
                     i += 2;
                 } else {
                     eprintln!("error: `--project` requires a value");
+                    process::exit(2);
+                }
+            }
+            "--env" => {
+                if let Some(v) = flags.get(i + 1) {
+                    env_override = Some(v.clone());
+                    i += 2;
+                } else {
+                    eprintln!("error: `--env` requires a value");
+                    process::exit(2);
+                }
+            }
+            "--var" => {
+                if let Some(pair) = flags.get(i + 1) {
+                    parse_var_arg(pair, &mut vars);
+                    i += 2;
+                } else {
+                    eprintln!("error: `--var` requires `KEY=VAL`");
                     process::exit(2);
                 }
             }
@@ -556,9 +1046,10 @@ pub(crate) fn cmd_exec_step(flags: &[String]) {
         process::exit(1);
     });
 
+    let effective_env = env_override.unwrap_or_else(|| req.env_name.clone());
     let custom_audits = project_path
         .map(|dir| {
-            load_project(Path::new(&dir))
+            load_project_with_vars(Path::new(&dir), Some(&effective_env), &vars)
                 .unwrap_or_else(|errs| {
                     eprintln!("project load error `{dir}`: {}", errs.join("; "));
                     process::exit(1);

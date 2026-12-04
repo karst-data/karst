@@ -3436,3 +3436,843 @@ fn cli_starrocks_transpile_stats_and_lsp_linked_editing() {
     }
     assert!(found_linked, "expected id=2 linkedEditingRange response");
 }
+
+#[test]
+fn cli_phase5a_template_vars_offline_ddl_catalog_sync_and_doris_policy_lint() {
+    let tmp = TempDir::new("karst_phase5a");
+    let ddl_dir = tmp.path().join("migrations");
+    fs::create_dir_all(&ddl_dir).unwrap();
+
+    let templated_sql = ddl_dir.join("20261201_consents.sql");
+    fs::write(
+        &templated_sql,
+        r#"
+CREATE TABLE IF NOT EXISTS internal.tenant_${TENANT_SLUG}.part2_consents (
+  id VARCHAR(64) NOT NULL,
+  embedding ARRAY<FLOAT> NOT NULL,
+  INDEX idx_vec (embedding) USING ANN PROPERTIES ("index_type" = "hnsw", "metric_type" = "cosine", "dim" = "1536")
+) ENGINE=OLAP
+UNIQUE KEY(id)
+DISTRIBUTED BY HASH(id) BUCKETS ${TENANT_BUCKETS}
+PROPERTIES ("replication_num" = "3");
+
+CREATE TABLE iceberg.tenant_${TENANT_SLUG}.audit_log (
+  id STRING NOT NULL,
+  detail STRING NULL
+)
+PARTITION BY (days(id));
+"#,
+    )
+    .unwrap();
+
+    // 1. `karst parse <file>` without and with `--var`
+    let parse_raw = run_karst(&["parse", templated_sql.to_str().unwrap()]);
+    assert!(
+        parse_raw.status.success(),
+        "raw template parse failed: stderr={}",
+        stderr_str(&parse_raw)
+    );
+    let parse_vars = run_karst(&[
+        "parse",
+        templated_sql.to_str().unwrap(),
+        "--var",
+        "TENANT_SLUG=acme",
+        "--var",
+        "TENANT_BUCKETS=8",
+    ]);
+    assert!(
+        parse_vars.status.success(),
+        "interpolated parse failed: stderr={}",
+        stderr_str(&parse_vars)
+    );
+    assert!(stdout_str(&parse_vars).contains("tenant_acme"));
+
+    // 2. `karst catalog-sync --ddl-dir <dir> --var ... --out <catalog.toml>`
+    let cat_out = tmp.path().join("catalog.toml");
+    let sync_out = run_karst(&[
+        "catalog-sync",
+        "--ddl-dir",
+        ddl_dir.to_str().unwrap(),
+        "--var",
+        "TENANT_SLUG=acme",
+        "--var",
+        "TENANT_BUCKETS=8",
+        "--out",
+        cat_out.to_str().unwrap(),
+    ]);
+    assert!(
+        sync_out.status.success(),
+        "catalog-sync --ddl-dir failed: stderr={}",
+        stderr_str(&sync_out)
+    );
+    let cat_toml = fs::read_to_string(&cat_out).unwrap();
+    assert!(cat_toml.contains("internal.tenant_acme.part2_consents"));
+    assert!(cat_toml.contains("iceberg.tenant_acme.audit_log"));
+    assert!(cat_toml.contains("storage = \"iceberg\""));
+
+    // 3. `karst lint --doris-policy --json` passes on compliant dir, flags K007 on JSONB / ARRAY<VARIANT>
+    let lint_clean = run_karst(&[
+        "lint",
+        ddl_dir.to_str().unwrap(),
+        "--doris-policy",
+        "--json",
+    ]);
+    assert!(
+        lint_clean.status.success(),
+        "expected compliant dir lint to pass: stdout={} stderr={}",
+        stdout_str(&lint_clean),
+        stderr_str(&lint_clean)
+    );
+
+    let bad_sql = tmp.path().join("bad_types.sql");
+    fs::write(
+        &bad_sql,
+        r#"
+CREATE TABLE internal.bronze.bad_events (
+  id BIGINT NOT NULL,
+  raw_json JSONB NULL,
+  variants ARRAY<VARIANT> NULL
+) ENGINE=OLAP
+DUPLICATE KEY(id)
+DISTRIBUTED BY HASH(id) BUCKETS 4;
+"#,
+    )
+    .unwrap();
+    let lint_bad = run_karst(&[
+        "lint",
+        bad_sql.to_str().unwrap(),
+        "--doris-policy",
+        "--json",
+    ]);
+    assert!(
+        !lint_bad.status.success(),
+        "expected K007 forbidden-type error on JSONB / ARRAY<VARIANT>"
+    );
+    let bad_json = parse_json(&stdout_str(&lint_bad)).expect("parse lint json");
+    assert_eq!(
+        bad_json.get("error_count").and_then(JsonValue::as_i64),
+        Some(2)
+    );
+    let diags = bad_json
+        .get("diagnostics")
+        .and_then(JsonValue::as_array)
+        .expect("diagnostics array");
+    assert!(diags
+        .iter()
+        .all(|d| d.get("rule").and_then(JsonValue::as_str) == Some("K007")));
+}
+
+#[test]
+fn cli_phase5b_multitenant_vars_lifecycle_and_iceberg_detection() {
+    let tmp = TempDir::new("karst_phase5b");
+    let mt_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/multi_tenant");
+    let ddl_dir = mt_dir.join("ddl");
+
+    // 1. Offline catalog-sync detects `azra_lake` Iceberg vs `internal` Doris
+    let cat_out = tmp.path().join("catalog.toml");
+    let sync_out = run_karst(&[
+        "catalog-sync",
+        "--ddl-dir",
+        ddl_dir.to_str().unwrap(),
+        "--var",
+        "TENANT_SLUG=acme",
+        "--var",
+        "TENANT_BUCKETS=16",
+        "--out",
+        cat_out.to_str().unwrap(),
+    ]);
+    assert!(
+        sync_out.status.success(),
+        "catalog-sync failed: stderr={}",
+        stderr_str(&sync_out)
+    );
+    let cat_toml = fs::read_to_string(&cat_out).unwrap();
+    assert!(cat_toml.contains("name = \"azra_lake.tenant_acme.patients\"\nstorage = \"iceberg\""));
+    assert!(
+        cat_toml.contains("name = \"internal.tenant_acme.patients\"\nstorage = \"doris_internal\"")
+    );
+
+    // 2. `karst validate` with `--var`
+    let val_out = run_karst(&[
+        "validate",
+        mt_dir.to_str().unwrap(),
+        "--var",
+        "TENANT_SLUG=acme",
+        "--json",
+    ]);
+    assert!(
+        val_out.status.success(),
+        "validate failed: stdout={} stderr={}",
+        stdout_str(&val_out),
+        stderr_str(&val_out)
+    );
+    let val_json = parse_json(&stdout_str(&val_out)).unwrap();
+    assert_eq!(val_json.get("ok").and_then(JsonValue::as_bool), Some(true));
+
+    // 3. `karst plan --env prod --var TENANT_SLUG=acme --json`
+    let plan_out = run_karst(&[
+        "plan",
+        mt_dir.to_str().unwrap(),
+        "--env",
+        "prod",
+        "--var",
+        "TENANT_SLUG=acme",
+        "--json",
+    ]);
+    assert!(
+        plan_out.status.success(),
+        "plan failed: stdout={} stderr={}",
+        stdout_str(&plan_out),
+        stderr_str(&plan_out)
+    );
+    assert!(stdout_str(&plan_out).contains("internal.tenant_acme.silver_patients"));
+
+    // 4. `karst render --env prod --var TENANT_SLUG=acme` uses `[environments.prod.vars]` BUCKETS=32
+    let render_out = run_karst(&[
+        "render",
+        mt_dir.to_str().unwrap(),
+        "--env",
+        "prod",
+        "--var",
+        "TENANT_SLUG=acme",
+    ]);
+    assert!(
+        render_out.status.success(),
+        "render failed: stderr={}",
+        stderr_str(&render_out)
+    );
+    let rendered = stdout_str(&render_out);
+    assert!(rendered.contains("tenant_acme"));
+    assert!(rendered.contains("BUCKETS 32"));
+
+    // 5. `karst ci-check` passes cleanly with `--var` overrides
+    let ci_out = run_karst(&[
+        "ci-check",
+        mt_dir.to_str().unwrap(),
+        "--var",
+        "TENANT_SLUG=acme",
+        "--var",
+        "TENANT_BUCKETS=16",
+        "--json",
+    ]);
+    assert!(
+        ci_out.status.success(),
+        "ci-check failed: stdout={} stderr={}",
+        stdout_str(&ci_out),
+        stderr_str(&ci_out)
+    );
+    let ci_json = parse_json(&stdout_str(&ci_out)).unwrap();
+    assert_eq!(
+        ci_json.get("passed").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+}
+
+#[test]
+fn cli_phase5c_multidir_catalog_sync_var_audit_test_and_lsp_hover() {
+    let tmp = TempDir::new("karst_phase5c");
+    let dir1 = tmp.path().join("platform_ddl");
+    let dir2 = tmp.path().join("tenant_ddl");
+    fs::create_dir_all(&dir1).unwrap();
+    fs::create_dir_all(&dir2).unwrap();
+
+    fs::write(
+        dir1.join("shared.sql"),
+        r#"
+CREATE TABLE internal.platform.lookup_codes (
+  code VARCHAR(32) NOT NULL
+) ENGINE=OLAP
+DUPLICATE KEY(code)
+DISTRIBUTED BY HASH(code) BUCKETS 4;
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir2.join("events.sql"),
+        r#"
+CREATE TABLE azra_lake.tenant_${TENANT_SLUG}.events (
+  id VARCHAR(64) NOT NULL
+) PROPERTIES ("compression_codec" = "zstd");
+"#,
+    )
+    .unwrap();
+
+    // 1. Repeatable `--ddl-dir` merges tables from both directories
+    let cat_out = tmp.path().join("merged_catalog.toml");
+    let sync_out = run_karst(&[
+        "catalog-sync",
+        "--ddl-dir",
+        dir1.to_str().unwrap(),
+        "--ddl-dir",
+        dir2.to_str().unwrap(),
+        "--var",
+        "TENANT_SLUG=acme",
+        "--var",
+        "TENANT_BUCKETS=8",
+        "--out",
+        cat_out.to_str().unwrap(),
+    ]);
+    assert!(
+        sync_out.status.success(),
+        "multi-dir catalog-sync failed: stderr={}",
+        stderr_str(&sync_out)
+    );
+    let cat_toml = fs::read_to_string(&cat_out).unwrap();
+    assert!(cat_toml.contains("internal.platform.lookup_codes"));
+    assert!(cat_toml.contains("azra_lake.tenant_acme.events"));
+    assert!(cat_toml.contains("storage = \"iceberg\""));
+
+    // 2. `karst audit` and `karst test` with `--var TENANT_SLUG=acme`
+    let mt_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/multi_tenant");
+    let audit_out = run_karst(&[
+        "audit",
+        mt_dir.to_str().unwrap(),
+        "--var",
+        "TENANT_SLUG=acme",
+        "--render-only",
+        "--json",
+    ]);
+    assert!(
+        audit_out.status.success(),
+        "audit --var failed: stdout={} stderr={}",
+        stdout_str(&audit_out),
+        stderr_str(&audit_out)
+    );
+    let audit_stdout = stdout_str(&audit_out);
+    assert!(
+        audit_stdout.contains("internal.tenant_acme.silver_patients"),
+        "got {audit_stdout}"
+    );
+
+    let test_out = run_karst(&[
+        "test",
+        mt_dir.to_str().unwrap(),
+        "--var",
+        "TENANT_SLUG=acme",
+        "--render-only",
+    ]);
+    assert!(
+        test_out.status.success(),
+        "test --var failed: stderr={}",
+        stderr_str(&test_out)
+    );
+
+    // 3. `karst lsp` stdio hover on `${TENANT_SLUG}` in `examples/multi_tenant/models/silver_patients.sql`
+    let mt_canon = fs::canonicalize(&mt_dir).unwrap();
+    let root_uri = format!("file://{}", mt_canon.display());
+    let silver_path = mt_canon.join("models/silver_patients.sql");
+    let silver_uri = format!("file://{}", silver_path.display());
+    let silver_src = fs::read_to_string(&silver_path).unwrap();
+    let line_idx = silver_src
+        .lines()
+        .position(|l| l.contains("${TENANT_SLUG}"))
+        .unwrap();
+    let col = silver_src
+        .lines()
+        .nth(line_idx)
+        .unwrap()
+        .find("${TENANT_SLUG}")
+        .unwrap()
+        + 3;
+
+    let payload = format!(
+        "{}{}{}{}{}",
+        frame_lsp(&format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"rootUri":"{root_uri}","capabilities":{{}}}}}}"#
+        )),
+        frame_lsp(&format!(
+            r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"{silver_uri}","languageId":"sql","version":1,"text":{}}}}}}}"#,
+            JsonValue::String(silver_src).to_json_string()
+        )),
+        frame_lsp(&format!(
+            r#"{{"jsonrpc":"2.0","id":2,"method":"textDocument/hover","params":{{"textDocument":{{"uri":"{silver_uri}"}},"position":{{"line":{line_idx},"character":{col}}}}}}}"#
+        )),
+        frame_lsp(r#"{"jsonrpc":"2.0","id":3,"method":"shutdown","params":null}"#),
+        frame_lsp(r#"{"jsonrpc":"2.0","method":"exit","params":null}"#),
+    );
+    let mut child = Command::new(karst_bin())
+        .arg("lsp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn karst lsp");
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(payload.as_bytes())
+        .unwrap();
+    let lsp_out = child.wait_with_output().unwrap();
+    assert!(lsp_out.status.success());
+    let mut reader = std::io::BufReader::new(std::io::Cursor::new(lsp_out.stdout));
+    let mut found_hover = false;
+    while let Some(msg) = read_lsp_message(&mut reader).unwrap() {
+        let json = parse_json(&msg).unwrap();
+        if json.get("id").and_then(JsonValue::as_i64) == Some(2) {
+            let val = json
+                .get("result")
+                .and_then(|r| r.get("contents"))
+                .and_then(|c| c.get("value"))
+                .and_then(JsonValue::as_str)
+                .unwrap_or("");
+            assert!(val.contains("demo"), "expected var hover value, got {val}");
+            found_hover = true;
+        }
+    }
+    assert!(found_hover, "expected id=2 hover response");
+}
+
+#[test]
+fn cli_phase5d_admin_ddl_and_templated_unit_test_render() {
+    let tmp = TempDir::new("karst_phase5d");
+    let ddl_dir = tmp.path().join("admin_and_tables");
+    fs::create_dir_all(&ddl_dir).unwrap();
+
+    fs::write(
+        ddl_dir.join("01_admin.sql"),
+        r#"
+CREATE WORKLOAD GROUP IF NOT EXISTS etl_ingest PROPERTIES ("max_cpu_percent" = "30");
+CREATE DATABASE IF NOT EXISTS azra_lake.terminology;
+CREATE USER IF NOT EXISTS 'atc_ingest'@'%' IDENTIFIED BY '${INGEST_PW}';
+GRANT SELECT_PRIV, LOAD_PRIV ON azra_lake.terminology.atc_codes TO 'atc_ingest'@'%';
+SET PROPERTY FOR 'atc_ingest' 'default_workload_group' = 'etl_ingest';
+"#,
+    )
+    .unwrap();
+    fs::write(
+        ddl_dir.join("02_tables.sql"),
+        r#"
+CREATE TABLE IF NOT EXISTS azra_lake.terminology.atc_codes (
+  code VARCHAR(16) NOT NULL,
+  name VARCHAR(512) NULL
+);
+CREATE TABLE IF NOT EXISTS internal.tenant_${TENANT_SLUG}.notes (
+  id VARCHAR(64) NOT NULL
+) ENGINE=OLAP
+UNIQUE KEY(id)
+DISTRIBUTED BY HASH(id) BUCKETS ${TENANT_BUCKETS};
+ALTER TABLE internal.tenant_${TENANT_SLUG}.notes ADD COLUMN body STRING NULL;
+"#,
+    )
+    .unwrap();
+
+    // 1. Offline catalog-sync succeeds on files mixing cluster/admin DDL + CREATE TABLE + ALTER
+    let cat_out = tmp.path().join("catalog.toml");
+    let sync_out = run_karst(&[
+        "catalog-sync",
+        "--ddl-dir",
+        ddl_dir.to_str().unwrap(),
+        "--var",
+        "INGEST_PW=secret",
+        "--var",
+        "TENANT_SLUG=acme",
+        "--var",
+        "TENANT_BUCKETS=8",
+        "--out",
+        cat_out.to_str().unwrap(),
+    ]);
+    assert!(
+        sync_out.status.success(),
+        "catalog-sync with admin DDL failed: stderr={}",
+        stderr_str(&sync_out)
+    );
+    let cat_toml = fs::read_to_string(&cat_out).unwrap();
+    assert!(cat_toml.contains("azra_lake.terminology.atc_codes"));
+    assert!(cat_toml.contains("internal.tenant_acme.notes"));
+
+    // 2. `karst test examples/multi_tenant --var TENANT_SLUG=acme --render-only` renders CTE test
+    let mt_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/multi_tenant");
+    let test_out = run_karst(&[
+        "test",
+        mt_dir.to_str().unwrap(),
+        "--var",
+        "TENANT_SLUG=acme",
+        "--render-only",
+    ]);
+    assert!(
+        test_out.status.success(),
+        "templated unit test render failed: stderr={}",
+        stderr_str(&test_out)
+    );
+    let test_sql = stdout_str(&test_out);
+    assert!(
+        test_sql.contains("internal.tenant_acme.silver_patients"),
+        "got {test_sql}"
+    );
+    assert!(
+        test_sql.contains("internal_tenant_acme_patients"),
+        "got {test_sql}"
+    );
+    assert!(test_sql.contains("MRN-001"), "got {test_sql}");
+}
+
+#[test]
+fn cli_phase5e_unified_ddl_atlas_proto_catalog_sync() {
+    let tmp = TempDir::new("karst_phase5e");
+    let ddl_dir = tmp.path().join("ddl");
+    let hcl_dir = tmp.path().join("hcl");
+    let proto_dir = tmp.path().join("proto");
+    let proj_dir = tmp.path().join("proj");
+    fs::create_dir_all(&ddl_dir).unwrap();
+    fs::create_dir_all(&hcl_dir).unwrap();
+    fs::create_dir_all(&proto_dir).unwrap();
+    fs::create_dir_all(proj_dir.join("models")).unwrap();
+
+    fs::write(
+        ddl_dir.join("01_rollup.sql"),
+        r#"
+CREATE EXTERNAL CATALOG IF NOT EXISTS azra_lake PROPERTIES ("type" = "iceberg");
+CREATE TABLE IF NOT EXISTS azra_lake.terminology.icd10_codes (
+  code VARCHAR(32) NOT NULL,
+  description VARCHAR(512) NULL
+);
+UPDATE azra_lake.terminology.icd10_codes SET description = 'x' WHERE code NOT LIKE 'Z%';
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        hcl_dir.join("schema.hcl"),
+        r#"
+schema "tenant" {}
+table "tenantservice__entitlements" {
+  schema = schema.tenant
+  column "singleton" {
+    type = boolean
+    null = false
+  }
+  column "tier" {
+    type = text
+    null = false
+  }
+}
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        proto_dir.join("patient_notes.proto"),
+        r#"
+syntax = "proto3";
+package azra.clinical.v1;
+
+message PatientNoteRecord {
+  option (azra.common.v1.table_meta) = {
+    table_name: "patient_notes"
+    database_scope: LAKEHOUSE_DATABASE_SCOPE_TENANT
+    sync_tier: LAKEHOUSE_SYNC_TIER_WHOLE_TABLE
+    writer_service: "hl7-ingest-worker"
+  };
+  string patient_id = 1 [(azra.common.v1.column_meta) = {
+    doris_type: "VARCHAR(64)"
+    iceberg_type: "STRING"
+    nullable: false
+  }];
+  string primary_icd10_code = 2 [(azra.common.v1.column_meta) = {
+    doris_type: "VARCHAR(32)"
+    iceberg_type: "STRING"
+  }];
+}
+"#,
+    )
+    .unwrap();
+
+    let catalog_path = proj_dir.join("catalog.toml");
+    let sync_out = run_karst(&[
+        "catalog-sync",
+        "--ddl-dir",
+        ddl_dir.to_str().unwrap(),
+        "--atlas-hcl-dir",
+        hcl_dir.to_str().unwrap(),
+        "--proto-dir",
+        proto_dir.to_str().unwrap(),
+        "--var",
+        "TENANT_SLUG=acme",
+        "--out",
+        catalog_path.to_str().unwrap(),
+    ]);
+    assert!(
+        sync_out.status.success(),
+        "unified catalog-sync failed: stderr={}",
+        stderr_str(&sync_out)
+    );
+
+    let catalog_toml = fs::read_to_string(&catalog_path).unwrap();
+    assert!(catalog_toml.contains("storage = \"doris_internal\""));
+    assert!(catalog_toml.contains("storage = \"iceberg\""));
+    assert!(catalog_toml.contains("storage = \"jdbc\""));
+    assert!(catalog_toml.contains("azra_lake.terminology.icd10_codes"));
+    assert!(catalog_toml.contains("internal.tenant_acme.patient_notes"));
+    assert!(catalog_toml.contains("clinical_oltp.tenant_acme.tenantservice__entitlements"));
+
+    fs::write(
+        proj_dir.join("karst.toml"),
+        r#"
+name = "unified_azra"
+default_catalog = "internal"
+catalog_file = "catalog.toml"
+
+[vars]
+TENANT_SLUG = "acme"
+TENANT_BUCKETS = "8"
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        proj_dir.join("models/patient_notes_enriched.ksql"),
+        r#"
+MODEL (
+  name internal.tenant_${TENANT_SLUG}.patient_notes_enriched,
+  kind FULL,
+  storage DORIS (
+    key DUPLICATE (patient_id),
+    distributed_by HASH(patient_id) BUCKETS ${TENANT_BUCKETS}
+  )
+);
+
+SELECT
+  n.patient_id,
+  i.description AS icd_desc,
+  e.tier AS entitlement_tier
+FROM internal.tenant_${TENANT_SLUG}.patient_notes AS n
+LEFT JOIN azra_lake.terminology.icd10_codes AS i
+  ON n.primary_icd10_code = i.code
+CROSS JOIN clinical_oltp.tenant_${TENANT_SLUG}.tenantservice__entitlements AS e;
+"#,
+    )
+    .unwrap();
+
+    let val_out = run_karst(&["validate", proj_dir.to_str().unwrap(), "--json"]);
+    assert!(
+        val_out.status.success(),
+        "karst validate across doris+iceberg+jdbc failed: stderr={}\nstdout={}",
+        stderr_str(&val_out),
+        stdout_str(&val_out)
+    );
+}
+
+#[test]
+fn cli_phase5f_contract_drift_proto_vs_ddl_and_model_vs_contract() {
+    let tmp = TempDir::new("karst_phase5f_drift");
+    let proto_dir = tmp.path().join("proto");
+    let ddl_clean = tmp.path().join("ddl_clean");
+    let ddl_drifted = tmp.path().join("ddl_drifted");
+    let proj_dir = tmp.path().join("proj");
+    fs::create_dir_all(&proto_dir).unwrap();
+    fs::create_dir_all(&ddl_clean).unwrap();
+    fs::create_dir_all(&ddl_drifted).unwrap();
+    fs::create_dir_all(proj_dir.join("models")).unwrap();
+
+    fs::write(
+        proto_dir.join("records.proto"),
+        r#"
+syntax = "proto3";
+package azra.clinical.v1;
+
+message PatientScoreRecord {
+  option (azra.common.v1.table_meta) = {
+    table_name: "patient_scores"
+    database_scope: LAKEHOUSE_DATABASE_SCOPE_TENANT
+    sync_tier: LAKEHOUSE_SYNC_TIER_WHOLE_TABLE
+  };
+  string patient_id = 1 [(azra.common.v1.column_meta) = {
+    doris_type: "VARCHAR(64)"
+    iceberg_type: "STRING"
+    nullable: false
+  }];
+  int32 score = 2 [(azra.common.v1.column_meta) = {
+    doris_type: "INT"
+    iceberg_type: "INT"
+    nullable: false
+  }];
+}
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        ddl_clean.join("01_patient_scores.sql"),
+        r#"
+CREATE TABLE IF NOT EXISTS internal.tenant_${TENANT_SLUG}.patient_scores (
+  patient_id VARCHAR(64) NOT NULL,
+  score INT NOT NULL
+) ENGINE=OLAP
+UNIQUE KEY(patient_id)
+DISTRIBUTED BY HASH(patient_id) BUCKETS 8;
+
+CREATE TABLE IF NOT EXISTS azra_lake.tenant_${TENANT_SLUG}.patient_scores (
+  patient_id STRING NOT NULL,
+  score INT NOT NULL
+);
+"#,
+    )
+    .unwrap();
+
+    // 1. Clean `--proto-dir` vs `--ddl-dir --json` exits 0 and matches both catalogs
+    let clean_out = run_karst(&[
+        "drift",
+        "--proto-dir",
+        proto_dir.to_str().unwrap(),
+        "--ddl-dir",
+        ddl_clean.to_str().unwrap(),
+        "--var",
+        "TENANT_SLUG=acme",
+        "--json",
+    ]);
+    assert!(
+        clean_out.status.success(),
+        "clean contract drift failed: stderr={}\nstdout={}",
+        stderr_str(&clean_out),
+        stdout_str(&clean_out)
+    );
+    let clean_json = parse_json(&stdout_str(&clean_out)).expect("clean drift json");
+    assert_eq!(
+        clean_json.get("matched_tables").and_then(JsonValue::as_i64),
+        Some(2)
+    );
+    assert_eq!(
+        clean_json.get("is_clean").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        clean_json
+            .get("has_breaking_drift")
+            .and_then(JsonValue::as_bool),
+        Some(false)
+    );
+
+    // 2. Drifted `--proto-dir` vs `--ddl-dir --json` exits 1 and surfaces type & column diff
+    fs::write(
+        ddl_drifted.join("01_patient_scores.sql"),
+        r#"
+CREATE TABLE IF NOT EXISTS internal.tenant_${TENANT_SLUG}.patient_scores (
+  patient_id VARCHAR(64) NOT NULL
+) ENGINE=OLAP
+UNIQUE KEY(patient_id)
+DISTRIBUTED BY HASH(patient_id) BUCKETS 8;
+
+CREATE TABLE IF NOT EXISTS azra_lake.tenant_${TENANT_SLUG}.patient_scores (
+  patient_id BIGINT NOT NULL,
+  score DOUBLE NOT NULL
+);
+"#,
+    )
+    .unwrap();
+
+    let drifted_out = run_karst(&[
+        "drift",
+        "--proto-dir",
+        proto_dir.to_str().unwrap(),
+        "--ddl-dir",
+        ddl_drifted.to_str().unwrap(),
+        "--var",
+        "TENANT_SLUG=acme",
+        "--json",
+    ]);
+    assert!(
+        !drifted_out.status.success(),
+        "drifted contract should exit non-zero"
+    );
+    let drifted_json = parse_json(&stdout_str(&drifted_out)).expect("drifted json");
+    assert_eq!(
+        drifted_json
+            .get("has_breaking_drift")
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    let diffs = drifted_json
+        .get("table_diffs")
+        .and_then(JsonValue::as_array)
+        .expect("table_diffs array");
+    assert_eq!(diffs.len(), 2);
+
+    // 3. Project model vs `--proto-dir --json`
+    fs::write(
+        proj_dir.join("karst.toml"),
+        r#"
+name = "contract_proj"
+default_catalog = "internal"
+
+[vars]
+TENANT_SLUG = "acme"
+"#,
+    )
+    .unwrap();
+    fs::write(
+        proj_dir.join("models/patient_scores.sql"),
+        r#"
+MODEL (
+  name internal.tenant_${TENANT_SLUG}.patient_scores,
+  kind FULL,
+  storage DORIS (
+    key UNIQUE (patient_id),
+    distributed_by HASH(patient_id) BUCKETS 8
+  )
+);
+
+SELECT
+  CAST('p1' AS VARCHAR(64)) AS patient_id,
+  CAST(42 AS INT) AS score;
+"#,
+    )
+    .unwrap();
+
+    let model_out = run_karst(&[
+        "drift",
+        proj_dir.to_str().unwrap(),
+        "--model",
+        "patient_scores",
+        "--proto-dir",
+        proto_dir.to_str().unwrap(),
+        "--strict",
+        "--json",
+    ]);
+    assert!(
+        model_out.status.success(),
+        "model vs proto drift failed: stderr={}\nstdout={}",
+        stderr_str(&model_out),
+        stdout_str(&model_out)
+    );
+    let model_json = parse_json(&stdout_str(&model_out)).expect("model drift json");
+    assert_eq!(
+        model_json.get("matched_tables").and_then(JsonValue::as_i64),
+        Some(1)
+    );
+
+    // 4. Existing Mode A `--live-ddl --json`
+    let live_ddl = tmp.path().join("live.sql");
+    fs::write(
+        &live_ddl,
+        r#"
+CREATE TABLE internal.tenant_acme.patient_scores (
+  patient_id VARCHAR(64) NOT NULL,
+  score INT NULL
+) ENGINE=OLAP
+UNIQUE KEY(patient_id)
+DISTRIBUTED BY HASH(patient_id) BUCKETS 8;
+"#,
+    )
+    .unwrap();
+    let live_out = run_karst(&[
+        "drift",
+        proj_dir.to_str().unwrap(),
+        "--model",
+        "patient_scores",
+        "--live-ddl",
+        live_ddl.to_str().unwrap(),
+        "--json",
+    ]);
+    assert!(
+        live_out.status.success(),
+        "live-ddl json drift failed: stderr={}\nstdout={}",
+        stderr_str(&live_out),
+        stdout_str(&live_out)
+    );
+    let live_json = parse_json(&stdout_str(&live_out)).expect("live drift json");
+    assert_eq!(
+        live_json.get("status").and_then(JsonValue::as_str),
+        Some("no_drift")
+    );
+}

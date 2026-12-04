@@ -78,6 +78,7 @@ const fn item_span(item: &FileItem) -> Span {
             Statement::RefreshMaterializedView(r) => r.span,
             Statement::Insert(i) => i.span,
             Statement::AlterTableBranch(a) => a.span,
+            Statement::AdminDdl { span, .. } => *span,
             Statement::Error(sp) => *sp,
         },
         FileItem::Error(sp) => *sp,
@@ -289,21 +290,22 @@ fn format_doris_distribution(dist: &DorisDistribution, normalize: bool, out: &mu
             out.push_str("HASH(");
             format_ident_list(columns, normalize, out);
             out.push_str(") BUCKETS ");
-            format_doris_buckets(*buckets, out);
+            format_doris_buckets(buckets, out);
         }
         DorisDistribution::Random { buckets } => {
             out.push_str("RANDOM BUCKETS ");
-            format_doris_buckets(*buckets, out);
+            format_doris_buckets(buckets, out);
         }
     }
 }
 
-fn format_doris_buckets(b: DorisBuckets, out: &mut String) {
+fn format_doris_buckets(b: &DorisBuckets, out: &mut String) {
     match b {
         DorisBuckets::Count(n) => {
             let _ = write!(out, "{n}");
         }
         DorisBuckets::Auto => out.push_str("AUTO"),
+        DorisBuckets::Template(t) => out.push_str(t),
     }
 }
 
@@ -443,6 +445,7 @@ fn format_statement(stmt: &Statement, normalize: bool, out: &mut String) {
         Statement::RefreshMaterializedView(rmv) => format_refresh_mv(rmv, normalize, out),
         Statement::Insert(ins) => format_insert(ins, normalize, out),
         Statement::AlterTableBranch(alt) => format_alter_branch(alt, normalize, out),
+        Statement::AdminDdl { sql, .. } => out.push_str(sql),
         Statement::Error(_) => out.push_str("/* <statement-error> */"),
     }
 }
@@ -1015,8 +1018,11 @@ fn format_expr(expr: &Expr, normalize: bool, out: &mut String) {
                 BinaryOperator::And => " AND ",
                 BinaryOperator::Or => " OR ",
                 BinaryOperator::Like => " LIKE ",
+                BinaryOperator::NotLike => " NOT LIKE ",
                 BinaryOperator::Ilike => " ILIKE ",
+                BinaryOperator::NotIlike => " NOT ILIKE ",
                 BinaryOperator::Regexp => " REGEXP ",
+                BinaryOperator::NotRegexp => " NOT REGEXP ",
                 BinaryOperator::MatchAny => " MATCH_ANY ",
                 BinaryOperator::MatchAll => " MATCH_ALL ",
                 BinaryOperator::MatchPhrase => " MATCH_PHRASE ",

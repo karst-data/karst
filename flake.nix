@@ -12,15 +12,18 @@
         pkgs = import nixpkgs { inherit system; };
       in
       {
-        packages.default = pkgs.rustPlatform.buildRustPackage {
-          pname = "karst";
-          version = "0.1.0";
-          src = ./.;
-          cargoLock.lockFile = ./Cargo.lock;
-          cargoBuildFlags = [ "-p" "karst-cli" ];
-          nativeBuildInputs = [ pkgs.pkg-config ];
-          buildInputs = [ pkgs.sqlite ];
-          doCheck = false;
+        packages = {
+          default = pkgs.rustPlatform.buildRustPackage {
+            pname = "karst";
+            version = "0.1.0";
+            src = ./.;
+            cargoLock.lockFile = ./Cargo.lock;
+            cargoBuildFlags = [ "-p" "karst-cli" ];
+            nativeBuildInputs = [ pkgs.pkg-config ];
+            buildInputs = [ pkgs.sqlite ];
+            doCheck = false;
+          };
+          karst = self.packages.${system}.default;
         };
 
         apps.default = flake-utils.lib.mkApp {
@@ -42,6 +45,7 @@
           ];
 
           shellHook = ''
+            export PATH="$PWD/target/release:$PWD/target/debug:$PATH"
             echo "karst development shell"
             echo "  Rust:  $(rustc --version)"
             echo "  Cargo: $(cargo --version)"

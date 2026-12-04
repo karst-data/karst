@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 use std::process;
@@ -8,13 +9,33 @@ use karst_semantics::{
 use karst_syntax::ast::{
     Expr, FileItem, Hint, ModelDef, Query, SetExpr, Statement, StorageSpec, TableWithJoins,
 };
-use karst_syntax::{format_sql, normalize_file, parse_file};
+use karst_syntax::{format_sql, interpolate_template_vars, normalize_file, parse_file};
 
 use crate::common::*;
 
-pub(crate) fn cmd_parse(path: &str, source: &str) {
-    let parsed = parse_file(source);
-    let has_errors = report_diagnostics(path, source, &parsed.diagnostics);
+pub(crate) fn cmd_parse(path: &str, source: &str, flags: &[String]) {
+    let mut vars = BTreeMap::new();
+    let mut i = 0;
+    while i < flags.len() {
+        match flags[i].as_str() {
+            "--var" => {
+                let Some(pair) = flags.get(i + 1) else {
+                    eprintln!("error: `--var` requires `KEY=VAL`");
+                    process::exit(2);
+                };
+                parse_var_arg(pair, &mut vars);
+                i += 2;
+            }
+            other => {
+                eprintln!("error: unknown flag `{other}`");
+                process::exit(2);
+            }
+        }
+    }
+
+    let rendered = interpolate_template_vars(source, &vars);
+    let parsed = parse_file(&rendered);
+    let has_errors = report_diagnostics(path, &rendered, &parsed.diagnostics);
     println!("Parsed {} item(s) from {path}:", parsed.value.len());
     for (idx, item) in parsed.value.iter().enumerate() {
         println!("  [{idx}] {item:#?}");
