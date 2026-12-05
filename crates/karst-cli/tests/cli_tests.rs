@@ -4286,7 +4286,7 @@ fn cli_version_and_stdout_help_contracts() {
             "`karst {flag}` should succeed, stderr={}",
             stderr_str(&out)
         );
-        assert_eq!(stdout_str(&out).trim(), "karst 0.2.0");
+        assert_eq!(stdout_str(&out).trim(), "karst 0.2.1");
         assert!(
             stderr_str(&out).is_empty(),
             "`karst {flag}` must not write to stderr"

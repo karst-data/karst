@@ -171,3 +171,111 @@ PROPERTIES ('replication_num' = '3');
     );
     assert_eq!(reparsed.value.len(), parsed.value.len());
 }
+
+#[test]
+fn parses_and_round_trips_doris_4x_mv_refresh_triggers() {
+    let sql = r#"
+CREATE MATERIALIZED VIEW IF NOT EXISTS internal.gold.mv_schedule_5m
+BUILD IMMEDIATE
+REFRESH AUTO ON SCHEDULE EVERY 5 MINUTE
+DISTRIBUTED BY HASH(id) BUCKETS 8
+AS
+SELECT id FROM internal.silver.events;
+
+CREATE MATERIALIZED VIEW internal.gold.mv_schedule_starts
+BUILD DEFERRED
+REFRESH COMPLETE ON SCHEDULE EVERY 1 HOUR STARTS '2026-01-01 00:00:00'
+DISTRIBUTED BY RANDOM BUCKETS AUTO
+AS
+SELECT id FROM internal.silver.events;
+
+CREATE MATERIALIZED VIEW internal.gold.mv_on_commit
+REFRESH AUTO ON COMMIT
+DISTRIBUTED BY HASH(id) BUCKETS AUTO
+AS
+SELECT id FROM internal.silver.events;
+
+CREATE MATERIALIZED VIEW internal.gold.mv_on_manual
+REFRESH COMPLETE ON MANUAL
+DISTRIBUTED BY HASH(id) BUCKETS AUTO
+AS
+SELECT id FROM internal.silver.events;
+"#;
+
+    let parsed = parse_file(sql);
+    assert!(
+        parsed.diagnostics.is_empty(),
+        "unexpected diagnostics: {:?}",
+        parsed.diagnostics
+    );
+    assert_eq!(parsed.value.len(), 4);
+
+    let expected = [
+        ("AUTO", "ON SCHEDULE EVERY 5 MINUTE"),
+        (
+            "COMPLETE",
+            "ON SCHEDULE EVERY 1 HOUR STARTS '2026-01-01 00:00:00'",
+        ),
+        ("AUTO", "ON COMMIT"),
+        ("COMPLETE", "ON MANUAL"),
+    ];
+
+    for (idx, (exp_policy, exp_trigger)) in expected.iter().enumerate() {
+        let FileItem::Statement(Statement::CreateMaterializedView(mv)) = &parsed.value[idx] else {
+            panic!("expected CreateMaterializedView at index {idx}");
+        };
+        assert_eq!(mv.refresh_policy.as_deref(), Some(*exp_policy));
+        assert_eq!(mv.refresh_trigger.as_deref(), Some(*exp_trigger));
+    }
+
+    let formatted = format_sql(sql);
+    assert!(
+        formatted.diagnostics.is_empty(),
+        "format diagnostics: {:?}",
+        formatted.diagnostics
+    );
+    let reparsed = parse_file(&formatted.value);
+    assert!(
+        reparsed.diagnostics.is_empty(),
+        "re-parse diagnostics: {:?}\nformatted:\n{}",
+        reparsed.diagnostics,
+        formatted.value
+    );
+    assert_eq!(reparsed.value.len(), parsed.value.len());
+
+    for (idx, (exp_policy, exp_trigger)) in expected.iter().enumerate() {
+        let FileItem::Statement(Statement::CreateMaterializedView(mv)) = &reparsed.value[idx]
+        else {
+            panic!("expected reparsed CreateMaterializedView at index {idx}");
+        };
+        assert_eq!(mv.refresh_policy.as_deref(), Some(*exp_policy));
+        assert_eq!(mv.refresh_trigger.as_deref(), Some(*exp_trigger));
+    }
+}
+
+#[test]
+fn rejects_invalid_doris_4x_mv_refresh_triggers() {
+    let invalid_on_trigger = r#"
+CREATE MATERIALIZED VIEW internal.gold.mv_bad_on
+REFRESH AUTO ON BOGUS
+AS
+SELECT 1;
+"#;
+    let parsed_bad_on = parse_file(invalid_on_trigger);
+    assert!(
+        !parsed_bad_on.diagnostics.is_empty(),
+        "expected parse error for REFRESH AUTO ON BOGUS"
+    );
+
+    let invalid_unit = r#"
+CREATE MATERIALIZED VIEW internal.gold.mv_bad_unit
+REFRESH AUTO ON SCHEDULE EVERY 5 BOGUS
+AS
+SELECT 1;
+"#;
+    let parsed_bad_unit = parse_file(invalid_unit);
+    assert!(
+        !parsed_bad_unit.diagnostics.is_empty(),
+        "expected parse error for REFRESH AUTO ON SCHEDULE EVERY 5 BOGUS"
+    );
+}
