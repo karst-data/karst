@@ -62,6 +62,7 @@ nix build
 
 ```sh
 # All commands below run with `karst` on PATH (or substitute `cargo run -q -p karst-cli -- ...` before installing).
+karst --version
 # Scaffold a project, inspect model DAG (full or subgraph), plan, and trace column lineage
 # See also `examples/multi_tenant/` for `[vars]` and `[environments.<env>.vars]` templating.
 karst init my_project
@@ -96,7 +97,7 @@ karst audit examples/lakehouse [--model <name>] [--env <env>] [--var KEY=VAL] [-
 karst catalog-sync --gravitino <url> --metalake <ml> --catalog <cat> --schema <sch>
 karst catalog-sync [--ddl-dir platform_ddl/]... [--atlas-hcl-dir schemas/]... [--proto-dir proto/]... --var TENANT_SLUG=acme --var TENANT_BUCKETS=8 [--iceberg-catalog azra_lake] [--jdbc-catalog clinical_oltp] --out catalog.toml
 karst drift examples/lakehouse --model <name> [--env <env>] [--var KEY=VAL] <--live-ddl <sql_file> | --doris-host <h> | --proto-dir <dir> | --atlas-hcl-dir <dir> | --contract-catalog <toml>> [--strict] [--json]
-karst drift --proto-dir proto/ --ddl-dir ddls/ --var TENANT_SLUG=acme [--strict] [--json]
+karst drift --proto-dir proto/ --ddl-dir ddls/ --var TENANT_SLUG=acme [--ignore-tables <csv>] [--strict] [--json]
 karst stream-load data.csv --database <db> --table <tbl> --fe-host <h> [--dry-run]
 karst fmt examples/lakehouse/models [--check | --write]
 karst transpile query.sql --from <postgres|spark|hive|trino|snowflake|bigquery|clickhouse|duckdb|mysql|redshift|tsql|oracle|databricks|sqlite|starrocks|doris> --explain

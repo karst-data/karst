@@ -244,11 +244,82 @@ fn find_matching_actual<'a>(
         .find(|(k, _)| canonical_no_metalake_key(k) == exp_key)
 }
 
+/// Match `text` against a simple `*` / `?` wildcard `pattern` (both pre-lowercased).
+fn matches_glob(text: &str, pattern: &str) -> bool {
+    let t: Vec<char> = text.chars().collect();
+    let p: Vec<char> = pattern.chars().collect();
+    let (mut ti, mut pi) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti = 0usize;
+
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            ti += 1;
+            pi += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_pi = Some(pi);
+            star_ti = ti;
+            pi += 1;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+/// Match a table's FQN (`catalog.schema.table`) or bare `table` name against a
+/// case-insensitive glob `pattern` (`*` and `?` supported). Patterns containing `.`
+/// match against the full qualified name; bare patterns match either form.
+#[must_use]
+pub fn matches_table_pattern(table_fqn: &str, bare_table: &str, pattern: &str) -> bool {
+    let trimmed = pattern.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let pat = trimmed.to_ascii_lowercase();
+    let fqn = table_fqn.to_ascii_lowercase();
+    if pat.contains('.') {
+        matches_glob(&fqn, &pat)
+    } else {
+        let bare = bare_table.to_ascii_lowercase();
+        matches_glob(&fqn, &pat) || matches_glob(&bare, &pat)
+    }
+}
+
+fn is_table_ignored(table_ref: &CanonicalTableRef, ignore_patterns: &[String]) -> bool {
+    if ignore_patterns.is_empty() {
+        return false;
+    }
+    let fqn = table_ref.display_fqn();
+    ignore_patterns
+        .iter()
+        .any(|pat| matches_table_pattern(&fqn, &table_ref.table, pat))
+}
+
 /// Compare an expected contract `CatalogSnapshot` against an actual `CatalogSnapshot`.
 #[must_use]
 pub fn diff_catalog_snapshots(
     expected: &CatalogSnapshot,
     actual: &CatalogSnapshot,
+) -> ContractDriftReport {
+    diff_catalog_snapshots_with_ignore(expected, actual, &[])
+}
+
+/// Compare an expected contract `CatalogSnapshot` against an actual `CatalogSnapshot`,
+/// skipping any expected or extra table matching `ignore_patterns`.
+#[must_use]
+pub fn diff_catalog_snapshots_with_ignore(
+    expected: &CatalogSnapshot,
+    actual: &CatalogSnapshot,
+    ignore_patterns: &[String],
 ) -> ContractDriftReport {
     let mut matched_tables = 0usize;
     let mut missing_tables = Vec::new();
@@ -256,10 +327,16 @@ pub fn diff_catalog_snapshots(
     let mut matched_actual_keys = BTreeSet::new();
 
     for (exp_ref, exp_meta) in &expected.tables {
+        if is_table_ignored(exp_ref, ignore_patterns) {
+            continue;
+        }
         match find_matching_actual(exp_ref, actual) {
             None => missing_tables.push(exp_ref.display_fqn()),
             Some((act_ref, act_meta)) => {
                 matched_actual_keys.insert(act_ref.clone());
+                if is_table_ignored(act_ref, ignore_patterns) {
+                    continue;
+                }
                 let diff = diff_table_against_contract(
                     &exp_ref.display_fqn(),
                     exp_meta.storage,
@@ -277,7 +354,7 @@ pub fn diff_catalog_snapshots(
 
     let mut extra_tables = Vec::new();
     for act_ref in actual.tables.keys() {
-        if !matched_actual_keys.contains(act_ref) {
+        if !matched_actual_keys.contains(act_ref) && !is_table_ignored(act_ref, ignore_patterns) {
             extra_tables.push(act_ref.display_fqn());
         }
     }

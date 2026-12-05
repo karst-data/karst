@@ -37,3 +37,34 @@ jobs:
         run: |
           go mod tidy
           go vet ./...
+
+  static-musl:
+    name: static musl Linux binary (x86_64)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install musl toolchain
+        run: sudo apt-get update && sudo apt-get install -y musl-tools unzip curl
+      - name: Install Rust toolchain with musl target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+      - name: Build static SQLite amalgamation and karst musl binary
+        env:
+          KARST_SQLITE_STATIC: "1"
+          RUSTFLAGS: "-C target-feature=+crt-static"
+        run: |
+          set -euo pipefail
+          curl -fsSL https://www.sqlite.org/2026/sqlite-amalgamation-3540100.zip -o sqlite-amalgamation.zip
+          echo "0a9c8e34352dad46006aa82836d5383bff9dc6bc9ce5a60553c05aa30e6ad1f9  sqlite-amalgamation.zip" | sha256sum -c -
+          unzip -q sqlite-amalgamation.zip -d sqlite-src
+          mkdir -p sqlite-build
+          musl-gcc -O2 -DSQLITE_THREADSAFE=1 -DSQLITE_OMIT_LOAD_EXTENSION -c sqlite-src/sqlite-amalgamation-3540100/sqlite3.c -o sqlite-build/sqlite3.o
+          ar rcs sqlite-build/libsqlite3.a sqlite-build/sqlite3.o
+          export KARST_SQLITE_LIB_DIR="$PWD/sqlite-build"
+          cargo build --release --locked --target x86_64-unknown-linux-musl -p karst-cli
+          bin="target/x86_64-unknown-linux-musl/release/karst"
+          file "$bin" | grep -qi "static"
+          expected_ver=$(cargo metadata --no-deps --format-version 1 | python3 -c "import json,sys; print(next(p['version'] for p in json.load(sys.stdin)['packages'] if p['name']=='karst-cli'))")
+          test "$("$bin" --version)" = "karst $expected_ver"
+          "$bin" --help | grep -q "USAGE:"

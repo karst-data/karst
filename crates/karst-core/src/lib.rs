@@ -22,8 +22,9 @@ pub use atlas_hcl::{
 pub use catalog_file::{parse_catalog_toml, render_catalog_toml};
 pub use config::{parse_karst_toml, EnvConfig, ProjectConfig};
 pub use contract_drift::{
-    diff_catalog_snapshots, diff_table_against_contract, ColumnNullabilityMismatch,
-    ColumnTypeMismatch, ContractDriftReport, TableContractDiff,
+    diff_catalog_snapshots, diff_catalog_snapshots_with_ignore, diff_table_against_contract,
+    matches_table_pattern, ColumnNullabilityMismatch, ColumnTypeMismatch, ContractDriftReport,
+    TableContractDiff,
 };
 pub use dag::{build_dag, parse_duration_hours, validate_project, ModelNode, ProjectDag};
 pub use fingerprint::{

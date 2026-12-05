@@ -4276,3 +4276,185 @@ DISTRIBUTED BY HASH(patient_id) BUCKETS 8;
         Some("no_drift")
     );
 }
+
+#[test]
+fn cli_version_and_stdout_help_contracts() {
+    for flag in ["--version", "-V", "version"] {
+        let out = run_karst(&[flag]);
+        assert!(
+            out.status.success(),
+            "`karst {flag}` should succeed, stderr={}",
+            stderr_str(&out)
+        );
+        assert_eq!(stdout_str(&out).trim(), "karst 0.2.0");
+        assert!(
+            stderr_str(&out).is_empty(),
+            "`karst {flag}` must not write to stderr"
+        );
+    }
+
+    for flag in ["--help", "-h", "help"] {
+        let out = run_karst(&[flag]);
+        assert!(
+            out.status.success(),
+            "`karst {flag}` should succeed, stderr={}",
+            stderr_str(&out)
+        );
+        assert!(
+            stdout_str(&out).contains("USAGE:"),
+            "`karst {flag}` must print USAGE to stdout"
+        );
+        assert!(
+            stdout_str(&out).contains("--ignore-tables"),
+            "`karst {flag}` usage must document --ignore-tables"
+        );
+        assert!(
+            stderr_str(&out).is_empty(),
+            "`karst {flag}` must not write USAGE to stderr"
+        );
+    }
+
+    let missing = run_karst(&["parse"]);
+    assert_eq!(missing.status.code(), Some(2));
+    assert!(
+        stderr_str(&missing).contains("missing path argument")
+            && stderr_str(&missing).contains("USAGE:"),
+        "missing path should print error + USAGE to stderr"
+    );
+
+    let bad = run_karst(&["nonexistent-subcmd", "Cargo.toml"]);
+    assert_eq!(bad.status.code(), Some(2));
+    assert!(
+        stderr_str(&bad).contains("unknown subcommand") && stderr_str(&bad).contains("USAGE:"),
+        "unknown subcommand should print error + USAGE to stderr"
+    );
+}
+
+#[test]
+fn cli_drift_ignore_tables_filters_drifted_and_extra_tables() {
+    let tmp = TempDir::new("karst_cli_drift_ignore");
+    let proto_dir = tmp.path().join("proto");
+    let ddl_dir = tmp.path().join("ddl");
+    fs::create_dir_all(&proto_dir).unwrap();
+    fs::create_dir_all(&ddl_dir).unwrap();
+
+    fs::write(
+        proto_dir.join("records.proto"),
+        r#"
+syntax = "proto3";
+package azra.clinical.v1;
+
+message CleanEvent {
+  option (azra.common.v1.table_meta) = {
+    table_name: "clean_events"
+    database_scope: LAKEHOUSE_DATABASE_SCOPE_TENANT
+    unique_key_columns: ["id"]
+  };
+  string id = 1 [(azra.common.v1.column_meta) = {
+    doris_type: "VARCHAR(64)"
+    nullable: false
+  }];
+}
+
+message DriftedCohort {
+  option (azra.common.v1.table_meta) = {
+    table_name: "cohort_assessments"
+    database_scope: LAKEHOUSE_DATABASE_SCOPE_TENANT
+    unique_key_columns: ["id"]
+  };
+  string id = 1 [(azra.common.v1.column_meta) = {
+    doris_type: "VARCHAR(64)"
+    nullable: false
+  }];
+  int32 old_metric = 2 [(azra.common.v1.column_meta) = {
+    doris_type: "INT"
+  }];
+}
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        ddl_dir.join("01_tables.sql"),
+        r#"
+CREATE TABLE internal.tenant_${TENANT_SLUG}.clean_events (
+  id VARCHAR(64) NOT NULL
+) ENGINE=OLAP
+UNIQUE KEY(id)
+DISTRIBUTED BY HASH(id) BUCKETS 4;
+
+CREATE TABLE azra_lake.tenant_${TENANT_SLUG}.clean_events (
+  id STRING NOT NULL
+);
+
+CREATE TABLE internal.tenant_${TENANT_SLUG}.cohort_assessments (
+  id VARCHAR(64) NOT NULL,
+  renamed_metric INT NULL
+) ENGINE=OLAP
+UNIQUE KEY(id)
+DISTRIBUTED BY HASH(id) BUCKETS 4;
+
+CREATE TABLE internal.tenant_${TENANT_SLUG}.scratch_extra (
+  id VARCHAR(64) NOT NULL
+) ENGINE=OLAP
+UNIQUE KEY(id)
+DISTRIBUTED BY HASH(id) BUCKETS 4;
+"#,
+    )
+    .unwrap();
+
+    // Without --ignore-tables -> fails with drift
+    let unfiltered = run_karst(&[
+        "drift",
+        "--proto-dir",
+        proto_dir.to_str().unwrap(),
+        "--ddl-dir",
+        ddl_dir.to_str().unwrap(),
+        "--var",
+        "TENANT_SLUG=demo",
+        "--strict",
+    ]);
+    assert!(!unfiltered.status.success(), "unfiltered drift should fail");
+
+    // Ignoring only cohort_* leaves scratch_extra -> still fails in --strict
+    let partial = run_karst(&[
+        "drift",
+        "--proto-dir",
+        proto_dir.to_str().unwrap(),
+        "--ddl-dir",
+        ddl_dir.to_str().unwrap(),
+        "--var",
+        "TENANT_SLUG=demo",
+        "--ignore-tables",
+        "cohort_*",
+        "--strict",
+    ]);
+    assert!(
+        !partial.status.success(),
+        "partial ignore should still fail on unignored extra table"
+    );
+    assert!(stdout_str(&partial).contains("scratch_extra"));
+
+    // Ignoring both with repeatable --ignore-tables -> passes cleanly
+    let clean = run_karst(&[
+        "drift",
+        "--proto-dir",
+        proto_dir.to_str().unwrap(),
+        "--ddl-dir",
+        ddl_dir.to_str().unwrap(),
+        "--var",
+        "TENANT_SLUG=demo",
+        "--ignore-tables",
+        "cohort_*",
+        "--ignore-tables",
+        "internal.tenant_demo.scratch_extra",
+        "--strict",
+    ]);
+    assert!(
+        clean.status.success(),
+        "ignoring all drifted/extra tables should succeed: stdout={}\nstderr={}",
+        stdout_str(&clean),
+        stderr_str(&clean)
+    );
+    assert!(stdout_str(&clean).contains("NO_CONTRACT_DRIFT: 2 table(s) match contract cleanly"));
+}
