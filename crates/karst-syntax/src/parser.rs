@@ -949,6 +949,80 @@ impl Parser<'_> {
             }
             if self.eat_keyword(Keyword::Manual) {
                 refresh_trigger = Some("MANUAL".to_string());
+            } else if self.eat_keyword(Keyword::On) {
+                if self.eat_keyword(Keyword::Manual) {
+                    refresh_trigger = Some("ON MANUAL".to_string());
+                } else if self.is_ident_named("COMMIT") {
+                    self.advance();
+                    refresh_trigger = Some("ON COMMIT".to_string());
+                } else if self.is_ident_named("SCHEDULE") {
+                    self.advance();
+                    if !self.is_ident_named("EVERY") {
+                        let span = self.current_span();
+                        let got = self.peek_kind().describe();
+                        self.error(
+                            span,
+                            format!("expected `EVERY` after `ON SCHEDULE`, found {got}"),
+                        );
+                        return Err(());
+                    }
+                    self.advance();
+                    let interval = self.parse_number_str()?;
+                    if interval.parse::<u64>().is_err() {
+                        self.error(
+                            self.prev_span(),
+                            format!("expected integer schedule interval, found `{interval}`"),
+                        );
+                        return Err(());
+                    }
+                    let unit = self.parse_attr_ident()?.value.to_ascii_uppercase();
+                    if !matches!(
+                        unit.as_str(),
+                        "SECOND" | "MINUTE" | "HOUR" | "DAY" | "WEEK" | "MONTH" | "YEAR"
+                    ) {
+                        self.error(
+                            self.prev_span(),
+                            format!(
+                                "expected schedule unit (SECOND, MINUTE, HOUR, DAY, WEEK, MONTH, YEAR), found `{unit}`"
+                            ),
+                        );
+                        return Err(());
+                    }
+                    let mut trigger = format!("ON SCHEDULE EVERY {interval} {unit}");
+                    if self.is_ident_named("STARTS") {
+                        self.advance();
+                        let span = self.current_span();
+                        let ts = match self.peek_kind().clone() {
+                            TokenKind::StringLit(s) => {
+                                self.advance();
+                                s
+                            }
+                            other => {
+                                self.error(
+                                    span,
+                                    format!(
+                                        "expected string literal after `STARTS`, found {}",
+                                        other.describe()
+                                    ),
+                                );
+                                return Err(());
+                            }
+                        };
+                        let escaped_ts = ts.replace('\'', "''");
+                        trigger.push_str(&format!(" STARTS '{escaped_ts}'"));
+                    }
+                    refresh_trigger = Some(trigger);
+                } else {
+                    let span = self.current_span();
+                    let got = self.peek_kind().describe();
+                    self.error(
+                        span,
+                        format!(
+                            "expected `MANUAL`, `COMMIT`, or `SCHEDULE` after `ON`, found {got}"
+                        ),
+                    );
+                    return Err(());
+                }
             }
         }
 
