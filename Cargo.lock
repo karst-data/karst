@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "karst-adapter-doris"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "karst-core",
  "karst-semantics",
@@ -13,14 +13,14 @@ dependencies = [
 
 [[package]]
 name = "karst-catalog-gravitino"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "karst-semantics",
 ]
 
 [[package]]
 name = "karst-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "karst-adapter-doris",
  "karst-catalog-gravitino",
@@ -36,7 +36,7 @@ dependencies = [
 
 [[package]]
 name = "karst-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "karst-semantics",
  "karst-syntax",
@@ -44,14 +44,14 @@ dependencies = [
 
 [[package]]
 name = "karst-dialects"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "karst-syntax",
 ]
 
 [[package]]
 name = "karst-exec"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "karst-adapter-doris",
  "karst-catalog-gravitino",
@@ -63,7 +63,7 @@ dependencies = [
 
 [[package]]
 name = "karst-lsp"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "karst-catalog-gravitino",
  "karst-core",
@@ -73,14 +73,14 @@ dependencies = [
 
 [[package]]
 name = "karst-semantics"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "karst-syntax",
 ]
 
 [[package]]
 name = "karst-state"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "karst-core",
  "karst-semantics",
@@ -89,11 +89,11 @@ dependencies = [
 
 [[package]]
 name = "karst-syntax"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "karst-wasm"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "karst-catalog-gravitino",
  "karst-core",

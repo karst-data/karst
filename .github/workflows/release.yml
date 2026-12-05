@@ -19,27 +19,74 @@ jobs:
         include:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
+            is_musl: false
             install_deps: sudo apt-get update && sudo apt-get install -y libsqlite3-dev pkg-config
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
+            is_musl: false
             install_deps: sudo apt-get update && sudo apt-get install -y libsqlite3-dev pkg-config
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+            is_musl: true
+            install_deps: sudo apt-get update && sudo apt-get install -y musl-tools unzip curl
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+            is_musl: true
+            install_deps: sudo apt-get update && sudo apt-get install -y musl-tools unzip curl
           - os: macos-latest
             target: aarch64-apple-darwin
+            is_musl: false
             install_deps: ""
     steps:
       - uses: actions/checkout@v4
-      - name: Install system SQLite dependencies
+      - name: Install system SQLite / musl dependencies
         if: matrix.install_deps != ''
         run: ${{ matrix.install_deps }}
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Build static SQLite amalgamation for musl
+        if: matrix.is_musl
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -fsSL https://www.sqlite.org/2026/sqlite-amalgamation-3540100.zip -o sqlite-amalgamation.zip
+          echo "0a9c8e34352dad46006aa82836d5383bff9dc6bc9ce5a60553c05aa30e6ad1f9  sqlite-amalgamation.zip" | sha256sum -c -
+          unzip -q sqlite-amalgamation.zip -d sqlite-src
+          mkdir -p sqlite-build
+          musl-gcc -O2 -DSQLITE_THREADSAFE=1 -DSQLITE_OMIT_LOAD_EXTENSION -c sqlite-src/sqlite-amalgamation-3540100/sqlite3.c -o sqlite-build/sqlite3.o
+          ar rcs sqlite-build/libsqlite3.a sqlite-build/sqlite3.o
+      - name: Build standalone static musl karst binary
+        if: matrix.is_musl
+        shell: bash
+        env:
+          KARST_SQLITE_STATIC: "1"
+          RUSTFLAGS: "-C target-feature=+crt-static"
+        run: |
+          set -euo pipefail
+          export KARST_SQLITE_LIB_DIR="$PWD/sqlite-build"
+          cargo build --release --locked --target "${{ matrix.target }}" -p karst-cli
+          bin="target/${{ matrix.target }}/release/karst"
+          file "$bin" | grep -qi "static"
+          "$bin" --version
       - name: Build standalone karst binary
-        run: cargo build --release --locked -p karst-cli
+        if: "!matrix.is_musl"
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --release --locked -p karst-cli
+          target/release/karst --version
       - name: Package release archive
         shell: bash
         run: |
+          set -euo pipefail
           mkdir -p dist
-          cp target/release/karst dist/karst
+          if [ "${{ matrix.is_musl }}" = "true" ]; then
+            cp "target/${{ matrix.target }}/release/karst" dist/karst
+          else
+            cp target/release/karst dist/karst
+          fi
           tar -C dist -czf "karst-${{ matrix.target }}.tar.gz" karst
           if command -v sha256sum >/dev/null 2>&1; then
             sha256sum "karst-${{ matrix.target }}.tar.gz" > "karst-${{ matrix.target }}.tar.gz.sha256"

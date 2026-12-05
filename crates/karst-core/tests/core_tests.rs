@@ -1728,3 +1728,205 @@ message EventTimingRecord {
     assert!(null_of("note"));
     assert!(!null_of("forced_non_null"));
 }
+
+#[test]
+fn matches_table_pattern_globs_and_case() {
+    use karst_core::matches_table_pattern;
+
+    assert!(matches_table_pattern(
+        "internal.tenant_acme.patients",
+        "patients",
+        "patients"
+    ));
+    assert!(matches_table_pattern(
+        "internal.tenant_acme.patients",
+        "patients",
+        "PAT*"
+    ));
+    assert!(matches_table_pattern(
+        "azra_lake.terminology.cvx_codes",
+        "cvx_codes",
+        "cvx_?odes"
+    ));
+    assert!(matches_table_pattern(
+        "azra_lake.terminology.cvx_codes",
+        "cvx_codes",
+        "azra_lake.terminology.cvx_*"
+    ));
+    assert!(!matches_table_pattern(
+        "internal.terminology.cvx_codes",
+        "cvx_codes",
+        "azra_lake.terminology.*"
+    ));
+    assert!(matches_table_pattern(
+        "internal.terminology.azra_value_sets",
+        "azra_value_sets",
+        "*.terminology.*"
+    ));
+    assert!(!matches_table_pattern(
+        "internal.tenant_acme.patients",
+        "patients",
+        "   "
+    ));
+}
+
+#[test]
+fn diff_catalog_snapshots_with_ignore_filters_all_buckets() {
+    use karst_core::{diff_catalog_snapshots_with_ignore, TableContractDiff};
+    use karst_semantics::{ColumnMeta, DataType, StorageKind, TableMeta};
+    use std::collections::BTreeSet;
+
+    let mut expected = CatalogSnapshot::default();
+    let mut actual = CatalogSnapshot::default();
+
+    let clean_ref = CanonicalTableRef {
+        metalake: None,
+        catalog: Some("internal".to_string()),
+        schema: Some("tenant_acme".to_string()),
+        table: "clean_tbl".to_string(),
+    };
+    let clean_meta = TableMeta {
+        table: clean_ref.clone(),
+        storage: StorageKind::DorisInternal,
+        columns: vec![ColumnMeta {
+            name: "id".to_string(),
+            data_type: DataType::BigInt,
+            nullable: false,
+            comment: None,
+            field_id: None,
+        }],
+        partition_keys: Vec::new(),
+        properties: BTreeMap::new(),
+        tags: BTreeSet::new(),
+        upstream_version: None,
+    };
+    expected
+        .tables
+        .insert(clean_ref.clone(), clean_meta.clone());
+    actual.tables.insert(clean_ref, clean_meta);
+
+    let drifted_ref = CanonicalTableRef {
+        metalake: None,
+        catalog: Some("internal".to_string()),
+        schema: Some("tenant_acme".to_string()),
+        table: "cohort_assessments".to_string(),
+    };
+    expected.tables.insert(
+        drifted_ref.clone(),
+        TableMeta {
+            table: drifted_ref.clone(),
+            storage: StorageKind::DorisInternal,
+            columns: vec![ColumnMeta {
+                name: "old_col".to_string(),
+                data_type: DataType::Int,
+                nullable: false,
+                comment: None,
+                field_id: None,
+            }],
+            partition_keys: Vec::new(),
+            properties: BTreeMap::new(),
+            tags: BTreeSet::new(),
+            upstream_version: None,
+        },
+    );
+    actual.tables.insert(
+        drifted_ref.clone(),
+        TableMeta {
+            table: drifted_ref,
+            storage: StorageKind::DorisInternal,
+            columns: vec![ColumnMeta {
+                name: "new_col".to_string(),
+                data_type: DataType::Int,
+                nullable: false,
+                comment: None,
+                field_id: None,
+            }],
+            partition_keys: Vec::new(),
+            properties: BTreeMap::new(),
+            tags: BTreeSet::new(),
+            upstream_version: None,
+        },
+    );
+
+    let missing_ref = CanonicalTableRef {
+        metalake: None,
+        catalog: Some("internal".to_string()),
+        schema: Some("tenant_acme".to_string()),
+        table: "absent_ignored".to_string(),
+    };
+    expected.tables.insert(
+        missing_ref.clone(),
+        TableMeta {
+            table: missing_ref,
+            storage: StorageKind::DorisInternal,
+            columns: Vec::new(),
+            partition_keys: Vec::new(),
+            properties: BTreeMap::new(),
+            tags: BTreeSet::new(),
+            upstream_version: None,
+        },
+    );
+
+    let extra_ignored_ref = CanonicalTableRef {
+        metalake: None,
+        catalog: Some("azra_lake".to_string()),
+        schema: Some("tenant_acme".to_string()),
+        table: "part2_consents".to_string(),
+    };
+    let extra_kept_ref = CanonicalTableRef {
+        metalake: None,
+        catalog: Some("internal".to_string()),
+        schema: Some("tenant_acme".to_string()),
+        table: "unexpected_tbl".to_string(),
+    };
+    for er in [extra_ignored_ref, extra_kept_ref] {
+        actual.tables.insert(
+            er.clone(),
+            TableMeta {
+                table: er,
+                storage: StorageKind::DorisInternal,
+                columns: Vec::new(),
+                partition_keys: Vec::new(),
+                properties: BTreeMap::new(),
+                tags: BTreeSet::new(),
+                upstream_version: None,
+            },
+        );
+    }
+
+    let full = diff_catalog_snapshots_with_ignore(&expected, &actual, &[]);
+    assert_eq!(full.matched_tables, 1);
+    assert_eq!(full.missing_tables.len(), 1);
+    assert_eq!(full.extra_tables.len(), 2);
+    assert_eq!(full.table_diffs.len(), 1);
+    let _diff_check: &TableContractDiff = &full.table_diffs[0];
+
+    let filtered = diff_catalog_snapshots_with_ignore(
+        &expected,
+        &actual,
+        &[
+            "cohort_*".to_string(),
+            "absent_*".to_string(),
+            "azra_lake.tenant_acme.part2_consents".to_string(),
+        ],
+    );
+    assert_eq!(filtered.matched_tables, 1);
+    assert!(filtered.missing_tables.is_empty());
+    assert!(filtered.table_diffs.is_empty());
+    assert_eq!(
+        filtered.extra_tables,
+        vec!["internal.tenant_acme.unexpected_tbl".to_string()]
+    );
+
+    let clean = diff_catalog_snapshots_with_ignore(
+        &expected,
+        &actual,
+        &[
+            "cohort_*".to_string(),
+            "absent_*".to_string(),
+            "azra_lake.tenant_acme.part2_consents".to_string(),
+            "unexpected_tbl".to_string(),
+        ],
+    );
+    assert!(clean.is_clean());
+}

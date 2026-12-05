@@ -11,7 +11,7 @@ use karst_adapter_doris::{
 };
 use karst_catalog_gravitino::{GravitinoClient, HttpAuth, JsonValue};
 use karst_core::{
-    build_dry_run_plan, build_dry_run_plan_with_options, diff_catalog_snapshots,
+    build_dry_run_plan, build_dry_run_plan_with_options, diff_catalog_snapshots_with_ignore,
     diff_table_against_contract, load_project_with_vars, parse_catalog_toml, render_catalog_toml,
     sync_catalog_from_atlas_hcl_dirs, sync_catalog_from_proto_dirs, AtlasHclSyncOptions,
     ContractDriftReport, ExternalMacroEvaluator, MacroContext, PlanOptions,
@@ -401,6 +401,7 @@ pub(crate) fn cmd_drift(args: &[String]) {
     let mut schema: Option<String> = None;
     let mut strict = false;
     let mut json_mode = false;
+    let mut ignore_tables: Vec<String> = Vec::new();
     let mut doris = DorisCliOpts::default();
 
     let mut i = 0;
@@ -474,6 +475,16 @@ pub(crate) fn cmd_drift(args: &[String]) {
                 json_mode = true;
                 i += 1;
             }
+            "--ignore-tables" => {
+                let csv = next_val();
+                for part in csv.split(',') {
+                    let trimmed = part.trim();
+                    if !trimmed.is_empty() {
+                        ignore_tables.push(trimmed.to_string());
+                    }
+                }
+                i += 2;
+            }
             other => {
                 eprintln!("error: unknown flag `{other}`");
                 process::exit(2);
@@ -524,7 +535,7 @@ pub(crate) fn cmd_drift(args: &[String]) {
                 }
                 process::exit(1);
             });
-        let report = diff_catalog_snapshots(&expected, &actual);
+        let report = diff_catalog_snapshots_with_ignore(&expected, &actual, &ignore_tables);
         if json_mode {
             println!("{}", report.to_json());
         } else {
