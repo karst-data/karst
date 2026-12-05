@@ -65,5 +65,6 @@ jobs:
           cargo build --release --locked --target x86_64-unknown-linux-musl -p karst-cli
           bin="target/x86_64-unknown-linux-musl/release/karst"
           file "$bin" | grep -qi "static"
-          test "$("$bin" --version)" = "karst $(cargo metadata --no-deps --format-version 1 | python3 -c 'import json,sys; print(next(p[\"version\"] for p in json.load(sys.stdin)[\"packages\"] if p[\"name\"]==\"karst-cli\"))')"
+          expected_ver=$(cargo metadata --no-deps --format-version 1 | python3 -c "import json,sys; print(next(p['version'] for p in json.load(sys.stdin)['packages'] if p['name']=='karst-cli'))")
+          test "$("$bin" --version)" = "karst $expected_ver"
           "$bin" --help | grep -q "USAGE:"
