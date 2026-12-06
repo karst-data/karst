@@ -9,8 +9,10 @@ use karst_semantics::{
     parse_data_type, CanonicalTableRef, CatalogSnapshot, ColumnMeta, DataType, StorageKind,
     TableMeta,
 };
-use karst_syntax::ast::{CreateTableStmt, FileItem, Statement, StorageSpec};
-use karst_syntax::{interpolate_template_vars, parse_file, Severity};
+use karst_syntax::ast::{
+    ColumnDef, CreateTableStmt, FileItem, Ident, Statement, StorageSpec, TableRef,
+};
+use karst_syntax::{interpolate_template_vars, parse_file, Severity, Span};
 
 use crate::executor::SqlExecutor;
 
@@ -31,22 +33,26 @@ fn is_iceberg_property_key(key: &str) -> bool {
         || lc == "format-version"
 }
 
+fn column_def_to_meta(col: ColumnDef) -> ColumnMeta {
+    ColumnMeta {
+        name: col.name.value,
+        data_type: parse_data_type(&col.data_type).unwrap_or(DataType::String),
+        nullable: col.nullable.unwrap_or(true),
+        comment: col.comment,
+        field_id: None,
+    }
+}
+
 fn create_table_to_table_meta(
     table: CanonicalTableRef,
     create_stmt: CreateTableStmt,
     iceberg_catalogs: &BTreeSet<String>,
 ) -> TableMeta {
-    let mut columns = Vec::with_capacity(create_stmt.columns.len());
-    for col in create_stmt.columns {
-        let data_type = parse_data_type(&col.data_type).unwrap_or(DataType::String);
-        columns.push(ColumnMeta {
-            name: col.name.value,
-            data_type,
-            nullable: col.nullable.unwrap_or(true),
-            comment: col.comment,
-            field_id: None,
-        });
-    }
+    let columns = create_stmt
+        .columns
+        .into_iter()
+        .map(column_def_to_meta)
+        .collect();
 
     let catalog_lc = table.catalog.as_deref().map(str::to_ascii_lowercase);
     let catalog_is_iceberg = catalog_lc
@@ -149,12 +155,528 @@ pub fn parse_doris_ddl_to_table_meta(
     ))
 }
 
-/// Ingest a DDL SQL string with configurable Iceberg catalog overrides.
-pub fn sync_catalog_from_ddl_str_with_options(
+struct TableResolveScope<'a> {
+    metalake: Option<&'a str>,
+    catalog: Option<&'a str>,
+    schema: Option<&'a str>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AlterColPos {
+    End,
+    First,
+    After(String),
+}
+
+fn strip_leading_sql_comments_and_ws(mut s: &str) -> &str {
+    loop {
+        s = s.trim_start();
+        if let Some(after_dash) = s.strip_prefix("--") {
+            s = match after_dash.find('\n') {
+                Some(nl) => &after_dash[nl + 1..],
+                None => "",
+            };
+        } else if let Some(after_open) = s.strip_prefix("/*") {
+            s = match after_open.find("*/") {
+                Some(end) => &after_open[end + 2..],
+                None => "",
+            };
+        } else {
+            return s;
+        }
+    }
+}
+
+fn starts_with_keyword_ci<'a>(s: &'a str, kw: &str) -> Option<&'a str> {
+    let s = strip_leading_sql_comments_and_ws(s);
+    if s.len() < kw.len() || !s.is_char_boundary(kw.len()) {
+        return None;
+    }
+    let (head, tail) = s.split_at(kw.len());
+    if !head.eq_ignore_ascii_case(kw) {
+        return None;
+    }
+    match tail.chars().next() {
+        None => Some(""),
+        Some(c) if c.is_ascii_whitespace() || matches!(c, '(' | ';' | '`') => {
+            Some(strip_leading_sql_comments_and_ws(tail))
+        }
+        Some(_) => None,
+    }
+}
+
+fn parse_sql_ident(s: &str) -> Option<(String, &str)> {
+    let s = strip_leading_sql_comments_and_ws(s);
+    if let Some(rest) = s.strip_prefix('`') {
+        let mut ident = String::new();
+        let mut chars = rest.char_indices().peekable();
+        while let Some((idx, ch)) = chars.next() {
+            if ch == '`' {
+                if let Some((_, '`')) = chars.peek().copied() {
+                    ident.push('`');
+                    chars.next();
+                    continue;
+                }
+                return (!ident.is_empty()).then(|| (ident, &rest[idx + 1..]));
+            }
+            ident.push(ch);
+        }
+        return None;
+    }
+
+    let end = s
+        .char_indices()
+        .find(|(_, ch)| !(ch.is_ascii_alphanumeric() || matches!(ch, '_' | '$')))
+        .map_or(s.len(), |(idx, _)| idx);
+    if end == 0 {
+        return None;
+    }
+    Some((s[..end].to_string(), &s[end..]))
+}
+
+fn unquote_ident_token(tok: &str) -> Option<String> {
+    parse_sql_ident(tok).and_then(|(ident, rem)| rem.trim().is_empty().then_some(ident))
+}
+
+fn parse_qualified_table_name<'a>(
+    mut s: &'a str,
+    scope: &TableResolveScope<'_>,
+) -> Option<(CanonicalTableRef, &'a str)> {
+    let mut parts = Vec::with_capacity(4);
+    let (first, mut rest) = parse_sql_ident(s)?;
+    parts.push(Ident::new(first, false, Span::default()));
+    s = rest;
+    for _ in 0..3 {
+        let trimmed = strip_leading_sql_comments_and_ws(s);
+        let Some(after_dot) = trimmed.strip_prefix('.') else {
+            break;
+        };
+        let (part, next_rest) = parse_sql_ident(after_dot)?;
+        parts.push(Ident::new(part, false, Span::default()));
+        rest = next_rest;
+        s = rest;
+    }
+    let tref = TableRef {
+        parts,
+        span: Span::default(),
+    };
+    let canonical = CanonicalTableRef::resolve(&tref, scope.metalake, scope.catalog, scope.schema)?;
+    Some((canonical, strip_leading_sql_comments_and_ws(s)))
+}
+
+fn advance_quoted_or_comment(bytes: &[u8], i: usize) -> Option<usize> {
+    match bytes[i] {
+        b'\'' | b'"' => {
+            let quote = bytes[i];
+            let mut j = i + 1;
+            while j < bytes.len() {
+                if bytes[j] == b'\\' && j + 1 < bytes.len() {
+                    j += 2;
+                    continue;
+                }
+                if bytes[j] == quote {
+                    if j + 1 < bytes.len() && bytes[j + 1] == quote {
+                        j += 2;
+                        continue;
+                    }
+                    return Some(j + 1);
+                }
+                j += 1;
+            }
+            Some(bytes.len())
+        }
+        b'`' => {
+            let mut j = i + 1;
+            while j < bytes.len() {
+                if bytes[j] == b'`' {
+                    if j + 1 < bytes.len() && bytes[j + 1] == b'`' {
+                        j += 2;
+                        continue;
+                    }
+                    return Some(j + 1);
+                }
+                j += 1;
+            }
+            Some(bytes.len())
+        }
+        b'-' if i + 1 < bytes.len() && bytes[i + 1] == b'-' => {
+            let mut j = i + 2;
+            while j < bytes.len() && bytes[j] != b'\n' {
+                j += 1;
+            }
+            Some(j)
+        }
+        b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'*' => {
+            let mut j = i + 2;
+            while j + 1 < bytes.len() {
+                if bytes[j] == b'*' && bytes[j + 1] == b'/' {
+                    return Some(j + 2);
+                }
+                j += 1;
+            }
+            Some(bytes.len())
+        }
+        _ => None,
+    }
+}
+
+fn split_alter_actions(actions: &str) -> Vec<&str> {
+    let bytes = actions.as_bytes();
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    let mut paren_depth = 0usize;
+    let mut angle_depth = 0usize;
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        if let Some(next_i) = advance_quoted_or_comment(bytes, i) {
+            i = next_i;
+            continue;
+        }
+        match bytes[i] {
+            b'(' => paren_depth += 1,
+            b')' => paren_depth = paren_depth.saturating_sub(1),
+            b'<' => angle_depth += 1,
+            b'>' => angle_depth = angle_depth.saturating_sub(1),
+            b',' if paren_depth == 0 && angle_depth == 0 => {
+                let after = strip_leading_sql_comments_and_ws(&actions[i + 1..]);
+                let is_action_start = ["ADD", "DROP", "MODIFY", "RENAME", "ENABLE", "SET"]
+                    .iter()
+                    .any(|kw| starts_with_keyword_ci(after, kw).is_some());
+                if is_action_start {
+                    let seg = strip_leading_sql_comments_and_ws(&actions[start..i]).trim_end();
+                    if !seg.is_empty() {
+                        out.push(seg);
+                    }
+                    start = i + 1;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    let tail = strip_leading_sql_comments_and_ws(&actions[start..]).trim_end();
+    if !tail.is_empty() {
+        out.push(tail);
+    }
+    out
+}
+
+fn split_top_level_tokens(s: &str) -> Vec<(usize, usize, &str, bool)> {
+    let bytes = s.as_bytes();
+    let mut tokens = Vec::new();
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        if let Some(next_i) = advance_quoted_or_comment(bytes, i) {
+            let tok = &s[i..next_i];
+            let is_comment = tok.starts_with("--") || tok.starts_with("/*");
+            if !is_comment {
+                tokens.push((i, next_i, tok, false));
+            }
+            i = next_i;
+            continue;
+        }
+
+        let tok_start = i;
+        let mut paren_depth = 0usize;
+        let mut angle_depth = 0usize;
+        let mut bare_word = true;
+        while i < bytes.len() {
+            if let Some(next_i) = advance_quoted_or_comment(bytes, i) {
+                bare_word = false;
+                i = next_i;
+                continue;
+            }
+            match bytes[i] {
+                b'(' => {
+                    bare_word = false;
+                    paren_depth += 1;
+                }
+                b')' => {
+                    bare_word = false;
+                    paren_depth = paren_depth.saturating_sub(1);
+                }
+                b'<' => {
+                    bare_word = false;
+                    angle_depth += 1;
+                }
+                b'>' => {
+                    bare_word = false;
+                    angle_depth = angle_depth.saturating_sub(1);
+                }
+                c if c.is_ascii_whitespace() && paren_depth == 0 && angle_depth == 0 => break,
+                c if !c.is_ascii_alphanumeric() && !matches!(c, b'_' | b'$') => {
+                    bare_word = false;
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        tokens.push((tok_start, i, &s[tok_start..i], bare_word));
+    }
+
+    tokens
+}
+
+fn strip_trailing_alter_clauses(action: &str) -> (&str, AlterColPos) {
+    let tokens = split_top_level_tokens(action);
+    let mut end = tokens.len();
+
+    if end >= 4 && tokens[end - 2].3 {
+        let kw = tokens[end - 2].2;
+        if (kw.eq_ignore_ascii_case("TO") || kw.eq_ignore_ascii_case("FROM"))
+            && unquote_ident_token(tokens[end - 1].2).is_some()
+        {
+            end -= 2;
+        }
+    }
+
+    let mut pos = AlterColPos::End;
+    if end >= 4
+        && tokens[end - 2].3
+        && tokens[end - 2].2.eq_ignore_ascii_case("AFTER")
+        && unquote_ident_token(tokens[end - 1].2).is_some()
+    {
+        if let Some(after_col) = unquote_ident_token(tokens[end - 1].2) {
+            pos = AlterColPos::After(after_col);
+            end -= 2;
+        }
+    } else if end >= 3 && tokens[end - 1].3 && tokens[end - 1].2.eq_ignore_ascii_case("FIRST") {
+        pos = AlterColPos::First;
+        end -= 1;
+    }
+
+    let cutoff = end.checked_sub(1).map_or(0, |idx| tokens[idx].1);
+    (action[..cutoff].trim(), pos)
+}
+
+fn extract_paren_body(s: &str) -> Option<&str> {
+    let trimmed = strip_leading_sql_comments_and_ws(s);
+    if !trimmed.starts_with('(') {
+        return None;
+    }
+    let bytes = trimmed.as_bytes();
+    let mut depth = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if let Some(next_i) = advance_quoted_or_comment(bytes, i) {
+            i = next_i;
+            continue;
+        }
+        match bytes[i] {
+            b'(' => depth += 1,
+            b')' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(&trimmed[1..i]);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn parse_alter_column_defs(cols_sql: &str) -> Vec<ColumnMeta> {
+    let trimmed = cols_sql.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let synthetic = format!("CREATE TABLE __karst_alter_tmp ({trimmed});");
+    let parsed = parse_file(&synthetic);
+    let has_err = parsed
+        .diagnostics
+        .iter()
+        .any(|d| d.severity == Severity::Error);
+    if has_err {
+        return Vec::new();
+    }
+    parsed
+        .value
+        .into_iter()
+        .find_map(|item| match item {
+            FileItem::Statement(Statement::CreateTable(ct)) => {
+                Some(ct.columns.into_iter().map(column_def_to_meta).collect())
+            }
+            _ => None,
+        })
+        .unwrap_or_default()
+}
+
+fn insert_column_at(columns: &mut Vec<ColumnMeta>, col: ColumnMeta, pos: &AlterColPos) {
+    match pos {
+        AlterColPos::End => columns.push(col),
+        AlterColPos::First => columns.insert(0, col),
+        AlterColPos::After(prev_name) => {
+            if let Some(idx) = columns
+                .iter()
+                .position(|c| c.name.eq_ignore_ascii_case(prev_name))
+            {
+                columns.insert(idx + 1, col);
+            } else {
+                columns.push(col);
+            }
+        }
+    }
+}
+
+fn strip_optional_if_not_exists(s: &str) -> &str {
+    starts_with_keyword_ci(s, "IF")
+        .and_then(|r| starts_with_keyword_ci(r, "NOT"))
+        .and_then(|r| starts_with_keyword_ci(r, "EXISTS"))
+        .unwrap_or_else(|| strip_leading_sql_comments_and_ws(s))
+}
+
+fn strip_optional_if_exists(s: &str) -> &str {
+    starts_with_keyword_ci(s, "IF")
+        .and_then(|r| starts_with_keyword_ci(r, "EXISTS"))
+        .unwrap_or_else(|| strip_leading_sql_comments_and_ws(s))
+}
+
+fn apply_alter_action(table: &mut TableMeta, action: &str) {
+    if let Some(after_add) = starts_with_keyword_ci(action, "ADD") {
+        if let Some(after_cols) = starts_with_keyword_ci(after_add, "COLUMNS") {
+            let body_src = strip_optional_if_not_exists(after_cols);
+            if let Some(inner) = extract_paren_body(body_src) {
+                for col in parse_alter_column_defs(inner) {
+                    if !table
+                        .columns
+                        .iter()
+                        .any(|c| c.name.eq_ignore_ascii_case(&col.name))
+                    {
+                        table.columns.push(col);
+                    }
+                }
+            }
+            return;
+        }
+        if let Some(after_col) = starts_with_keyword_ci(after_add, "COLUMN") {
+            let col_src = strip_optional_if_not_exists(after_col);
+            let (col_def_sql, pos) = strip_trailing_alter_clauses(col_src);
+            if let Some(col) = parse_alter_column_defs(col_def_sql).into_iter().next() {
+                if !table
+                    .columns
+                    .iter()
+                    .any(|c| c.name.eq_ignore_ascii_case(&col.name))
+                {
+                    insert_column_at(&mut table.columns, col, &pos);
+                }
+            }
+            return;
+        }
+        return;
+    }
+
+    if let Some(after_drop) = starts_with_keyword_ci(action, "DROP") {
+        if let Some(after_col) = starts_with_keyword_ci(after_drop, "COLUMN") {
+            let name_src = strip_optional_if_exists(after_col);
+            if let Some((col_name, _)) = parse_sql_ident(name_src) {
+                table
+                    .columns
+                    .retain(|c| !c.name.eq_ignore_ascii_case(&col_name));
+            }
+        }
+        return;
+    }
+
+    if let Some(after_modify) = starts_with_keyword_ci(action, "MODIFY") {
+        if let Some(after_col) = starts_with_keyword_ci(after_modify, "COLUMN") {
+            let (col_def_sql, pos) = strip_trailing_alter_clauses(after_col);
+            if let Some(updated) = parse_alter_column_defs(col_def_sql).into_iter().next() {
+                if let Some(idx) = table
+                    .columns
+                    .iter()
+                    .position(|c| c.name.eq_ignore_ascii_case(&updated.name))
+                {
+                    let mut existing = table.columns.remove(idx);
+                    existing.data_type = updated.data_type;
+                    existing.nullable = updated.nullable;
+                    existing.comment = updated.comment;
+                    match pos {
+                        AlterColPos::End => table.columns.insert(idx, existing),
+                        AlterColPos::First | AlterColPos::After(_) => {
+                            insert_column_at(&mut table.columns, existing, &pos);
+                        }
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    if let Some(after_rename) = starts_with_keyword_ci(action, "RENAME") {
+        if let Some(after_col) = starts_with_keyword_ci(after_rename, "COLUMN") {
+            let Some((old_name, after_old)) = parse_sql_ident(after_col) else {
+                return;
+            };
+            let new_src = starts_with_keyword_ci(after_old, "TO").unwrap_or(after_old);
+            let Some((new_name, _)) = parse_sql_ident(new_src) else {
+                return;
+            };
+            if let Some(col) = table
+                .columns
+                .iter_mut()
+                .find(|c| c.name.eq_ignore_ascii_case(&old_name))
+            {
+                col.name = new_name;
+            }
+        }
+    }
+}
+
+fn apply_admin_ddl_into(
+    raw_sql: &str,
+    scope: &TableResolveScope<'_>,
+    tables: &mut BTreeMap<CanonicalTableRef, TableMeta>,
+) {
+    let trimmed = strip_leading_sql_comments_and_ws(raw_sql)
+        .trim_end()
+        .trim_end_matches(';')
+        .trim_end();
+    if trimmed.is_empty() {
+        return;
+    }
+
+    if let Some(after_drop) = starts_with_keyword_ci(trimmed, "DROP") {
+        if let Some(after_table) = starts_with_keyword_ci(after_drop, "TABLE") {
+            let target = strip_optional_if_exists(after_table);
+            if let Some((canonical, _)) = parse_qualified_table_name(target, scope) {
+                tables.remove(&canonical);
+            }
+        }
+        return;
+    }
+
+    if let Some(after_alter) = starts_with_keyword_ci(trimmed, "ALTER") {
+        if let Some(after_table) = starts_with_keyword_ci(after_alter, "TABLE") {
+            let Some((canonical, actions_sql)) = parse_qualified_table_name(after_table, scope)
+            else {
+                return;
+            };
+            let Some(table) = tables.get_mut(&canonical) else {
+                return;
+            };
+            for action in split_alter_actions(actions_sql) {
+                apply_alter_action(table, action);
+            }
+        }
+    }
+}
+
+fn apply_ddl_str_into(
     ddl_sql: &str,
     vars: &BTreeMap<String, String>,
     options: &DdlCatalogSyncOptions,
-) -> Result<CatalogSnapshot, Vec<String>> {
+    tables: &mut BTreeMap<CanonicalTableRef, TableMeta>,
+) -> Result<(), Vec<String>> {
     let rendered = interpolate_template_vars(ddl_sql, vars);
     let parsed = parse_file(&rendered);
     let errors: Vec<String> = parsed
@@ -179,30 +701,56 @@ pub fn sync_catalog_from_ddl_str_with_options(
         .default_schema
         .as_deref()
         .map(str::to_ascii_lowercase);
+    let scope = TableResolveScope {
+        metalake: ml.as_deref(),
+        catalog: cat.as_deref(),
+        schema: sch.as_deref(),
+    };
     let iceberg_cats: BTreeSet<String> = options
         .iceberg_catalogs
         .iter()
         .map(|s| s.to_ascii_lowercase())
         .collect();
 
-    let mut tables = BTreeMap::new();
     for item in parsed.value {
-        if let FileItem::Statement(Statement::CreateTable(ct)) = item {
-            let Some(canonical) =
-                CanonicalTableRef::resolve(&ct.name, ml.as_deref(), cat.as_deref(), sch.as_deref())
-            else {
-                continue;
-            };
-            let meta = create_table_to_table_meta(canonical.clone(), *ct, &iceberg_cats);
-            tables.insert(canonical, meta);
+        match item {
+            FileItem::Statement(Statement::CreateTable(ct)) => {
+                let Some(canonical) = CanonicalTableRef::resolve(
+                    &ct.name,
+                    scope.metalake,
+                    scope.catalog,
+                    scope.schema,
+                ) else {
+                    continue;
+                };
+                let meta = create_table_to_table_meta(canonical.clone(), *ct, &iceberg_cats);
+                tables.insert(canonical, meta);
+            }
+            FileItem::Statement(Statement::AdminDdl { sql, .. }) => {
+                apply_admin_ddl_into(&sql, &scope, tables);
+            }
+            _ => {}
         }
     }
 
+    Ok(())
+}
+
+/// Ingest a DDL SQL string with configurable Iceberg catalog overrides, replaying
+/// `CREATE TABLE`, `ALTER TABLE` column migrations, and `DROP TABLE` in statement order.
+pub fn sync_catalog_from_ddl_str_with_options(
+    ddl_sql: &str,
+    vars: &BTreeMap<String, String>,
+    options: &DdlCatalogSyncOptions,
+) -> Result<CatalogSnapshot, Vec<String>> {
+    let mut tables = BTreeMap::new();
+    apply_ddl_str_into(ddl_sql, vars, options, &mut tables)?;
     Ok(CatalogSnapshot { tables })
 }
 
 /// Ingest a DDL SQL string (supporting `${VAR}` template substitution and multiple `CREATE TABLE`
-/// statements, such as `proto2type` outputs or `atlas-doris` migrations) into a `CatalogSnapshot`.
+/// or `ALTER TABLE` statements, such as `proto2type` outputs or `atlas-doris` migrations) into a
+/// `CatalogSnapshot`.
 pub fn sync_catalog_from_ddl_str(
     ddl_sql: &str,
     vars: &BTreeMap<String, String>,
@@ -234,12 +782,12 @@ fn collect_sql_files_sorted(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), St
     Ok(())
 }
 
-/// Ingest an offline directory (or single `.sql` file) with configurable Iceberg catalog overrides.
-pub fn sync_catalog_from_ddl_dir_with_options(
+fn apply_ddl_dir_into(
     path: &Path,
     vars: &BTreeMap<String, String>,
     options: &DdlCatalogSyncOptions,
-) -> Result<CatalogSnapshot, Vec<String>> {
+    tables: &mut BTreeMap<CanonicalTableRef, TableMeta>,
+) -> Result<(), Vec<String>> {
     let files = if path.is_file() {
         vec![path.to_path_buf()]
     } else if path.is_dir() {
@@ -254,7 +802,6 @@ pub fn sync_catalog_from_ddl_dir_with_options(
         )]);
     };
 
-    let mut merged = BTreeMap::new();
     let mut errors = Vec::new();
 
     for file in files {
@@ -265,16 +812,9 @@ pub fn sync_catalog_from_ddl_dir_with_options(
                 continue;
             }
         };
-        match sync_catalog_from_ddl_str_with_options(&src, vars, options) {
-            Ok(snap) => {
-                for (k, v) in snap.tables {
-                    merged.insert(k, v);
-                }
-            }
-            Err(errs) => {
-                for e in errs {
-                    errors.push(format!("{}: {e}", file.display()));
-                }
+        if let Err(errs) = apply_ddl_str_into(&src, vars, options, tables) {
+            for e in errs {
+                errors.push(format!("{}: {e}", file.display()));
             }
         }
     }
@@ -283,7 +823,20 @@ pub fn sync_catalog_from_ddl_dir_with_options(
         return Err(errors);
     }
 
-    Ok(CatalogSnapshot { tables: merged })
+    Ok(())
+}
+
+/// Ingest an offline directory (or single `.sql` file) with configurable Iceberg catalog overrides,
+/// replaying `CREATE TABLE`, `ALTER TABLE` column migrations, and `DROP TABLE` across lexically
+/// sorted files.
+pub fn sync_catalog_from_ddl_dir_with_options(
+    path: &Path,
+    vars: &BTreeMap<String, String>,
+    options: &DdlCatalogSyncOptions,
+) -> Result<CatalogSnapshot, Vec<String>> {
+    let mut tables = BTreeMap::new();
+    apply_ddl_dir_into(path, vars, options, &mut tables)?;
+    Ok(CatalogSnapshot { tables })
 }
 
 /// Ingest multiple offline DDL directories/files in argument order into a unified `CatalogSnapshot`.
@@ -292,22 +845,17 @@ pub fn sync_catalog_from_ddl_dirs_with_options(
     vars: &BTreeMap<String, String>,
     options: &DdlCatalogSyncOptions,
 ) -> Result<CatalogSnapshot, Vec<String>> {
-    let mut merged = BTreeMap::new();
+    let mut tables = BTreeMap::new();
     let mut errors = Vec::new();
     for path in paths {
-        match sync_catalog_from_ddl_dir_with_options(path, vars, options) {
-            Ok(snap) => {
-                for (k, v) in snap.tables {
-                    merged.insert(k, v);
-                }
-            }
-            Err(errs) => errors.extend(errs),
+        if let Err(errs) = apply_ddl_dir_into(path, vars, options, &mut tables) {
+            errors.extend(errs);
         }
     }
     if !errors.is_empty() {
         return Err(errors);
     }
-    Ok(CatalogSnapshot { tables: merged })
+    Ok(CatalogSnapshot { tables })
 }
 
 /// Ingest an offline directory (or single `.sql` file) of `CREATE TABLE` DDL files in lexical

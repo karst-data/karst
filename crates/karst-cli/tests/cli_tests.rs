@@ -4286,7 +4286,10 @@ fn cli_version_and_stdout_help_contracts() {
             "`karst {flag}` should succeed, stderr={}",
             stderr_str(&out)
         );
-        assert_eq!(stdout_str(&out).trim(), "karst 0.2.1");
+        assert_eq!(
+            stdout_str(&out).trim(),
+            concat!("karst ", env!("CARGO_PKG_VERSION"))
+        );
         assert!(
             stderr_str(&out).is_empty(),
             "`karst {flag}` must not write to stderr"
@@ -4457,4 +4460,88 @@ DISTRIBUTED BY HASH(id) BUCKETS 4;
         stderr_str(&clean)
     );
     assert!(stdout_str(&clean).contains("NO_CONTRACT_DRIFT: 2 table(s) match contract cleanly"));
+}
+
+#[test]
+fn cli_drift_replays_alter_table_add_column_migrations() {
+    let tmp = TempDir::new("karst_cli_drift_alter_replay");
+    let proto_dir = tmp.path().join("proto");
+    let ddl_dir = tmp.path().join("ddl");
+    fs::create_dir_all(&proto_dir).unwrap();
+    fs::create_dir_all(&ddl_dir).unwrap();
+
+    fs::write(
+        proto_dir.join("patient.proto"),
+        r#"syntax = "proto3";
+package test.v1;
+
+import "azra/common/v1/options.proto";
+
+message PatientRow {
+  option (azra.common.v1.table_meta) = {
+    table_name: "patients"
+    database_scope: LAKEHOUSE_DATABASE_SCOPE_TENANT
+  };
+
+  string id = 1 [(azra.common.v1.column_meta) = {
+    doris_type: "VARCHAR(64)"
+    iceberg_type: "STRING"
+  }];
+  optional string origin_source_record_id = 2 [(azra.common.v1.column_meta) = {
+    doris_type: "VARCHAR(64)"
+    iceberg_type: "VARCHAR(64)"
+  }];
+  string lifecycle_state = 3 [(azra.common.v1.column_meta) = {
+    doris_type: "VARCHAR(32)"
+    iceberg_type: "VARCHAR(32)"
+  }];
+}
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        ddl_dir.join("20260101_baseline.sql"),
+        r#"
+CREATE TABLE internal.tenant_${TENANT_SLUG}.patients (
+  id VARCHAR(64) NOT NULL
+) ENGINE=OLAP
+UNIQUE KEY(id)
+DISTRIBUTED BY HASH(id) BUCKETS 4;
+
+CREATE TABLE azra_lake.tenant_${TENANT_SLUG}.patients (
+  id STRING NOT NULL
+);
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        ddl_dir.join("20260201_evolve.sql"),
+        r#"
+ALTER TABLE internal.tenant_${TENANT_SLUG}.patients ADD COLUMN IF NOT EXISTS origin_source_record_id VARCHAR(64);
+ALTER TABLE internal.tenant_${TENANT_SLUG}.patients ADD COLUMN IF NOT EXISTS lifecycle_state VARCHAR(32) NOT NULL DEFAULT "PROVISIONAL";
+ALTER TABLE azra_lake.tenant_${TENANT_SLUG}.patients ADD COLUMN IF NOT EXISTS origin_source_record_id VARCHAR(64);
+ALTER TABLE azra_lake.tenant_${TENANT_SLUG}.patients ADD COLUMN IF NOT EXISTS lifecycle_state VARCHAR(32) NOT NULL;
+"#,
+    )
+    .unwrap();
+
+    let out = run_karst(&[
+        "drift",
+        "--proto-dir",
+        proto_dir.to_str().unwrap(),
+        "--ddl-dir",
+        ddl_dir.to_str().unwrap(),
+        "--var",
+        "TENANT_SLUG=demo",
+        "--strict",
+    ]);
+    assert!(
+        out.status.success(),
+        "drift after ALTER TABLE migration replay should pass cleanly: stdout={}\nstderr={}",
+        stdout_str(&out),
+        stderr_str(&out)
+    );
+    assert!(stdout_str(&out).contains("NO_CONTRACT_DRIFT: 2 table(s) match contract cleanly"));
 }

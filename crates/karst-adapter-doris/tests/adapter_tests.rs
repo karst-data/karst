@@ -853,3 +853,131 @@ fn sync_catalog_from_ddl_dirs_merges_platform_and_tenant_dirs() {
     };
     assert_eq!(snap.tables[&ice_key].storage, StorageKind::Iceberg);
 }
+
+#[test]
+fn sync_catalog_replays_alter_table_column_migrations_across_files() {
+    use std::collections::BTreeMap;
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use karst_adapter_doris::{sync_catalog_from_ddl_dir_with_options, DdlCatalogSyncOptions};
+    use karst_semantics::{CanonicalTableRef, DataType};
+
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let base = std::env::temp_dir().join(format!(
+        "karst_ddl_alter_replay_{}_{}",
+        std::process::id(),
+        nonce
+    ));
+    fs::create_dir_all(&base).unwrap();
+
+    fs::write(
+        base.join("20260101_baseline.sql"),
+        r#"
+CREATE TABLE IF NOT EXISTS internal.tenant_${TENANT_SLUG}.patients (
+    id VARCHAR(64) NOT NULL,
+    obsolete_col VARCHAR(64)
+)
+UNIQUE KEY(id)
+DISTRIBUTED BY HASH(id) BUCKETS 4;
+
+CREATE TABLE IF NOT EXISTS azra_lake.tenant_${TENANT_SLUG}.patients (
+    id STRING NOT NULL,
+    obsolete_col STRING
+);
+
+CREATE TABLE IF NOT EXISTS internal.tenant_${TENANT_SLUG}.legacy_drop (
+    id VARCHAR(64) NOT NULL
+)
+UNIQUE KEY(id)
+DISTRIBUTED BY HASH(id) BUCKETS 4;
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        base.join("20260201_evolve.sql"),
+        r#"
+ALTER TABLE internal.tenant_${TENANT_SLUG}.patients ADD COLUMN IF NOT EXISTS origin_source_record_id VARCHAR(64);
+ALTER TABLE internal.tenant_${TENANT_SLUG}.patients ADD COLUMN IF NOT EXISTS state VARCHAR(32) NOT NULL DEFAULT "ACTIVE" AFTER id;
+ALTER TABLE internal.tenant_${TENANT_SLUG}.patients ADD COLUMN IF NOT EXISTS overrides ARRAY<STRUCT<k:VARCHAR(64),v:VARCHAR(128)>>, ADD COLUMN IF NOT EXISTS flag BOOLEAN NOT NULL DEFAULT "false";
+ALTER TABLE internal.tenant_${TENANT_SLUG}.patients MODIFY COLUMN state VARCHAR(64) NOT NULL;
+ALTER TABLE internal.tenant_${TENANT_SLUG}.patients RENAME COLUMN flag TO staleness_flag;
+ALTER TABLE internal.tenant_${TENANT_SLUG}.patients DROP COLUMN IF EXISTS obsolete_col;
+ALTER TABLE internal.tenant_${TENANT_SLUG}.patients ADD COLUMN IF NOT EXISTS origin_source_record_id VARCHAR(64);
+ALTER TABLE internal.tenant_${TENANT_SLUG}.patients ADD COLUMNS (extra_a INT NOT NULL, extra_b DECIMAL(12, 4));
+ALTER TABLE internal.tenant_${TENANT_SLUG}.patients SET ("compression" = "zstd");
+DROP TABLE IF EXISTS internal.tenant_${TENANT_SLUG}.legacy_drop;
+"#,
+    )
+    .unwrap();
+
+    let mut vars = BTreeMap::new();
+    vars.insert("TENANT_SLUG".to_string(), "demo".to_string());
+    let opts = DdlCatalogSyncOptions {
+        default_catalog: Some("internal".to_string()),
+        ..DdlCatalogSyncOptions::default()
+    };
+    let snap = sync_catalog_from_ddl_dir_with_options(&base, &vars, &opts)
+        .expect("alter table migration replay succeeds");
+    let _ = fs::remove_dir_all(&base);
+
+    let dropped_key = CanonicalTableRef {
+        metalake: None,
+        catalog: Some("internal".to_string()),
+        schema: Some("tenant_demo".to_string()),
+        table: "legacy_drop".to_string(),
+    };
+    assert!(!snap.tables.contains_key(&dropped_key));
+
+    let internal_key = CanonicalTableRef {
+        metalake: None,
+        catalog: Some("internal".to_string()),
+        schema: Some("tenant_demo".to_string()),
+        table: "patients".to_string(),
+    };
+    let internal = &snap.tables[&internal_key];
+    let col_names: Vec<&str> = internal.columns.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(
+        col_names,
+        vec![
+            "id",
+            "state",
+            "origin_source_record_id",
+            "overrides",
+            "staleness_flag",
+            "extra_a",
+            "extra_b",
+        ]
+    );
+    assert_eq!(internal.columns[1].data_type, DataType::VarChar(64));
+    assert!(!internal.columns[1].nullable);
+    assert!(internal.columns[2].nullable);
+    assert!(!internal.columns[4].nullable);
+    assert_eq!(internal.columns[5].data_type, DataType::Int);
+    assert!(!internal.columns[5].nullable);
+    assert_eq!(
+        internal.columns[6].data_type,
+        DataType::Decimal {
+            precision: 12,
+            scale: 4
+        }
+    );
+    assert!(internal.columns[6].nullable);
+
+    let lake_key = CanonicalTableRef {
+        metalake: None,
+        catalog: Some("azra_lake".to_string()),
+        schema: Some("tenant_demo".to_string()),
+        table: "patients".to_string(),
+    };
+    let lake_cols: Vec<&str> = snap.tables[&lake_key]
+        .columns
+        .iter()
+        .map(|c| c.name.as_str())
+        .collect();
+    assert_eq!(lake_cols, vec!["id", "obsolete_col"]);
+}
