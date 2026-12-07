@@ -1930,3 +1930,211 @@ fn diff_catalog_snapshots_with_ignore_filters_all_buckets() {
     );
     assert!(clean.is_clean());
 }
+
+#[test]
+fn proto_schema_infers_documented_repeated_struct_columns_and_skips_hydrated_repeated_fields() {
+    use karst_core::{sync_catalog_from_proto_sources, ProtoCatalogSyncOptions};
+    use karst_semantics::{DataType, TimestampTz};
+
+    let proto = r#"
+syntax = "proto3";
+package azra.identity.v1;
+
+message GoldenOverrideEntry {
+  string field_name = 1;
+  string field_value = 2;
+}
+
+message HydratedItem {
+  string label = 1;
+}
+
+message PatientRecord {
+  option (azra.common.v1.table_meta) = {
+    table_name: "patients"
+    database_scope: LAKEHOUSE_DATABASE_SCOPE_TENANT
+    sync_tier: LAKEHOUSE_SYNC_TIER_WHOLE_TABLE
+    unique_key_columns: ["patient_id"]
+  };
+
+  string patient_id = 1 [(azra.common.v1.column_meta) = {
+    doris_type: "VARCHAR(64)"
+    iceberg_type: "STRING"
+    is_unique_key: true
+  }];
+  // Doris/Iceberg storage column mapped in platform/schemas:
+  //   doris: ARRAY<STRUCT<field_name:VARCHAR(64),field_value:VARCHAR(512),effective_at:DATETIMEV2(6)>>
+  //   iceberg: LIST<STRUCT<field_name:STRING,field_value:STRING,effective_at:TIMESTAMPTZ>>
+  // Note: column_meta omitted because proto2type@v0.13.0 rejects repeated message fields.
+  repeated GoldenOverrideEntry golden_overrides = 2;
+  // Hydrated at read time; not a physical column.
+  repeated HydratedItem extra_items = 3;
+}
+"#;
+
+    let mut vars = BTreeMap::new();
+    vars.insert("TENANT_SLUG".to_string(), "demo".to_string());
+    let snap =
+        sync_catalog_from_proto_sources(&[proto], &vars, &ProtoCatalogSyncOptions::default())
+            .expect("proto parses");
+
+    let doris = snap
+        .tables
+        .get(&CanonicalTableRef {
+            metalake: None,
+            catalog: Some("internal".to_string()),
+            schema: Some("tenant_demo".to_string()),
+            table: "patients".to_string(),
+        })
+        .expect("doris table present");
+    assert_eq!(
+        doris
+            .properties
+            .get("unique_key_columns")
+            .map(String::as_str),
+        Some("patient_id")
+    );
+    let doris_names: Vec<&str> = doris.columns.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(doris_names, vec!["patient_id", "golden_overrides"]);
+    assert_eq!(
+        doris.columns[1].data_type,
+        DataType::Array(Box::new(DataType::Struct(vec![
+            ("field_name".to_string(), DataType::VarChar(64)),
+            ("field_value".to_string(), DataType::VarChar(512)),
+            (
+                "effective_at".to_string(),
+                DataType::Timestamp {
+                    precision: 6,
+                    tz: TimestampTz::Ntz,
+                }
+            ),
+        ])))
+    );
+
+    let iceberg = snap
+        .tables
+        .get(&CanonicalTableRef {
+            metalake: None,
+            catalog: Some("azra_lake".to_string()),
+            schema: Some("tenant_demo".to_string()),
+            table: "patients".to_string(),
+        })
+        .expect("iceberg table present");
+    assert_eq!(
+        iceberg.columns[1].data_type,
+        DataType::Array(Box::new(DataType::Struct(vec![
+            ("field_name".to_string(), DataType::String),
+            ("field_value".to_string(), DataType::String),
+            (
+                "effective_at".to_string(),
+                DataType::Timestamp {
+                    precision: 6,
+                    tz: TimestampTz::Utc,
+                }
+            ),
+        ])))
+    );
+}
+
+#[test]
+fn drift_allows_iceberg_and_complex_evolution_nullability_but_flags_tightening_and_keys() {
+    use karst_core::{diff_catalog_snapshots, diff_table_against_contract};
+    use karst_semantics::{ColumnMeta, DataType, StorageKind, TableMeta};
+    use std::collections::BTreeSet;
+
+    let make_col = |name: &str, ty: DataType, nullable: bool| ColumnMeta {
+        name: name.to_string(),
+        data_type: ty,
+        nullable,
+        comment: None,
+        field_id: None,
+    };
+
+    // 1. Iceberg non-key evolution: expected NOT NULL vs actual NULL -> clean
+    let iceberg_ref = CanonicalTableRef {
+        metalake: None,
+        catalog: Some("azra_lake".to_string()),
+        schema: Some("tenant_demo".to_string()),
+        table: "patients".to_string(),
+    };
+    let mut exp = CatalogSnapshot::default();
+    let mut exp_props = BTreeMap::new();
+    exp_props.insert("unique_key_columns".to_string(), "patient_id".to_string());
+    exp.tables.insert(
+        iceberg_ref.clone(),
+        TableMeta {
+            table: iceberg_ref.clone(),
+            storage: StorageKind::Iceberg,
+            columns: vec![
+                make_col("patient_id", DataType::String, false),
+                make_col("lifecycle_state", DataType::String, false),
+            ],
+            partition_keys: Vec::new(),
+            properties: exp_props,
+            tags: BTreeSet::new(),
+            upstream_version: None,
+        },
+    );
+    let mut act = CatalogSnapshot::default();
+    act.tables.insert(
+        iceberg_ref.clone(),
+        TableMeta {
+            table: iceberg_ref.clone(),
+            storage: StorageKind::Iceberg,
+            columns: vec![
+                make_col("patient_id", DataType::String, false),
+                make_col("lifecycle_state", DataType::String, true),
+            ],
+            partition_keys: Vec::new(),
+            properties: BTreeMap::new(),
+            tags: BTreeSet::new(),
+            upstream_version: None,
+        },
+    );
+    let ok_report = diff_catalog_snapshots(&exp, &act);
+    assert!(
+        ok_report.is_clean(),
+        "expected Iceberg non-key nullable evolution to pass: {ok_report:?}"
+    );
+
+    // 2. Iceberg key column made NULL -> still flagged
+    act.tables.get_mut(&iceberg_ref).unwrap().columns[0].nullable = true;
+    let key_report = diff_catalog_snapshots(&exp, &act);
+    assert_eq!(key_report.table_diffs.len(), 1);
+    assert_eq!(
+        key_report.table_diffs[0].nullability_mismatches[0].column,
+        "patient_id"
+    );
+
+    // 3. Doris complex (ARRAY<STRUCT<...>>) non-key NOT NULL -> NULL allowed
+    let doris_complex = diff_table_against_contract(
+        "internal.tenant_demo.patients",
+        StorageKind::DorisInternal,
+        &[make_col(
+            "golden_overrides",
+            DataType::Array(Box::new(DataType::Struct(vec![(
+                "field_name".to_string(),
+                DataType::VarChar(64),
+            )]))),
+            false,
+        )],
+        &[make_col(
+            "golden_overrides",
+            DataType::Array(Box::new(DataType::Struct(vec![(
+                "field_name".to_string(),
+                DataType::VarChar(64),
+            )]))),
+            true,
+        )],
+    );
+    assert!(doris_complex.is_empty());
+
+    // 4. Nullability tightening (expected NULL -> actual NOT NULL) flagged on both Iceberg and Doris
+    let iceberg_tighten = diff_table_against_contract(
+        "azra_lake.terminology.cvx_mvx_map",
+        StorageKind::Iceberg,
+        &[make_col("cdc_product_name", DataType::String, true)],
+        &[make_col("cdc_product_name", DataType::String, false)],
+    );
+    assert_eq!(iceberg_tighten.nullability_mismatches.len(), 1);
+}

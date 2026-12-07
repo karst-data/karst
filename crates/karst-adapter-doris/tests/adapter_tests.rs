@@ -981,3 +981,81 @@ DROP TABLE IF EXISTS internal.tenant_${TENANT_SLUG}.legacy_drop;
         .collect();
     assert_eq!(lake_cols, vec!["id", "obsolete_col"]);
 }
+
+#[test]
+fn sync_catalog_preserves_array_of_struct_column_types_from_create_and_alter() {
+    use karst_adapter_doris::{sync_catalog_from_ddl_str_with_options, DdlCatalogSyncOptions};
+    use karst_semantics::{CanonicalTableRef, TimestampTz};
+    use std::collections::BTreeMap;
+
+    let sql = r#"
+CREATE TABLE internal.tenant_demo.apid_records (
+    record_id VARCHAR(64) NOT NULL,
+    names ARRAY<STRUCT<name_id:VARCHAR(64),first_nickname_keys:ARRAY<VARCHAR(32)>,effective_at:DATETIMEV2(6)>> NOT NULL
+)
+UNIQUE KEY(record_id)
+DISTRIBUTED BY HASH(record_id) BUCKETS 8;
+
+CREATE TABLE internal.tenant_demo.patients (
+    patient_id VARCHAR(64) NOT NULL
+)
+UNIQUE KEY(patient_id)
+DISTRIBUTED BY HASH(patient_id) BUCKETS 8;
+
+ALTER TABLE internal.tenant_demo.patients ADD COLUMN golden_overrides ARRAY<STRUCT<field_name:VARCHAR(64),nested:ARRAY<VARCHAR(32)>,effective_at:DATETIMEV2(6)>>;
+"#;
+
+    let snap = sync_catalog_from_ddl_str_with_options(
+        sql,
+        &BTreeMap::new(),
+        &DdlCatalogSyncOptions::default(),
+    )
+    .expect("ddl parses");
+
+    let expected_names = DataType::Array(Box::new(DataType::Struct(vec![
+        ("name_id".to_string(), DataType::VarChar(64)),
+        (
+            "first_nickname_keys".to_string(),
+            DataType::Array(Box::new(DataType::VarChar(32))),
+        ),
+        (
+            "effective_at".to_string(),
+            DataType::Timestamp {
+                precision: 6,
+                tz: TimestampTz::Ntz,
+            },
+        ),
+    ])));
+
+    let apid = &snap.tables[&CanonicalTableRef {
+        metalake: None,
+        catalog: Some("internal".to_string()),
+        schema: Some("tenant_demo".to_string()),
+        table: "apid_records".to_string(),
+    }];
+    assert_eq!(apid.columns[1].data_type, expected_names);
+
+    let patients = &snap.tables[&CanonicalTableRef {
+        metalake: None,
+        catalog: Some("internal".to_string()),
+        schema: Some("tenant_demo".to_string()),
+        table: "patients".to_string(),
+    }];
+    assert_eq!(
+        patients.columns[1].data_type,
+        DataType::Array(Box::new(DataType::Struct(vec![
+            ("field_name".to_string(), DataType::VarChar(64)),
+            (
+                "nested".to_string(),
+                DataType::Array(Box::new(DataType::VarChar(32))),
+            ),
+            (
+                "effective_at".to_string(),
+                DataType::Timestamp {
+                    precision: 6,
+                    tz: TimestampTz::Ntz,
+                },
+            ),
+        ])))
+    );
+}

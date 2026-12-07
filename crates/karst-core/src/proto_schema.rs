@@ -50,11 +50,23 @@ enum ProtoTok {
     Colon,
 }
 
-fn lex_proto(src: &str) -> Result<Vec<ProtoTok>, String> {
+fn push_proto_tok(
+    tok: ProtoTok,
+    out: &mut Vec<ProtoTok>,
+    comments_before: &mut Vec<Vec<String>>,
+    pending_comments: &mut Vec<String>,
+) {
+    out.push(tok);
+    comments_before.push(std::mem::take(pending_comments));
+}
+
+fn lex_proto(src: &str) -> Result<(Vec<ProtoTok>, Vec<Vec<String>>), String> {
     let bytes = src.as_bytes();
     let len = bytes.len();
     let mut i = 0usize;
     let mut out = Vec::new();
+    let mut comments_before = Vec::new();
+    let mut pending_comments = Vec::new();
 
     while i < len {
         let b = bytes[i];
@@ -64,9 +76,12 @@ fn lex_proto(src: &str) -> Result<Vec<ProtoTok>, String> {
         }
         // Line comment `// ...`
         if b == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
+            i += 2;
+            let start = i;
             while i < len && bytes[i] != b'\n' {
                 i += 1;
             }
+            pending_comments.push(src[start..i].trim().to_string());
             continue;
         }
         // Block comment `/* ... */`
@@ -111,61 +126,131 @@ fn lex_proto(src: &str) -> Result<Vec<ProtoTok>, String> {
             if let Some(ProtoTok::Str(prev)) = out.last_mut() {
                 prev.push_str(&s);
             } else {
-                out.push(ProtoTok::Str(s));
+                push_proto_tok(
+                    ProtoTok::Str(s),
+                    &mut out,
+                    &mut comments_before,
+                    &mut pending_comments,
+                );
             }
             continue;
         }
         match b {
             b'{' => {
-                out.push(ProtoTok::LBrace);
+                push_proto_tok(
+                    ProtoTok::LBrace,
+                    &mut out,
+                    &mut comments_before,
+                    &mut pending_comments,
+                );
                 i += 1;
             }
             b'}' => {
-                out.push(ProtoTok::RBrace);
+                push_proto_tok(
+                    ProtoTok::RBrace,
+                    &mut out,
+                    &mut comments_before,
+                    &mut pending_comments,
+                );
                 i += 1;
             }
             b'(' => {
-                out.push(ProtoTok::LParen);
+                push_proto_tok(
+                    ProtoTok::LParen,
+                    &mut out,
+                    &mut comments_before,
+                    &mut pending_comments,
+                );
                 i += 1;
             }
             b')' => {
-                out.push(ProtoTok::RParen);
+                push_proto_tok(
+                    ProtoTok::RParen,
+                    &mut out,
+                    &mut comments_before,
+                    &mut pending_comments,
+                );
                 i += 1;
             }
             b'[' => {
-                out.push(ProtoTok::LBracket);
+                push_proto_tok(
+                    ProtoTok::LBracket,
+                    &mut out,
+                    &mut comments_before,
+                    &mut pending_comments,
+                );
                 i += 1;
             }
             b']' => {
-                out.push(ProtoTok::RBracket);
+                push_proto_tok(
+                    ProtoTok::RBracket,
+                    &mut out,
+                    &mut comments_before,
+                    &mut pending_comments,
+                );
                 i += 1;
             }
             b'<' => {
-                out.push(ProtoTok::LAngle);
+                push_proto_tok(
+                    ProtoTok::LAngle,
+                    &mut out,
+                    &mut comments_before,
+                    &mut pending_comments,
+                );
                 i += 1;
             }
             b'>' => {
-                out.push(ProtoTok::RAngle);
+                push_proto_tok(
+                    ProtoTok::RAngle,
+                    &mut out,
+                    &mut comments_before,
+                    &mut pending_comments,
+                );
                 i += 1;
             }
             b';' => {
-                out.push(ProtoTok::Semi);
+                push_proto_tok(
+                    ProtoTok::Semi,
+                    &mut out,
+                    &mut comments_before,
+                    &mut pending_comments,
+                );
                 i += 1;
             }
             b'=' => {
-                out.push(ProtoTok::Eq);
+                push_proto_tok(
+                    ProtoTok::Eq,
+                    &mut out,
+                    &mut comments_before,
+                    &mut pending_comments,
+                );
                 i += 1;
             }
             b',' => {
-                out.push(ProtoTok::Comma);
+                push_proto_tok(
+                    ProtoTok::Comma,
+                    &mut out,
+                    &mut comments_before,
+                    &mut pending_comments,
+                );
                 i += 1;
             }
             b'.' => {
-                out.push(ProtoTok::Dot);
+                push_proto_tok(
+                    ProtoTok::Dot,
+                    &mut out,
+                    &mut comments_before,
+                    &mut pending_comments,
+                );
                 i += 1;
             }
             b':' => {
-                out.push(ProtoTok::Colon);
+                push_proto_tok(
+                    ProtoTok::Colon,
+                    &mut out,
+                    &mut comments_before,
+                    &mut pending_comments,
+                );
                 i += 1;
             }
             _ if b.is_ascii_alphanumeric() || b == b'_' || b == b'-' => {
@@ -175,7 +260,12 @@ fn lex_proto(src: &str) -> Result<Vec<ProtoTok>, String> {
                 {
                     i += 1;
                 }
-                out.push(ProtoTok::Ident(src[start..i].to_string()));
+                push_proto_tok(
+                    ProtoTok::Ident(src[start..i].to_string()),
+                    &mut out,
+                    &mut comments_before,
+                    &mut pending_comments,
+                );
             }
             _ => {
                 let ch = src[i..].chars().next().unwrap_or('\0');
@@ -183,7 +273,35 @@ fn lex_proto(src: &str) -> Result<Vec<ProtoTok>, String> {
             }
         }
     }
-    Ok(out)
+    Ok((out, comments_before))
+}
+
+fn infer_documented_storage_meta(doc_lines: &[String]) -> Option<ColumnMetaSpec> {
+    let mut doris_type = None;
+    let mut iceberg_type = None;
+    for line in doc_lines {
+        let Some((key, val)) = line.trim().split_once(':') else {
+            continue;
+        };
+        let val = val.trim();
+        if val.is_empty() || parse_data_type(val).is_none() {
+            continue;
+        }
+        if key.trim().eq_ignore_ascii_case("doris") {
+            doris_type = Some(val.to_string());
+        } else if key.trim().eq_ignore_ascii_case("iceberg") {
+            iceberg_type = Some(val.to_string());
+        }
+    }
+    if doris_type.is_some() || iceberg_type.is_some() {
+        Some(ColumnMetaSpec {
+            doris_type,
+            iceberg_type,
+            ..Default::default()
+        })
+    } else {
+        None
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -229,6 +347,7 @@ struct ParsedMessage {
 
 struct ProtoParser {
     toks: Vec<ProtoTok>,
+    comments_before: Vec<Vec<String>>,
     pos: usize,
 }
 
@@ -665,7 +784,15 @@ impl ProtoParser {
                     }
                 }
                 Some(ProtoTok::Ident(_)) | Some(ProtoTok::Dot) => {
-                    if let Some(f) = self.parse_field(true)? {
+                    let doc_lines = self
+                        .comments_before
+                        .get(self.pos)
+                        .cloned()
+                        .unwrap_or_default();
+                    if let Some(mut f) = self.parse_field(true)? {
+                        if f.column_meta.is_none() && f.is_repeated {
+                            f.column_meta = infer_documented_storage_meta(&doc_lines);
+                        }
                         fields.push(f);
                     }
                 }
@@ -853,7 +980,7 @@ fn resolve_message_ref<'a>(
 struct ColumnCollectCtx<'a> {
     messages: &'a BTreeMap<String, ParsedMessage>,
     for_iceberg: bool,
-    unique_keys: &'a BTreeSet<String>,
+    unique_keys: &'a mut BTreeSet<String>,
     visited: BTreeSet<String>,
     columns: Vec<ColumnMeta>,
     partition_keys: Vec<String>,
@@ -891,6 +1018,9 @@ fn collect_resolved_columns(
 
         let is_unique = field.column_meta.as_ref().is_some_and(|c| c.is_unique_key)
             || ctx.unique_keys.contains(&col_name.to_ascii_lowercase());
+        if is_unique {
+            ctx.unique_keys.insert(col_name.to_ascii_lowercase());
+        }
         let is_message_type = matches!(
             field.field_type.as_str(),
             "google.protobuf.Timestamp" | "Timestamp" | "google.type.Date" | "Date"
@@ -1026,8 +1156,12 @@ pub fn sync_catalog_from_proto_sources(
     for src in sources {
         let rendered = interpolate_template_vars(src, vars);
         match lex_proto(&rendered) {
-            Ok(toks) => {
-                let mut parser = ProtoParser { toks, pos: 0 };
+            Ok((toks, comments_before)) => {
+                let mut parser = ProtoParser {
+                    toks,
+                    comments_before,
+                    pos: 0,
+                };
                 if let Err(e) = parser.parse_file(&mut messages) {
                     errors.push(e);
                 }
@@ -1078,10 +1212,11 @@ pub fn sync_catalog_from_proto_sources(
         let targets =
             target_catalogs_for_scope(&tmeta.database_scope, &tmeta.sync_tier, vars, options);
         for (catalog, schema, storage) in targets {
+            let mut table_unique_keys = unique_keys.clone();
             let mut ctx = ColumnCollectCtx {
                 messages: &messages,
                 for_iceberg: storage == StorageKind::Iceberg,
-                unique_keys: &unique_keys,
+                unique_keys: &mut table_unique_keys,
                 visited: BTreeSet::new(),
                 columns: Vec::new(),
                 partition_keys: tmeta.partition_by_columns.clone(),
@@ -1089,6 +1224,11 @@ pub fn sync_catalog_from_proto_sources(
             collect_resolved_columns(msg, include_unannotated, &mut ctx);
             let columns = ctx.columns;
             let partition_keys = ctx.partition_keys;
+            let mut properties = BTreeMap::new();
+            if !table_unique_keys.is_empty() {
+                let joined: Vec<&str> = table_unique_keys.iter().map(String::as_str).collect();
+                properties.insert("unique_key_columns".to_string(), joined.join(","));
+            }
 
             let canonical = CanonicalTableRef {
                 metalake: metalake.clone(),
@@ -1103,7 +1243,7 @@ pub fn sync_catalog_from_proto_sources(
                     storage,
                     columns,
                     partition_keys,
-                    properties: BTreeMap::new(),
+                    properties,
                     tags: tags.clone(),
                     upstream_version: None,
                 },
