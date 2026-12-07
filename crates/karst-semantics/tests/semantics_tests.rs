@@ -231,6 +231,49 @@ fn parses_canonical_sql_data_types() {
     );
     assert_eq!(parse_data_type("VARIANT"), Some(DataType::Variant));
     assert_eq!(parse_data_type("BITMAP"), Some(DataType::Bitmap));
+
+    let doris_overrides = parse_data_type(
+        "ARRAY<STRUCT<field_name:VARCHAR(64),field_value:VARCHAR(512),effective_at:DATETIMEV2(6)>>",
+    )
+    .expect("doris struct parses");
+    assert_eq!(
+        doris_overrides,
+        DataType::Array(Box::new(DataType::Struct(vec![
+            ("field_name".to_string(), DataType::VarChar(64)),
+            ("field_value".to_string(), DataType::VarChar(512)),
+            (
+                "effective_at".to_string(),
+                DataType::Timestamp {
+                    precision: 6,
+                    tz: TimestampTz::Ntz,
+                }
+            ),
+        ])))
+    );
+
+    let iceberg_overrides =
+        parse_data_type("LIST<STRUCT<field_name:STRING,field_value:STRING,effective_at:DATETIME>>")
+            .expect("iceberg list struct parses");
+    assert!(karst_semantics::types_equivalent_for_target(
+        &iceberg_overrides,
+        &doris_overrides,
+        karst_semantics::StorageTarget::Iceberg { format_version: 2 },
+    ));
+
+    let nested_names = parse_data_type(
+        "ARRAY<STRUCT<name_id:VARCHAR(64),first_nickname_keys:ARRAY<VARCHAR(64)>,is_prior:BOOLEAN>>",
+    )
+    .expect("nested array inside struct parses");
+    let wrong_field = parse_data_type(
+        "ARRAY<STRUCT<name_id:VARCHAR(64),other_keys:ARRAY<VARCHAR(64)>,is_prior:BOOLEAN>>",
+    )
+    .expect("struct parses");
+    assert!(!karst_semantics::types_equivalent_for_target(
+        &nested_names,
+        &wrong_field,
+        karst_semantics::StorageTarget::DorisInternal,
+    ));
+    assert_eq!(parse_data_type("STRUCT<>"), None);
 }
 
 #[test]

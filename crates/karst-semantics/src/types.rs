@@ -102,6 +102,22 @@ pub fn parse_data_type(raw: &str) -> Option<DataType> {
         let v = parse_data_type(v_raw)?;
         return Some(DataType::Map(Box::new(k), Box::new(v)));
     }
+    if let Some(inner) = strip_delimited(&upper, "STRUCT<", ">") {
+        let mut fields = Vec::new();
+        for entry in split_all_top_level_commas(inner) {
+            let (raw_name, raw_ty) = entry.split_once(':')?;
+            let name = raw_name.trim().trim_matches('`').to_ascii_lowercase();
+            if name.is_empty() {
+                return None;
+            }
+            let ty = parse_data_type(raw_ty)?;
+            fields.push((name, ty));
+        }
+        if fields.is_empty() {
+            return None;
+        }
+        return Some(DataType::Struct(fields));
+    }
 
     let (base, params) = match upper.find('(') {
         Some(idx) if upper.ends_with(')') => {
@@ -191,6 +207,34 @@ fn split_top_level_comma(s: &str) -> Option<(&str, &str)> {
         }
     }
     None
+}
+
+fn split_all_top_level_commas(s: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut angle = 0usize;
+    let mut paren = 0usize;
+    let mut start = 0usize;
+    for (idx, ch) in s.char_indices() {
+        match ch {
+            '<' => angle += 1,
+            '>' => angle = angle.saturating_sub(1),
+            '(' => paren += 1,
+            ')' => paren = paren.saturating_sub(1),
+            ',' if angle == 0 && paren == 0 => {
+                let piece = s[start..idx].trim();
+                if !piece.is_empty() {
+                    parts.push(piece);
+                }
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    let tail = s[start..].trim();
+    if !tail.is_empty() {
+        parts.push(tail);
+    }
+    parts
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -308,7 +352,7 @@ pub fn types_equivalent_for_target(
         (DataType::Struct(af), DataType::Struct(bf)) => {
             af.len() == bf.len()
                 && af.iter().zip(bf.iter()).all(|((an, at), (bn, bt))| {
-                    an == bn && types_equivalent_for_target(at, bt, target)
+                    an.eq_ignore_ascii_case(bn) && types_equivalent_for_target(at, bt, target)
                 })
         }
         _ => false,

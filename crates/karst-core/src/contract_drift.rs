@@ -5,8 +5,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
 use karst_semantics::{
-    types_equivalent_for_target, CanonicalTableRef, CatalogSnapshot, ColumnMeta, StorageKind,
-    StorageTarget,
+    types_equivalent_for_target, CanonicalTableRef, CatalogSnapshot, ColumnMeta, DataType,
+    StorageKind, StorageTarget,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -164,6 +164,23 @@ pub fn diff_table_against_contract(
     expected_cols: &[ColumnMeta],
     actual_cols: &[ColumnMeta],
 ) -> TableContractDiff {
+    let empty_keys = BTreeSet::new();
+    diff_table_against_contract_with_keys(
+        table_fqn,
+        storage,
+        expected_cols,
+        actual_cols,
+        &empty_keys,
+    )
+}
+
+fn diff_table_against_contract_with_keys(
+    table_fqn: &str,
+    storage: StorageKind,
+    expected_cols: &[ColumnMeta],
+    actual_cols: &[ColumnMeta],
+    key_cols: &BTreeSet<String>,
+) -> TableContractDiff {
     let target = if storage == StorageKind::Iceberg {
         StorageTarget::Iceberg { format_version: 2 }
     } else {
@@ -194,7 +211,16 @@ pub fn diff_table_against_contract(
                         actual_type: act.data_type.display_sql(),
                     });
                 }
-                if exp.nullable != act.nullable {
+                let is_key_col = key_cols.contains(&key);
+                let is_complex = matches!(
+                    exp.data_type,
+                    DataType::Array(_) | DataType::Map(_, _) | DataType::Struct(_)
+                );
+                let evolution_compatible_nullable = !is_key_col
+                    && !exp.nullable
+                    && act.nullable
+                    && (storage == StorageKind::Iceberg || is_complex);
+                if exp.nullable != act.nullable && !evolution_compatible_nullable {
                     nullability_mismatches.push(ColumnNullabilityMismatch {
                         column: exp.name.clone(),
                         expected_nullable: exp.nullable,
@@ -337,11 +363,22 @@ pub fn diff_catalog_snapshots_with_ignore(
                 if is_table_ignored(act_ref, ignore_patterns) {
                     continue;
                 }
-                let diff = diff_table_against_contract(
+                let key_cols: BTreeSet<String> = exp_meta
+                    .properties
+                    .get("unique_key_columns")
+                    .map(|raw| {
+                        raw.split(',')
+                            .map(|s| s.trim().to_ascii_lowercase())
+                            .filter(|s| !s.is_empty())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let diff = diff_table_against_contract_with_keys(
                     &exp_ref.display_fqn(),
                     exp_meta.storage,
                     &exp_meta.columns,
                     &act_meta.columns,
+                    &key_cols,
                 );
                 if diff.is_empty() {
                     matched_tables += 1;

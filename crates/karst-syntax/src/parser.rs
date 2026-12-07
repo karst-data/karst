@@ -2631,6 +2631,8 @@ impl Parser<'_> {
             TokenKind::MacroIdent(s) => format!("@{s}"),
             TokenKind::Comma => ",".to_string(),
             TokenKind::Dot => ".".to_string(),
+            TokenKind::Colon => ":".to_string(),
+            TokenKind::DoubleColon => "::".to_string(),
             TokenKind::Eq => "=".to_string(),
             TokenKind::Lt => "<".to_string(),
             TokenKind::Gt => ">".to_string(),
@@ -2898,10 +2900,12 @@ fn format_type_tokens(parts: &[String]) -> String {
             && p != ">"
             && p != ","
             && p != "."
+            && p != ":"
             && !parts[i - 1].ends_with('(')
             && !parts[i - 1].ends_with('[')
             && !parts[i - 1].ends_with('<')
             && !parts[i - 1].ends_with('.')
+            && !parts[i - 1].ends_with(':')
         {
             out.push(' ');
         }
