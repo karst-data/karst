@@ -231,9 +231,9 @@ USAGE:\n  \
   karst lint     <project_dir|dir|file> [--doris-policy] [--forbid-types <csv>] [--env <env>] [--var KEY=VAL] [--strict] [--json]\n  \
   karst stats    <project_dir> [--env <env>] [--var KEY=VAL] [--json]\n  \
   karst migrate  <input_dir> --from <spark|hive|postgres|trino|snowflake|bigquery|clickhouse|duckdb|mysql|redshift|tsql|oracle|databricks|sqlite|starrocks|doris> [--out <dir> | --dry-run] [--json]\n  \
-  karst plan    <project_dir> [--env <env>] [--var KEY=VAL] [--state <db|postgres://...>] [--select <sel>] [--live-ddl-dir <dir>] [--start <ts>] [--end <ts>] [--cutoff <ts>] [--evict-hot-before <ts>] [--restate] [--plugin <file.wasm>] [--json]\n  \
+  karst plan    <project_dir> [--env <env>] [--var KEY=VAL] [--state <db|postgres://...>] [--select <sel>] [--live-ddl-dir <dir>] [--start <ts>] [--end <ts>] [--cutoff <ts>] [--evict-hot-before <ts>] [--restate] [--forward-only] [--effective-from <ts>] [--dev-preview-intervals <n>] [--strategy <doris_view|iceberg_wap>] [--plugin <file.wasm>] [--json]\n  \
   karst explain <project_dir> [--env <env>] [--var KEY=VAL] [--select <sel>] [--state <db|postgres://...>] [--json]\n  \
-  karst apply   <project_dir> [--env <env>] [--var KEY=VAL] --state <db|postgres://...> [--select <sel>] [--live-ddl-dir <dir>] [--online-alter] [--start <ts>] [--end <ts>] [--cutoff <ts>] [--evict-hot-before <ts>] [--restate] [--ttl <secs>] [--gravitino <url>] --dry-run\n  \
+  karst apply   <project_dir> [--env <env>] [--var KEY=VAL] --state <db|postgres://...> [--select <sel>] [--live-ddl-dir <dir>] [--online-alter] [--start <ts>] [--end <ts>] [--cutoff <ts>] [--evict-hot-before <ts>] [--restate] [--forward-only] [--effective-from <ts>] [--dev-preview-intervals <n>] [--strategy <doris_view|iceberg_wap>] [--ttl <secs>] [--gravitino <url>] --dry-run\n  \
   karst status  --state <db|postgres://...> [--env <env>]\n  \
   karst envs    --state <db|postgres://...>\n  \
   karst diff    --state <db|postgres://...> --from <env_a> --to <env_b> [--json]\n  \
@@ -242,12 +242,12 @@ USAGE:\n  \
   karst rollback --state <db|postgres://...> [--env <env>] [--to-plan <id>] [--strategy <doris_view|iceberg_wap>] [--dry-run | --doris-host <h> ...]\n  \
   karst expire-env --state <db|postgres://...> --env <env> [--ttl <secs>]\n  \
   karst lineage      <project_dir> <model>.<column> [--upstream | --downstream | --both] [--env <env>] [--var KEY=VAL] [--json]\n  \
-  karst render       <project_dir> [--env <env>] [--var KEY=VAL] [--state <db|postgres://...>] [--select <sel>] [--live-ddl-dir <dir>] [--start <ts>] [--end <ts>] [--cutoff <ts>] [--restate]\n  \
+  karst render       <project_dir> [--env <env>] [--var KEY=VAL] [--state <db|postgres://...>] [--select <sel>] [--live-ddl-dir <dir>] [--start <ts>] [--end <ts>] [--cutoff <ts>] [--restate] [--forward-only] [--effective-from <ts>] [--dev-preview-intervals <n>] [--strategy <doris_view|iceberg_wap>]\n  \
   karst catalog-sync <--gravitino <url> --metalake <ml> --catalog <cat> --schema <sch> [--tls-mode <m>] [--ca-cert <pem>] [--oauth-token-url <url> --oauth-client-id <id> --oauth-client-secret <sec> [--oauth-scope <s>]] | --doris-host <h> --schema <sch> [--doris-tls <m>] [--doris-ca-cert <pem>] [--doris-auth <auto|native|sha2|jwt>] [--doris-token <tok>] | [--ddl-dir <dir_or_file>]... [--atlas-hcl-dir <dir_or_file>]... [--proto-dir <dir_or_file>]... [--var KEY=VAL] [--iceberg-catalog <name>] [--jdbc-catalog <name>]> [--out <catalog.toml>]\n  \
   karst drift        (<project_dir> --model <name> [--env <env>] [--var KEY=VAL] <--live-ddl <sql_file> | --doris-host <h> ... | [--proto-dir <dir>]... [--atlas-hcl-dir <dir>]... [--contract-catalog <toml>]> | <--proto-dir <dir> | --atlas-hcl-dir <dir> | --contract-catalog <toml>> <--ddl-dir <dir>>... [--var KEY=VAL] [--ignore-tables <csv>]) [--strict] [--json]\n  \
   karst test         <project_dir> [--test <name>] [--env <env>] [--var KEY=VAL] [--render-only | --doris-host <h> ...]\n  \
   karst audit        <project_dir> [--model <name>] [--env <env>] [--var KEY=VAL] [--state <db|postgres://...>] [--json] <--render-only | --dry-run | --doris-host <h> ...>\n  \
-  karst export-steps <project_dir> [--env <env>] [--var KEY=VAL] [--state <db|postgres://...>] [--select <sel>] [--live-ddl-dir <dir>] [--start <ts>] [--end <ts>] [--restate] [--evict-hot-before <ts>] [--plugin <file.wasm>] [--workflow-id <id>] [--cutoff <ts>] [--task-queue <q>]\n  \
+  karst export-steps <project_dir> [--env <env>] [--var KEY=VAL] [--state <db|postgres://...>] [--select <sel>] [--live-ddl-dir <dir>] [--start <ts>] [--end <ts>] [--restate] [--forward-only] [--effective-from <ts>] [--dev-preview-intervals <n>] [--strategy <doris_view|iceberg_wap>] [--evict-hot-before <ts>] [--plugin <file.wasm>] [--workflow-id <id>] [--cutoff <ts>] [--task-queue <q>]\n  \
   karst exec-step    --payload <json_file> [--project <dir>] [--env <env>] [--var KEY=VAL] [--state <db|postgres://...>] [--emit-events] [--dry-run | --doris-host <h> ...]\n  \
   karst stream-load  <file> --database <db> --table <tbl> [--format <csv|json>] [--separator <sep>] [--columns <c1,c2>] [--label <lbl>] [--fe-host <h>] [--fe-port <8030>] [--tls-mode <m>] [--ca-cert <pem>] [--token <tok>] [--dry-run]\n  \
   karst gc           --state <db|postgres://...> [--keep-recent <n>] [--dry-run | --doris-host <h> ...]\n  \

@@ -624,3 +624,45 @@ fn parses_generic_array_and_map_column_types_without_spaces() {
     assert_eq!(ct.columns[1].data_type, "ARRAY<VARCHAR(32)>");
     assert_eq!(ct.columns[2].data_type, "MAP<STRING, INT>");
 }
+
+#[test]
+fn parses_forward_only_model_header_with_or_without_equals() {
+    for sql in [
+        "MODEL (name silver.events, kind INCREMENTAL_BY_TIME_RANGE (time_column ts), forward_only = true); SELECT 1 AS id, CURRENT_TIMESTAMP() AS ts;",
+        "MODEL (name silver.events, kind INCREMENTAL_BY_TIME_RANGE (time_column ts), forward_only true); SELECT 1 AS id, CURRENT_TIMESTAMP() AS ts;",
+    ] {
+        let parsed = parse_file(sql);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let FileItem::Model(m) = &parsed.value[0] else {
+            panic!("expected model");
+        };
+        assert!(m.header.is_forward_only());
+    }
+}
+
+#[test]
+fn parses_and_formats_alter_table_fast_forward() {
+    let sql = "ALTER TABLE lakehouse.silver.orders FAST FORWARD 'main' TO 'wap_prod';";
+    let parsed = parse_file(sql);
+    assert!(
+        parsed.diagnostics.is_empty(),
+        "unexpected FAST FORWARD diagnostics: {:?}",
+        parsed.diagnostics
+    );
+    let FileItem::Statement(Statement::AlterTableBranch(stmt)) = &parsed.value[0] else {
+        panic!("expected AlterTableBranch");
+    };
+    assert_eq!(stmt.op, karst_syntax::ast::BranchOp::FastForward);
+    assert_eq!(stmt.ref_name.value, "main");
+    assert_eq!(
+        stmt.target_ref.as_ref().map(|i| i.value.as_str()),
+        Some("wap_prod")
+    );
+
+    let fmt = format_sql(sql);
+    assert!(fmt.diagnostics.is_empty(), "{:?}", fmt.diagnostics);
+    assert_eq!(
+        fmt.value.trim(),
+        "ALTER TABLE lakehouse.silver.orders FAST FORWARD 'main' TO 'wap_prod';"
+    );
+}

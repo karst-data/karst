@@ -1233,3 +1233,300 @@ fn temporal_step_requests_preserve_depends_on_and_cancel_by_tag_kills_matching_q
     assert_eq!(killed, vec![101]);
     assert_eq!(mock.killed_ids(), vec![101]);
 }
+
+fn single_model_project(sql: &str, path: &str) -> karst_core::LoadedProject {
+    let parsed = parse_file(sql);
+    assert!(
+        parsed.diagnostics.is_empty(),
+        "model parse errors: {:?}",
+        parsed.diagnostics
+    );
+    let karst_syntax::ast::FileItem::Model(model_def) = parsed.value.into_iter().next().unwrap()
+    else {
+        panic!("expected Model");
+    };
+    let canonical_name =
+        karst_semantics::CanonicalTableRef::resolve(&model_def.header.name, Some("ml"), None, None)
+            .unwrap();
+    let loaded = karst_core::LoadedModel {
+        path: PathBuf::from(path),
+        canonical_name,
+        def: *model_def,
+        source: sql.to_string(),
+    };
+    let mut project = karst_core::LoadedProject {
+        root: PathBuf::from("."),
+        config: karst_core::ProjectConfig::default(),
+        catalog: karst_semantics::CatalogSnapshot::default(),
+        macros: karst_core::MacroRegistry::default(),
+        models: vec![loaded],
+        audits: Vec::new(),
+        effective_vars: std::collections::BTreeMap::new(),
+    };
+    project.config.default_metalake = Some("ml".to_string());
+    project
+}
+
+#[test]
+fn forward_only_reuses_physical_table_carries_intervals_and_only_runs_new_windows() {
+    use karst_state::parse_utc_timestamp;
+
+    let sql_v1 = r#"
+MODEL (
+  name lakehouse.silver.events,
+  kind INCREMENTAL_BY_TIME_RANGE (time_column ds, batch_size '1 DAY'),
+  storage DORIS (
+    key DUPLICATE (id),
+    distributed_by HASH(id) BUCKETS 4
+  )
+);
+
+SELECT
+  CAST(id AS BIGINT) AS id,
+  CAST(ds AS DATETIME) AS ds
+FROM lakehouse.bronze.events_raw
+WHERE ds >= @start_ts AND ds < @end_ts;
+"#;
+
+    let project_v1 = single_model_project(sql_v1, "models/events.sql");
+    let mut ctx_v1 = MacroContext::default_for_env("dev", "");
+    ctx_v1.start_ts = "2026-10-01 00:00:00".to_string();
+    ctx_v1.end_ts = "2026-10-03 00:00:00".to_string();
+
+    let state = SqliteStateStore::open_in_memory().expect("in-memory state store");
+    let mut opts_v1 = karst_core::PlanOptions::default();
+    populate_state_plan_options(
+        &project_v1,
+        "dev",
+        &ctx_v1,
+        None,
+        &state,
+        false,
+        &mut opts_v1,
+    )
+    .unwrap();
+    let plan_v1 =
+        karst_core::build_dry_run_plan_with_options(&project_v1, "dev", &ctx_v1, None, &opts_v1)
+            .expect("v1 plan");
+    let v1_snap_id = plan_v1.models[0].fingerprints.snapshot_id.clone();
+    let v1_phys_table = plan_v1.models[0].physical_targets[0].table_fqn.clone();
+
+    let mut mock_sql = MockSqlExecutor::new();
+    let cfg = ExecutionConfig {
+        env_name: "dev".to_string(),
+        view_cutoff_ts: "2026-10-03 00:00:00".to_string(),
+        strategy: EnvStrategyKind::DorisView,
+        fail_fast_on_audit: true,
+        now_ts: 1_793_404_800,
+        expires_at: None,
+        temporal_workflow_id: None,
+        preserve_unselected_bindings: false,
+        alter_poll: None,
+    };
+    let rep1 = execute_plan_locally(&project_v1, &plan_v1, &mut mock_sql, &state, &cfg).unwrap();
+    assert!(rep1.succeeded);
+
+    // v2 changes query logic & adds non-nullable literal column (normally BreakingBackfill),
+    // but physical layout stays compatible. Under forward_only = true, it reuses physical table.
+    let sql_v2 = r#"
+MODEL (
+  name lakehouse.silver.events,
+  kind INCREMENTAL_BY_TIME_RANGE (time_column ds, batch_size '1 DAY'),
+  storage DORIS (
+    key DUPLICATE (id),
+    distributed_by HASH(id) BUCKETS 4
+  )
+);
+
+SELECT
+  CAST(id AS BIGINT) AS id,
+  CAST(ds AS DATETIME) AS ds,
+  'v2' AS note
+FROM lakehouse.bronze.events_raw
+WHERE ds >= @start_ts AND ds < @end_ts;
+"#;
+
+    let project_v2 = single_model_project(sql_v2, "models/events.sql");
+    let mut ctx_v2 = MacroContext::default_for_env("dev", "");
+    ctx_v2.start_ts = "2026-10-01 00:00:00".to_string();
+    ctx_v2.end_ts = "2026-10-04 00:00:00".to_string();
+
+    let mut opts_v2 = karst_core::PlanOptions {
+        forward_only: true,
+        ..karst_core::PlanOptions::default()
+    };
+    populate_state_plan_options(
+        &project_v2,
+        "dev",
+        &ctx_v2,
+        None,
+        &state,
+        false,
+        &mut opts_v2,
+    )
+    .unwrap();
+
+    let model_fqn = "ml.lakehouse.silver.events";
+    assert_eq!(
+        opts_v2.change_categories.get(model_fqn).map(String::as_str),
+        Some("forward_only")
+    );
+    assert_eq!(
+        opts_v2.parent_snapshot_ids.get(model_fqn),
+        Some(&v1_snap_id)
+    );
+    assert_eq!(
+        opts_v2.interval_batches.get(model_fqn),
+        Some(&vec![(
+            "2026-10-03 00:00:00".to_string(),
+            "2026-10-04 00:00:00".to_string()
+        )])
+    );
+
+    let plan_v2 =
+        karst_core::build_dry_run_plan_with_options(&project_v2, "dev", &ctx_v2, None, &opts_v2)
+            .expect("v2 plan");
+    assert!(!plan_v2
+        .steps
+        .iter()
+        .any(|s| matches!(s, karst_core::PlanStep::CreatePhysicalTable { .. })));
+    assert_eq!(
+        plan_v2.models[0].physical_targets[0].table_fqn,
+        v1_phys_table
+    );
+
+    let rep2 = execute_plan_locally(&project_v2, &plan_v2, &mut mock_sql, &state, &cfg).unwrap();
+    assert!(rep2.succeeded);
+
+    let v2_snap_id = &plan_v2.models[0].fingerprints.snapshot_id;
+    assert_eq!(
+        state.get_snapshot_change_meta(v2_snap_id).unwrap(),
+        (Some("forward_only".to_string()), Some(v1_snap_id))
+    );
+    let ivs = state.get_intervals(v2_snap_id, "primary").unwrap();
+    let expected = karst_state::TimeInterval::new(
+        parse_utc_timestamp("2026-10-01 00:00:00").unwrap(),
+        parse_utc_timestamp("2026-10-04 00:00:00").unwrap(),
+    )
+    .unwrap();
+    assert_eq!(ivs.ranges(), &[expected], "intervals={ivs:?}");
+}
+
+#[test]
+fn forward_only_rejects_immutable_physical_layout_mutation() {
+    let sql_v1 = r#"
+MODEL (
+  name lakehouse.silver.events,
+  kind FULL,
+  storage DORIS (
+    key DUPLICATE (id),
+    distributed_by HASH(id) BUCKETS 4
+  )
+);
+SELECT CAST(1 AS BIGINT) AS id FROM lakehouse.bronze.events_raw;
+"#;
+    let project_v1 = single_model_project(sql_v1, "models/events.sql");
+    let ctx = MacroContext::default_for_env("dev", "");
+    let state = SqliteStateStore::open_in_memory().unwrap();
+    let plan_v1 = build_dry_run_plan(&project_v1, "dev", &ctx).unwrap();
+    let mut mock_sql = MockSqlExecutor::new();
+    let cfg = ExecutionConfig {
+        env_name: "dev".to_string(),
+        view_cutoff_ts: "2026-10-31 00:00:00".to_string(),
+        strategy: EnvStrategyKind::DorisView,
+        fail_fast_on_audit: true,
+        now_ts: 1_793_404_800,
+        expires_at: None,
+        temporal_workflow_id: None,
+        preserve_unselected_bindings: false,
+        alter_poll: None,
+    };
+    execute_plan_locally(&project_v1, &plan_v1, &mut mock_sql, &state, &cfg).unwrap();
+
+    // Changing bucket count (`distributed_by`) is an immutable physical layout mutation.
+    let sql_v2 = r#"
+MODEL (
+  name lakehouse.silver.events,
+  kind FULL,
+  storage DORIS (
+    key DUPLICATE (id),
+    distributed_by HASH(id) BUCKETS 8
+  )
+);
+SELECT CAST(1 AS BIGINT) AS id FROM lakehouse.bronze.events_raw;
+"#;
+    let project_v2 = single_model_project(sql_v2, "models/events.sql");
+    let mut opts = karst_core::PlanOptions {
+        forward_only: true,
+        ..karst_core::PlanOptions::default()
+    };
+    let err = populate_state_plan_options(&project_v2, "dev", &ctx, None, &state, false, &mut opts)
+        .expect_err("expected forward-only to reject immutable physical change");
+    assert!(
+        err.contains("forward-only rejected immutable physical change")
+            && err.contains("distributed_by"),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn iceberg_branch_wap_prod_workflow_prepares_branch_audits_branch_and_fast_forwards() {
+    let sql = r#"
+MODEL (
+  name lakehouse.silver.orders_wap,
+  kind FULL,
+  storage ICEBERG (catalog lakehouse),
+  audits (not_null(id))
+);
+SELECT CAST(1 AS BIGINT) AS id FROM lakehouse.bronze.orders_raw;
+"#;
+    let project = single_model_project(sql, "models/orders_wap.sql");
+    let ctx = MacroContext::default_for_env("prod", "");
+    let opts = karst_core::PlanOptions {
+        wap_branch: Some("wap_prod".to_string()),
+        ..karst_core::PlanOptions::default()
+    };
+    let plan = karst_core::build_dry_run_plan_with_options(&project, "prod", &ctx, None, &opts)
+        .expect("wap plan");
+
+    let mut mock_sql = MockSqlExecutor::new();
+    let state = SqliteStateStore::open_in_memory().unwrap();
+    let cfg = ExecutionConfig {
+        env_name: "prod".to_string(),
+        view_cutoff_ts: "2026-10-31 00:00:00".to_string(),
+        strategy: EnvStrategyKind::IcebergBranchWap {
+            branch_prefix: "wap".to_string(),
+        },
+        fail_fast_on_audit: true,
+        now_ts: 1_793_404_800,
+        expires_at: None,
+        temporal_workflow_id: None,
+        preserve_unselected_bindings: false,
+        alter_poll: None,
+    };
+    let report = execute_plan_locally(&project, &plan, &mut mock_sql, &state, &cfg).unwrap();
+    assert!(report.succeeded);
+    assert_eq!(report.new_env_epoch, Some(1));
+
+    let executed = mock_sql.executed_sql().join("\n");
+    assert!(
+        executed.contains("CREATE OR REPLACE BRANCH wap_prod"),
+        "missing PrepareWapBranch:\n{executed}"
+    );
+    assert!(
+        executed.contains("INSERT OVERWRITE") && executed.contains("FOR BRANCH wap_prod"),
+        "missing FOR BRANCH insert:\n{executed}"
+    );
+    assert!(
+        executed.contains("@branch(wap_prod)"),
+        "missing branch-scoped audit:\n{executed}"
+    );
+    assert!(
+        executed.contains("FAST FORWARD 'main' TO 'wap_prod'"),
+        "missing FAST FORWARD:\n{executed}"
+    );
+    assert!(
+        executed.contains("CREATE OR REPLACE TAG wap_prod_epoch_1"),
+        "missing rollback tag:\n{executed}"
+    );
+}

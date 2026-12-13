@@ -1,7 +1,7 @@
 //! `LocalExecutor`: full DAG execution, StateStore interval/snapshot recording,
 //! pre-promotion audit gating, and pluggable virtual environment promotion.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use karst_adapter_doris::{
@@ -12,15 +12,21 @@ use karst_adapter_doris::{
 use karst_catalog_gravitino::{parse_json, JsonValue};
 use karst_core::{
     build_dry_run_plan_with_options, parse_batch_size_secs, render_plan_sql, ExecutionPlan,
-    ExternalMacroEvaluator, LoadedModel, LoadedProject, MacroContext, PlanOptions, PlanStep,
-    PlannedModel,
+    ExternalMacroEvaluator, LoadedModel, LoadedProject, MacroContext, PhysicalTarget, PlanOptions,
+    PlanStep, PlannedModel,
 };
-use karst_semantics::{parse_data_type, ColumnMeta, DataType};
+use karst_semantics::{
+    classify_model_diff_with_mode, parse_data_type, ChangeCategory, ColumnMeta, DataType,
+    ModelSnapshotSummary, StorageTarget,
+};
 use karst_state::{
     compute_missing_batches, format_utc_timestamp, parse_utc_timestamp, EnvBindingRecord,
     IntervalSet, PlanRecord, SnapshotRecord, StateStore, TimeInterval,
 };
-use karst_syntax::ast::{DorisStorageSpec, HotTierSpec, ModelKind, StorageSpec};
+use karst_syntax::ast::{
+    DorisStorageSpec, HotTierSpec, ModelDef, ModelHeader, ModelKind, StorageSpec,
+};
+use karst_syntax::{normalize_file, parse_file, FileItem};
 
 use crate::audit::run_audit;
 
@@ -116,6 +122,12 @@ pub fn execute_plan_locally(
         })
         .map_err(|e| e.to_string())?;
 
+    let loaded_by_fqn: BTreeMap<String, &LoadedModel> = project
+        .models
+        .iter()
+        .map(|m| (m.canonical_name.display_fqn(), m))
+        .collect();
+
     let mut snap_by_model: BTreeMap<String, String> = BTreeMap::new();
     for m in &plan.models {
         let storage_kind = m
@@ -157,6 +169,14 @@ pub fn execute_plan_locally(
                 created_at: cfg.now_ts,
             })
             .map_err(|e| e.to_string())?;
+        if let Some(lm) = loaded_by_fqn.get(&m.name).copied() {
+            state
+                .set_snapshot_storage_header(
+                    &m.fingerprints.snapshot_id,
+                    &serialize_model_storage_header(lm),
+                )
+                .map_err(|e| e.to_string())?;
+        }
         snap_by_model.insert(m.name.clone(), m.fingerprints.snapshot_id.clone());
     }
 
@@ -166,11 +186,6 @@ pub fn execute_plan_locally(
         sql_by_step.entry(r.step_id).or_default().push(r.sql);
     }
 
-    let loaded_by_fqn: BTreeMap<String, &LoadedModel> = project
-        .models
-        .iter()
-        .map(|m| (m.canonical_name.display_fqn(), m))
-        .collect();
     let planned_by_name: BTreeMap<&str, &PlannedModel> =
         plan.models.iter().map(|m| (m.name.as_str(), m)).collect();
 
@@ -195,6 +210,7 @@ pub fn execute_plan_locally(
 
         match step {
             PlanStep::CreatePhysicalTable { model, .. }
+            | PlanStep::PrepareWapBranch { model, .. }
             | PlanStep::RefreshMaterializedView { model, .. }
             | PlanStep::LoadSeed { model, .. } => {
                 let stmts = sql_by_step.get(&step_id).cloned().unwrap_or_default();
@@ -375,10 +391,16 @@ pub fn execute_plan_locally(
             PlanStep::RunAudit {
                 model, audit_expr, ..
             } => {
-                let candidate_tbl = planned_by_name
+                let first_target = planned_by_name
                     .get(model.as_str())
-                    .and_then(|pm| pm.physical_targets.first())
-                    .map_or(model.as_str(), |pt| pt.table_fqn.as_str());
+                    .and_then(|pm| pm.physical_targets.first());
+                let base_tbl = first_target.map_or(model.as_str(), |pt| pt.table_fqn.as_str());
+                let candidate_tbl = match (plan.wap_branch.as_deref(), first_target) {
+                    (Some(branch), Some(pt)) if pt.storage_kind == "iceberg" => {
+                        format!("{base_tbl}@branch({branch})")
+                    }
+                    _ => base_tbl.to_string(),
+                };
                 let comment = query_attribution_comment(
                     &plan.plan_id,
                     model,
@@ -387,7 +409,7 @@ pub fn execute_plan_locally(
                 );
                 let outcome = run_audit(
                     sql_exec,
-                    candidate_tbl,
+                    &candidate_tbl,
                     audit_expr,
                     &project.audits,
                     &comment,
@@ -425,10 +447,42 @@ pub fn execute_plan_locally(
                     Some(parse_utc_timestamp(&cfg.view_cutoff_ts).map_err(|e| e.to_string())?)
                 };
 
+                let rollback_tag = match &cfg.strategy {
+                    EnvStrategyKind::IcebergBranchWap { branch_prefix }
+                        if env.eq_ignore_ascii_case("prod") =>
+                    {
+                        Some(format!("{branch_prefix}_prod_epoch_{}", expected_epoch + 1))
+                    }
+                    _ => None,
+                };
+
                 let mut vbindings = Vec::with_capacity(plan.models.len());
                 let mut state_bindings = Vec::with_capacity(plan.models.len());
 
                 for m in &plan.models {
+                    if let Some(ref cat) = m.change_category {
+                        state
+                            .set_snapshot_change_meta(
+                                &m.fingerprints.snapshot_id,
+                                cat,
+                                m.parent_snapshot_id.as_deref(),
+                            )
+                            .map_err(|e| e.to_string())?;
+                    }
+                    if let Some(ref parent_id) = m.parent_snapshot_id {
+                        for tier in ["primary", "hot", "cold"] {
+                            state
+                                .carry_forward_intervals(
+                                    parent_id,
+                                    &m.fingerprints.snapshot_id,
+                                    tier,
+                                    &plan.plan_id,
+                                    cfg.now_ts,
+                                )
+                                .map_err(|e| e.to_string())?;
+                        }
+                    }
+
                     let loaded = loaded_by_fqn.get(&m.name).copied();
                     let virtual_view_fqn = derive_virtual_view_name(env, loaded, &m.name);
                     let cols: Vec<String> =
@@ -463,6 +517,7 @@ pub fn execute_plan_locally(
                             None
                         },
                         columns: cols,
+                        rollback_tag: rollback_tag.clone(),
                     });
 
                     state_bindings.push(EnvBindingRecord {
@@ -586,22 +641,15 @@ pub fn populate_state_plan_options(
     let bindings = store
         .get_environment_bindings(env_name)
         .map_err(|e| e.to_string())?;
+    let mut binding_by_model: BTreeMap<String, EnvBindingRecord> = BTreeMap::new();
     for b in bindings {
         if let Some(cutoff) = b.view_cutoff_ts {
             opts.view_cutoffs
-                .entry(b.model_name)
+                .entry(b.model_name.clone())
                 .or_insert_with(|| format_utc_timestamp(cutoff));
         }
+        binding_by_model.insert(b.model_name.clone(), b);
     }
-
-    if ctx.start_ts.is_empty() || ctx.end_ts.is_empty() {
-        return Ok(());
-    }
-    let start_ep = parse_utc_timestamp(&ctx.start_ts).map_err(|e| e.to_string())?;
-    let end_ep = parse_utc_timestamp(&ctx.end_ts).map_err(|e| e.to_string())?;
-    let Some(target) = TimeInterval::new(start_ep, end_ep) else {
-        return Ok(());
-    };
 
     let baseline = build_dry_run_plan_with_options(
         project,
@@ -617,6 +665,111 @@ pub fn populate_state_plan_options(
         .iter()
         .map(|m| (m.canonical_name.display_fqn(), m))
         .collect();
+
+    let mut forward_or_non_breaking_models: BTreeSet<String> = BTreeSet::new();
+    for pm in &baseline.models {
+        let Some(lm) = model_by_fqn.get(&pm.name).copied() else {
+            continue;
+        };
+        let Some(prev_binding) = binding_by_model.get(&pm.name) else {
+            continue;
+        };
+        let Some(prev_snap) = store
+            .get_snapshot(&prev_binding.snapshot_id)
+            .map_err(|e| e.to_string())?
+        else {
+            continue;
+        };
+
+        let stored_storage = store
+            .get_snapshot_storage_header(&prev_snap.snapshot_id)
+            .map_err(|e| e.to_string())?
+            .and_then(|sql| parse_storage_header_sql(&sql));
+        let old_storage = if stored_storage.is_some() {
+            stored_storage
+        } else if prev_snap.physical_hash == pm.fingerprints.physical_hash {
+            lm.def.header.storage.clone()
+        } else {
+            None
+        };
+
+        let old_summary = ModelSnapshotSummary {
+            data_hash: prev_snap.data_hash.clone(),
+            physical_hash: prev_snap.physical_hash.clone(),
+            meta_hash: prev_snap.meta_hash.clone(),
+            storage: old_storage,
+            columns: parse_schema_tsv(&prev_snap.schema_json),
+        };
+        let new_summary = ModelSnapshotSummary {
+            data_hash: pm.fingerprints.data_hash.clone(),
+            physical_hash: pm.fingerprints.physical_hash.clone(),
+            meta_hash: pm.fingerprints.meta_hash.clone(),
+            storage: lm.def.header.storage.clone(),
+            columns: planned_cols_to_meta(pm),
+        };
+
+        let any_upstream_non_breaking = pm
+            .upstream_models
+            .iter()
+            .any(|u| forward_or_non_breaking_models.contains(u));
+        let effective_forward_only =
+            opts.forward_only || lm.def.header.is_forward_only() || any_upstream_non_breaking;
+        let target = match &lm.def.header.storage {
+            Some(StorageSpec::Iceberg(_)) => StorageTarget::Iceberg { format_version: 2 },
+            Some(StorageSpec::HybridTiered(_)) => StorageTarget::HybridTiered {
+                iceberg_format_version: 2,
+            },
+            _ => StorageTarget::DorisInternal,
+        };
+
+        let diff = classify_model_diff_with_mode(
+            &old_summary,
+            &new_summary,
+            target,
+            effective_forward_only,
+        )
+        .map_err(|e| format!("model `{}`: {e}", pm.name))?;
+
+        opts.change_categories
+            .insert(pm.name.clone(), diff.category.as_str().to_string());
+
+        if matches!(
+            diff.category,
+            ChangeCategory::ForwardOnly
+                | ChangeCategory::NonBreakingForward
+                | ChangeCategory::OnlineAlter
+                | ChangeCategory::MetadataOnly
+                | ChangeCategory::NoChange
+        ) {
+            forward_or_non_breaking_models.insert(pm.name.clone());
+            if !opts.physical_table_overrides.contains_key(&pm.name) {
+                let prev_targets = parse_physical_targets(&prev_snap.physical_targets_json);
+                if !prev_targets.is_empty() {
+                    opts.physical_table_overrides
+                        .insert(pm.name.clone(), prev_targets);
+                }
+            }
+            if !restate && prev_snap.snapshot_id != pm.fingerprints.snapshot_id {
+                opts.parent_snapshot_ids
+                    .entry(pm.name.clone())
+                    .or_insert_with(|| prev_snap.snapshot_id.clone());
+            }
+        }
+    }
+
+    if ctx.start_ts.is_empty() || ctx.end_ts.is_empty() {
+        return Ok(());
+    }
+    let raw_start_ep = parse_utc_timestamp(&ctx.start_ts).map_err(|e| e.to_string())?;
+    let start_ep = match opts.effective_from.as_deref() {
+        Some(ef) if !ef.is_empty() => {
+            let ef_ep = parse_utc_timestamp(ef).map_err(|e| e.to_string())?;
+            raw_start_ep.max(ef_ep)
+        }
+        _ => raw_start_ep,
+    };
+    let end_ep = parse_utc_timestamp(&ctx.end_ts).map_err(|e| e.to_string())?;
+    let target = TimeInterval::new(start_ep, end_ep);
 
     for pm in &baseline.models {
         if opts.interval_batches.contains_key(&pm.name) {
@@ -634,6 +787,11 @@ pub fn populate_state_plan_options(
             continue;
         };
 
+        let Some(target) = target else {
+            opts.interval_batches.insert(pm.name.clone(), Vec::new());
+            continue;
+        };
+
         let batch_secs = batch_size
             .as_deref()
             .and_then(parse_batch_size_secs)
@@ -642,22 +800,51 @@ pub fn populate_state_plan_options(
 
         let filled = if restate {
             IntervalSet::default()
-        } else if matches!(lm.def.header.storage, Some(StorageSpec::HybridTiered(_))) {
-            let hot = store
-                .get_intervals(&pm.fingerprints.snapshot_id, "hot")
-                .map_err(|e| e.to_string())?;
-            let cold = store
-                .get_intervals(&pm.fingerprints.snapshot_id, "cold")
-                .map_err(|e| e.to_string())?;
-            hot.union(&cold)
         } else {
-            store
-                .get_intervals(&pm.fingerprints.snapshot_id, "primary")
-                .map_err(|e| e.to_string())?
+            let mut set = if matches!(lm.def.header.storage, Some(StorageSpec::HybridTiered(_))) {
+                let hot = store
+                    .get_intervals(&pm.fingerprints.snapshot_id, "hot")
+                    .map_err(|e| e.to_string())?;
+                let cold = store
+                    .get_intervals(&pm.fingerprints.snapshot_id, "cold")
+                    .map_err(|e| e.to_string())?;
+                hot.union(&cold)
+            } else {
+                store
+                    .get_intervals(&pm.fingerprints.snapshot_id, "primary")
+                    .map_err(|e| e.to_string())?
+            };
+            if let Some(parent_id) = opts.parent_snapshot_ids.get(&pm.name) {
+                let parent_set =
+                    if matches!(lm.def.header.storage, Some(StorageSpec::HybridTiered(_))) {
+                        let hot = store
+                            .get_intervals(parent_id, "hot")
+                            .map_err(|e| e.to_string())?;
+                        let cold = store
+                            .get_intervals(parent_id, "cold")
+                            .map_err(|e| e.to_string())?;
+                        hot.union(&cold)
+                    } else {
+                        store
+                            .get_intervals(parent_id, "primary")
+                            .map_err(|e| e.to_string())?
+                    };
+                set = set.union(&parent_set);
+            }
+            set
         };
 
-        let batches =
+        let mut batches =
             compute_missing_batches(target, &filled, &[], batch_secs, lookback_batches, true);
+        if !env_name.eq_ignore_ascii_case("prod") {
+            if let Some(limit) = opts.dev_preview_intervals {
+                if limit == 0 {
+                    batches.clear();
+                } else if batches.len() > limit {
+                    batches.drain(..batches.len() - limit);
+                }
+            }
+        }
         let windows: Vec<(String, String)> = batches
             .into_iter()
             .map(|iv| {
@@ -671,6 +858,75 @@ pub fn populate_state_plan_options(
     }
 
     Ok(())
+}
+
+fn serialize_model_storage_header(model: &LoadedModel) -> String {
+    let phys_model = ModelDef {
+        header: ModelHeader {
+            name: model.def.header.name.clone(),
+            kind: model.def.header.kind.clone(),
+            storage: model.def.header.storage.clone(),
+            grain: Vec::new(),
+            audits: Vec::new(),
+            session: Vec::new(),
+            raw_props: Vec::new(),
+            span: model.def.header.span,
+        },
+        query: None,
+        span: model.def.span,
+    };
+    normalize_file(&[FileItem::Model(Box::new(phys_model))])
+}
+
+fn parse_storage_header_sql(sql: &str) -> Option<StorageSpec> {
+    let parsed = parse_file(sql);
+    parsed.value.into_iter().find_map(|item| match item {
+        FileItem::Model(m) => m.header.storage,
+        _ => None,
+    })
+}
+
+fn parse_schema_tsv(schema_json: &str) -> Vec<ColumnMeta> {
+    schema_json
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .filter_map(|line| {
+            let mut parts = line.splitn(3, '|');
+            let name = parts.next()?.trim();
+            if name.is_empty() {
+                return None;
+            }
+            let dtype = parts.next().unwrap_or("STRING");
+            let nullable = parts
+                .next()
+                .is_none_or(|s| s.trim().eq_ignore_ascii_case("true"));
+            Some(ColumnMeta {
+                name: name.to_string(),
+                data_type: parse_data_type(dtype).unwrap_or(DataType::String),
+                nullable,
+                comment: None,
+                field_id: None,
+            })
+        })
+        .collect()
+}
+
+fn parse_physical_targets(targets_str: &str) -> Vec<PhysicalTarget> {
+    targets_str
+        .split(',')
+        .filter(|entry| !entry.trim().is_empty())
+        .filter_map(|entry| {
+            let mut parts = entry.trim().splitn(3, ':');
+            let tier = parts.next()?.to_string();
+            let storage_kind = parts.next()?.to_string();
+            let table_fqn = parts.next()?.to_string();
+            Some(PhysicalTarget {
+                tier,
+                storage_kind,
+                table_fqn,
+            })
+        })
+        .collect()
 }
 
 fn doris_spec_for_model(m: &LoadedModel) -> Option<&DorisStorageSpec> {
@@ -986,6 +1242,7 @@ pub fn rollback_environment(
             watermark_column: watermark_by_model.get(&model_name).cloned(),
             view_cutoff_ts: cutoff_str,
             columns: cols,
+            rollback_tag: None,
         });
 
         state_bindings.push(EnvBindingRecord {
@@ -1067,6 +1324,7 @@ const fn step_kind_name(step: &PlanStep) -> &'static str {
     match step {
         PlanStep::CreatePhysicalTable { .. } => "CreatePhysicalTable",
         PlanStep::AlterPhysicalTable { .. } => "AlterPhysicalTable",
+        PlanStep::PrepareWapBranch { .. } => "PrepareWapBranch",
         PlanStep::RunFullRefresh(_) => "RunFullRefresh",
         PlanStep::RunIntervalBatch(_) => "RunIntervalBatch",
         PlanStep::OffloadHotToCold { .. } => "OffloadHotToCold",
@@ -1082,6 +1340,7 @@ fn step_model_name(step: &PlanStep) -> &str {
     match step {
         PlanStep::CreatePhysicalTable { model, .. }
         | PlanStep::AlterPhysicalTable { model, .. }
+        | PlanStep::PrepareWapBranch { model, .. }
         | PlanStep::OffloadHotToCold { model, .. }
         | PlanStep::RefreshMaterializedView { model, .. }
         | PlanStep::RunAudit { model, .. }

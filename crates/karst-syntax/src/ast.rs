@@ -78,6 +78,21 @@ pub struct ModelHeader {
     pub span: Span,
 }
 
+impl ModelHeader {
+    #[must_use]
+    pub fn is_forward_only(&self) -> bool {
+        self.raw_props.iter().any(|(k, v)| {
+            k.value.eq_ignore_ascii_case("forward_only")
+                && match v {
+                    Expr::Bool(b) => *b,
+                    Expr::Ident(id) => id.value.eq_ignore_ascii_case("true"),
+                    Expr::String(s) => s.eq_ignore_ascii_case("true"),
+                    _ => false,
+                }
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum ModelKind {
     View,
@@ -269,6 +284,7 @@ pub enum BranchOp {
     CreateTag,
     ReplaceTag,
     DropTag,
+    FastForward,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -278,6 +294,7 @@ pub struct AlterTableBranchStmt {
     pub if_not_exists: bool,
     pub if_exists: bool,
     pub ref_name: Ident,
+    pub target_ref: Option<Ident>,
     pub span: Span,
 }
 

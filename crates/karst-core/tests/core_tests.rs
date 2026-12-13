@@ -2228,3 +2228,70 @@ fn execution_plan_layers_groups_independent_models_and_enforces_dag_order() {
         }
     }
 }
+
+#[test]
+fn forward_only_overrides_and_wap_branch_render_isolated_branch_writes() {
+    use karst_core::{render_plan_sql, PhysicalTarget};
+
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/lakehouse");
+    let loaded = load_project(&root).expect("lakehouse project loads");
+    let mut ctx = MacroContext::default_for_env("dev", "");
+    ctx.start_ts = "2026-10-30 00:00:00".to_string();
+    ctx.end_ts = "2026-10-31 00:00:00".to_string();
+
+    let mut opts = PlanOptions {
+        wap_branch: Some("wap_pr_42".to_string()),
+        ..PlanOptions::default()
+    };
+    let model_fqn = "prod_ml.lakehouse.silver.orders".to_string();
+    opts.physical_table_overrides.insert(
+        model_fqn.clone(),
+        vec![PhysicalTarget {
+            tier: "primary".to_string(),
+            storage_kind: "iceberg".to_string(),
+            table_fqn: "lakehouse.mesh__silver.orders__reused".to_string(),
+        }],
+    );
+    opts.change_categories
+        .insert(model_fqn.clone(), "forward_only".to_string());
+    opts.parent_snapshot_ids
+        .insert(model_fqn.clone(), "snap_prev".to_string());
+
+    let plan =
+        build_dry_run_plan_with_options(&loaded, "dev", &ctx, None, &opts).expect("plan succeeds");
+    assert_eq!(plan.wap_branch.as_deref(), Some("wap_pr_42"));
+
+    let orders = plan.models.iter().find(|m| m.name == model_fqn).unwrap();
+    assert_eq!(orders.change_category.as_deref(), Some("forward_only"));
+    assert_eq!(orders.parent_snapshot_id.as_deref(), Some("snap_prev"));
+    assert_eq!(
+        orders.physical_targets[0].table_fqn,
+        "lakehouse.mesh__silver.orders__reused"
+    );
+
+    // Overridden model skips CreatePhysicalTable, emits PrepareWapBranch before writes
+    assert!(!plan.steps.iter().any(|s| matches!(
+        s,
+        PlanStep::CreatePhysicalTable { model, .. } if model == &model_fqn
+    )));
+    assert!(plan.steps.iter().any(|s| matches!(
+        s,
+        PlanStep::PrepareWapBranch { model, branch, .. }
+            if model == &model_fqn && branch == "wap_pr_42"
+    )));
+
+    let rendered = render_plan_sql(&loaded, &plan, "2026-10-31 00:00:00");
+    let orders_sql: Vec<&str> = rendered
+        .iter()
+        .filter(|r| r.model == model_fqn)
+        .map(|r| r.sql.as_str())
+        .collect();
+    assert!(orders_sql.iter().any(|s| {
+        s.contains(
+            "ALTER TABLE lakehouse.mesh__silver.orders__reused CREATE OR REPLACE BRANCH wap_pr_42;",
+        )
+    }));
+    assert!(orders_sql
+        .iter()
+        .any(|s| { s.contains("FOR BRANCH wap_pr_42 WITH LABEL") }));
+}

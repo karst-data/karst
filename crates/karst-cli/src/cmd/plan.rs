@@ -12,8 +12,8 @@ use karst_core::{
 use karst_exec::{
     compile_audit_sql, execute_plan_locally, extract_temporal_step_requests,
     load_project_tests_with_vars, populate_online_alters_live, populate_state_plan_options,
-    query_attribution_comment, render_model_test_sql, run_audit, run_model_test, EnvStrategyKind,
-    ExecutionConfig, StepStatus,
+    query_attribution_comment, render_model_test_sql, run_audit, run_model_test, ExecutionConfig,
+    StepStatus,
 };
 use karst_semantics::{classify_model_diff, ModelSnapshotSummary, StorageTarget};
 use karst_state::{open_state_store, EnvBindingRecord};
@@ -30,10 +30,15 @@ pub(crate) fn cmd_render(root: &Path, flags: &[String]) {
     let mut cutoff_override: Option<String> = None;
     let mut restate = false;
     let mut model_selectors: Vec<String> = Vec::new();
+    let mut plan_mode = PlanModeCliOpts::default();
 
     let mut i = 0;
     while i < flags.len() {
         let flag = flags[i].as_str();
+        if let Some(consumed) = plan_mode.try_consume(flag, &flags[i..]) {
+            i += consumed;
+            continue;
+        }
         let next_val = || {
             flags.get(i + 1).cloned().unwrap_or_else(|| {
                 eprintln!("error: `{flag}` requires a value");
@@ -109,6 +114,7 @@ pub(crate) fn cmd_render(root: &Path, flags: &[String]) {
         model_selectors,
         ..PlanOptions::default()
     };
+    plan_mode.apply_to(&env_name, &mut plan_opts);
     if let Some(ref spec) = state_path {
         let store = open_state_store(spec).unwrap_or_else(|e| {
             eprintln!("state error: {e}");
@@ -176,9 +182,14 @@ pub(crate) fn cmd_plan(root: &Path, flags: &[String]) {
     let mut evict_hot_before: Option<String> = None;
     let mut restate = false;
     let mut model_selectors: Vec<String> = Vec::new();
+    let mut plan_mode = PlanModeCliOpts::default();
 
     let mut i = 0;
     while i < flags.len() {
+        if let Some(consumed) = plan_mode.try_consume(flags[i].as_str(), &flags[i..]) {
+            i += consumed;
+            continue;
+        }
         match flags[i].as_str() {
             "--env" => {
                 if let Some(v) = flags.get(i + 1) {
@@ -322,6 +333,7 @@ pub(crate) fn cmd_plan(root: &Path, flags: &[String]) {
         model_selectors,
         ..PlanOptions::default()
     };
+    plan_mode.apply_to(&env_name, &mut plan_opts);
     if let Some(ref store) = opened_store {
         if let Err(e) = populate_state_plan_options(
             &project,
@@ -467,7 +479,6 @@ pub(crate) fn cmd_apply(root: &Path, flags: &[String]) {
     let mut end_override: Option<String> = None;
     let mut cutoff_override: Option<String> = None;
     let mut evict_hot_before: Option<String> = None;
-    let mut strategy = EnvStrategyKind::DorisView;
     let mut workflow_id: Option<String> = None;
     let mut gravitino_url: Option<String> = None;
     let mut gravitino_user: Option<String> = None;
@@ -476,6 +487,7 @@ pub(crate) fn cmd_apply(root: &Path, flags: &[String]) {
     let mut restate = false;
     let mut model_selectors: Vec<String> = Vec::new();
     let mut doris = DorisCliOpts::default();
+    let mut plan_mode = PlanModeCliOpts::default();
 
     let mut i = 0;
     while i < flags.len() {
@@ -487,6 +499,10 @@ pub(crate) fn cmd_apply(root: &Path, flags: &[String]) {
             })
         };
         if let Some(consumed) = doris.try_consume(flag, &flags[i..]) {
+            i += consumed;
+            continue;
+        }
+        if let Some(consumed) = plan_mode.try_consume(flag, &flags[i..]) {
             i += consumed;
             continue;
         }
@@ -518,20 +534,6 @@ pub(crate) fn cmd_apply(root: &Path, flags: &[String]) {
             }
             "--evict-hot-before" => {
                 evict_hot_before = Some(next_val());
-                i += 2;
-            }
-            "--strategy" => {
-                let v = next_val();
-                strategy = match v.to_ascii_lowercase().as_str() {
-                    "doris_view" => EnvStrategyKind::DorisView,
-                    "iceberg_wap" | "iceberg_branch_wap" => EnvStrategyKind::IcebergBranchWap {
-                        branch_prefix: "wap".to_string(),
-                    },
-                    other => {
-                        eprintln!("error: unknown strategy `{other}` (expected doris_view or iceberg_wap)");
-                        process::exit(2);
-                    }
-                };
                 i += 2;
             }
             "--workflow-id" => {
@@ -632,6 +634,7 @@ pub(crate) fn cmd_apply(root: &Path, flags: &[String]) {
         model_selectors,
         ..PlanOptions::default()
     };
+    plan_mode.apply_to(&env_name, &mut plan_opts);
     if let Err(e) = populate_state_plan_options(
         &project,
         &env_name,
@@ -694,7 +697,7 @@ pub(crate) fn cmd_apply(root: &Path, flags: &[String]) {
     let cfg = ExecutionConfig {
         env_name: env_name.clone(),
         view_cutoff_ts: cutoff_override.unwrap_or_else(|| ctx.end_ts.clone()),
-        strategy,
+        strategy: plan_mode.strategy,
         fail_fast_on_audit: true,
         now_ts,
         expires_at: ttl_secs.map(|s| now_ts + s),
@@ -1195,6 +1198,11 @@ fn plan_step_deps(step: &PlanStep) -> (&str, &[String]) {
             depends_on,
             ..
         }
+        | PlanStep::PrepareWapBranch {
+            step_id,
+            depends_on,
+            ..
+        }
         | PlanStep::OffloadHotToCold {
             step_id,
             depends_on,
@@ -1241,9 +1249,14 @@ pub(crate) fn cmd_explain(root: &Path, flags: &[String]) {
     let mut restate = false;
     let mut task_queue = "karst-env-apply".to_string();
     let mut json_output = false;
+    let mut plan_mode = PlanModeCliOpts::default();
 
     let mut i = 0;
     while i < flags.len() {
+        if let Some(consumed) = plan_mode.try_consume(flags[i].as_str(), &flags[i..]) {
+            i += consumed;
+            continue;
+        }
         match flags[i].as_str() {
             "--env" => {
                 if let Some(v) = flags.get(i + 1) {
@@ -1356,6 +1369,7 @@ pub(crate) fn cmd_explain(root: &Path, flags: &[String]) {
         model_selectors,
         ..PlanOptions::default()
     };
+    plan_mode.apply_to(&env_name, &mut plan_opts);
     let opened_store = state_path.as_deref().map(|spec| {
         open_state_store(spec).unwrap_or_else(|e| {
             eprintln!("state error: {e}");

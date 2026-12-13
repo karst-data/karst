@@ -26,7 +26,10 @@ CREATE TABLE IF NOT EXISTS snapshots (
     physical_targets_json TEXT NOT NULL,
     schema_json           TEXT NOT NULL,
     upstream_ids_json     TEXT NOT NULL,
-    created_at            BIGINT NOT NULL
+    created_at            BIGINT NOT NULL,
+    change_category       TEXT,
+    parent_snapshot_id    TEXT,
+    storage_header_sql    TEXT
 );
 
 CREATE TABLE IF NOT EXISTS environments (
@@ -38,11 +41,12 @@ CREATE TABLE IF NOT EXISTS environments (
 );
 
 CREATE TABLE IF NOT EXISTS environment_bindings (
-    env_name              TEXT NOT NULL,
-    model_name            TEXT NOT NULL,
-    snapshot_id           TEXT NOT NULL REFERENCES snapshots(snapshot_id),
-    virtual_ref           TEXT NOT NULL,
-    view_cutoff_ts        BIGINT,
+    env_name                TEXT NOT NULL,
+    model_name              TEXT NOT NULL,
+    snapshot_id             TEXT NOT NULL REFERENCES snapshots(snapshot_id),
+    virtual_ref             TEXT NOT NULL,
+    view_cutoff_ts          BIGINT,
+    physical_table_override TEXT,
     PRIMARY KEY (env_name, model_name)
 );
 
@@ -68,7 +72,12 @@ CREATE TABLE IF NOT EXISTS plans (
     completed_at          BIGINT
 );
 
+ALTER TABLE snapshots ADD COLUMN IF NOT EXISTS change_category TEXT;
+ALTER TABLE snapshots ADD COLUMN IF NOT EXISTS parent_snapshot_id TEXT;
+ALTER TABLE snapshots ADD COLUMN IF NOT EXISTS storage_header_sql TEXT;
+ALTER TABLE environment_bindings ADD COLUMN IF NOT EXISTS physical_table_override TEXT;
 INSERT INTO karst_schema_migrations (version, applied_at) VALUES (1, 0) ON CONFLICT (version) DO NOTHING;
+INSERT INTO karst_schema_migrations (version, applied_at) VALUES (2, 0) ON CONFLICT (version) DO NOTHING;
 "#;
 
 pub struct PostgresStateStore {
@@ -590,6 +599,82 @@ impl StateStore for PostgresStateStore {
             }
         }
         Ok(candidates)
+    }
+
+    fn set_snapshot_change_meta(
+        &self,
+        snapshot_id: &str,
+        change_category: &str,
+        parent_snapshot_id: Option<&str>,
+    ) -> Result<(), StateError> {
+        let sql = format!(
+            "UPDATE snapshots SET change_category = {}, parent_snapshot_id = {} WHERE snapshot_id = {}",
+            pg_quote_str(change_category),
+            pg_opt_str(parent_snapshot_id),
+            pg_quote_str(snapshot_id)
+        );
+        self.conn.borrow_mut().exec(&sql).map_err(StateError::Db)?;
+        Ok(())
+    }
+
+    fn get_snapshot_change_meta(
+        &self,
+        snapshot_id: &str,
+    ) -> Result<(Option<String>, Option<String>), StateError> {
+        let sql = format!(
+            "SELECT change_category, parent_snapshot_id FROM snapshots WHERE snapshot_id = {}",
+            pg_quote_str(snapshot_id)
+        );
+        let res = self.conn.borrow_mut().query(&sql).map_err(StateError::Db)?;
+        match res.rows.first() {
+            Some(row) => Ok((opt_col(row, 0), opt_col(row, 1))),
+            None => Ok((None, None)),
+        }
+    }
+
+    fn carry_forward_intervals(
+        &self,
+        from_snapshot_id: &str,
+        to_snapshot_id: &str,
+        tier: &str,
+        plan_id: &str,
+        filled_at: i64,
+    ) -> Result<usize, StateError> {
+        let prev = {
+            let mut conn = self.conn.borrow_mut();
+            Self::load_intervals_on(&mut conn, from_snapshot_id, tier)?
+        };
+        let count = prev.ranges().len();
+        if count > 0 {
+            self.record_intervals(to_snapshot_id, tier, prev.ranges(), plan_id, filled_at)?;
+        }
+        Ok(count)
+    }
+
+    fn set_snapshot_storage_header(
+        &self,
+        snapshot_id: &str,
+        storage_header_sql: &str,
+    ) -> Result<(), StateError> {
+        let sql = format!(
+            "UPDATE snapshots SET storage_header_sql = {} WHERE snapshot_id = {}",
+            pg_quote_str(storage_header_sql),
+            pg_quote_str(snapshot_id)
+        );
+        self.conn.borrow_mut().exec(&sql).map_err(StateError::Db)?;
+        Ok(())
+    }
+
+    fn get_snapshot_storage_header(&self, snapshot_id: &str) -> Result<Option<String>, StateError> {
+        let sql = format!(
+            "SELECT storage_header_sql FROM snapshots WHERE snapshot_id = {}",
+            pg_quote_str(snapshot_id)
+        );
+        let res = self.conn.borrow_mut().query(&sql).map_err(StateError::Db)?;
+        match res.rows.first() {
+            Some(row) => Ok(opt_col(row, 0)),
+            None => Ok(None),
+        }
     }
 }
 

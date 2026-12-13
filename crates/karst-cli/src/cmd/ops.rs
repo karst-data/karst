@@ -833,10 +833,15 @@ pub(crate) fn cmd_export_steps(root: &Path, flags: &[String]) {
     let mut plugin_paths: Vec<String> = Vec::new();
     let mut task_queue = "karst-exec".to_string();
     let mut doris_profile: Option<String> = None;
+    let mut plan_mode = PlanModeCliOpts::default();
 
     let mut i = 0;
     while i < flags.len() {
         let flag = flags[i].as_str();
+        if let Some(consumed) = plan_mode.try_consume(flag, &flags[i..]) {
+            i += consumed;
+            continue;
+        }
         let next_val = || {
             flags.get(i + 1).cloned().unwrap_or_else(|| {
                 eprintln!("error: `{flag}` requires a value");
@@ -947,6 +952,7 @@ pub(crate) fn cmd_export_steps(root: &Path, flags: &[String]) {
         model_selectors,
         ..PlanOptions::default()
     };
+    plan_mode.apply_to(&env_name, &mut plan_opts);
     let mut expected_env_epoch: i64 = 0;
     if let Some(ref spec) = state_path {
         let store = open_state_store(spec).unwrap_or_else(|e| {

@@ -76,6 +76,19 @@ pub fn render_plan_sql(
                     sql,
                 });
             }
+            PlanStep::PrepareWapBranch {
+                step_id,
+                model,
+                iceberg_table,
+                branch,
+                ..
+            } => {
+                out.push(RenderedStepSql {
+                    step_id: step_id.clone(),
+                    model: model.clone(),
+                    sql: format!("ALTER TABLE {iceberg_table} CREATE OR REPLACE BRANCH {branch};"),
+                });
+            }
             PlanStep::RunFullRefresh(s) => {
                 let loaded = model_def_by_fqn.get(&s.model).copied();
                 let planned = planned_by_name.get(s.model.as_str()).copied();
@@ -109,8 +122,16 @@ pub fn render_plan_sql(
                         continue;
                     }
                 }
-                let sql =
-                    render_insert_step(s.write_semantics, &s.physical_table, &label, cols, &s.sql);
+                let branch =
+                    iceberg_wap_branch(plan.wap_branch.as_deref(), planned, &s.physical_table);
+                let sql = render_insert_step(
+                    s.write_semantics,
+                    &s.physical_table,
+                    branch,
+                    &label,
+                    cols,
+                    &s.sql,
+                );
                 out.push(RenderedStepSql {
                     step_id: s.step_id.clone(),
                     model: s.model.clone(),
@@ -121,8 +142,16 @@ pub fn render_plan_sql(
                 let planned = planned_by_name.get(s.model.as_str()).copied();
                 let cols = planned.map(|m| m.output_columns.as_slice()).unwrap_or(&[]);
                 let label = format!("karst_{plan_short}_{}", s.step_id);
-                let sql =
-                    render_insert_step(s.write_semantics, &s.physical_table, &label, cols, &s.sql);
+                let branch =
+                    iceberg_wap_branch(plan.wap_branch.as_deref(), planned, &s.physical_table);
+                let sql = render_insert_step(
+                    s.write_semantics,
+                    &s.physical_table,
+                    branch,
+                    &label,
+                    cols,
+                    &s.sql,
+                );
                 out.push(RenderedStepSql {
                     step_id: s.step_id.clone(),
                     model: s.model.clone(),
@@ -492,9 +521,24 @@ fn append_iceberg_clauses(
     }
 }
 
+fn iceberg_wap_branch<'a>(
+    wap_branch: Option<&'a str>,
+    planned: Option<&PlannedModel>,
+    physical_table: &str,
+) -> Option<&'a str> {
+    let branch = wap_branch.filter(|b| !b.is_empty())?;
+    let is_iceberg = planned.is_some_and(|pm| {
+        pm.physical_targets
+            .iter()
+            .any(|pt| pt.table_fqn == physical_table && pt.storage_kind == "iceberg")
+    });
+    is_iceberg.then_some(branch)
+}
+
 fn render_insert_step(
     write_semantics: WriteSemantics,
     physical_table: &str,
+    wap_branch: Option<&str>,
     label: &str,
     cols: &[PlannedColumn],
     query_sql: &str,
@@ -505,7 +549,12 @@ fn render_insert_step(
     };
     let col_list = column_names_csv(cols);
     let body = query_sql.trim().trim_end_matches(';');
-    let mut out = format!("{verb} {physical_table} WITH LABEL {label}");
+    let mut out = match wap_branch {
+        Some(branch) => {
+            format!("{verb} {physical_table} FOR BRANCH {branch} WITH LABEL {label}")
+        }
+        None => format!("{verb} {physical_table} WITH LABEL {label}"),
+    };
     if !col_list.is_empty() {
         let _ = write!(out, " ({col_list})");
     }

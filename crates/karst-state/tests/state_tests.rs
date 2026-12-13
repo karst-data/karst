@@ -57,6 +57,80 @@ fn sqlite_schema_migrations_tracks_current_version() {
 }
 
 #[test]
+fn sqlite_v1_database_migrates_to_v2_and_carries_forward_intervals() {
+    use karst_state::sqlite_ffi::SqliteConn;
+
+    let tmp = std::env::temp_dir().join(format!("karst_v1_migrate_{}.db", std::process::id()));
+    let _ = std::fs::remove_file(&tmp);
+    {
+        let conn = SqliteConn::open(tmp.to_str().unwrap()).unwrap();
+        conn.exec_batch(
+            "CREATE TABLE snapshots (
+                snapshot_id TEXT PRIMARY KEY,
+                model_name TEXT NOT NULL,
+                data_hash TEXT NOT NULL,
+                physical_hash TEXT NOT NULL,
+                meta_hash TEXT NOT NULL,
+                storage_kind TEXT NOT NULL,
+                physical_targets_json TEXT NOT NULL,
+                schema_json TEXT NOT NULL,
+                upstream_ids_json TEXT NOT NULL,
+                created_at INTEGER NOT NULL
+            );
+            CREATE TABLE environment_bindings (
+                env_name TEXT NOT NULL,
+                model_name TEXT NOT NULL,
+                snapshot_id TEXT NOT NULL,
+                virtual_ref TEXT NOT NULL,
+                view_cutoff_ts INTEGER,
+                PRIMARY KEY (env_name, model_name)
+            );",
+        )
+        .unwrap();
+    }
+
+    let store = SqliteStateStore::open(&tmp).unwrap();
+    assert_eq!(store.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
+
+    store
+        .put_snapshot(&make_snapshot("snap_v1", "silver.orders", 100))
+        .unwrap();
+    store
+        .put_snapshot(&make_snapshot("snap_v2", "silver.orders", 200))
+        .unwrap();
+    store
+        .record_intervals(
+            "snap_v1",
+            "primary",
+            &[TimeInterval::new(1_000, 2_000).unwrap()],
+            "plan_1",
+            100,
+        )
+        .unwrap();
+
+    store
+        .set_snapshot_change_meta("snap_v2", "forward_only", Some("snap_v1"))
+        .unwrap();
+    assert_eq!(
+        store.get_snapshot_change_meta("snap_v2").unwrap(),
+        (
+            Some("forward_only".to_string()),
+            Some("snap_v1".to_string())
+        )
+    );
+
+    let carried = store
+        .carry_forward_intervals("snap_v1", "snap_v2", "primary", "plan_2", 200)
+        .unwrap();
+    assert_eq!(carried, 1);
+    let ivs = store.get_intervals("snap_v2", "primary").unwrap();
+    assert_eq!(ivs.ranges(), &[TimeInterval::new(1_000, 2_000).unwrap()]);
+
+    drop(store);
+    let _ = std::fs::remove_file(&tmp);
+}
+
+#[test]
 fn interval_algebra_coalescing_quantize_and_lookback() {
     let a = TimeInterval::new(0, 3600).unwrap();
     let b = TimeInterval::new(3600, 7200).unwrap();

@@ -326,6 +326,38 @@ pub fn extract_temporal_step_requests(
                     plan_json: None,
                 });
             }
+            PlanStep::PrepareWapBranch {
+                model,
+                iceberg_table,
+                ..
+            } => {
+                let pm = planned_by_name.get(model.as_str()).copied();
+                let cg = pm.and_then(|p| p.compute_group.clone());
+                out.push(TemporalStepRequest {
+                    plan_id: plan.plan_id.clone(),
+                    workflow_id: workflow_id.to_string(),
+                    env_name: plan.env.clone(),
+                    expected_env_epoch,
+                    step_id,
+                    step_kind: "PrepareWapBranch".to_string(),
+                    model: model.clone(),
+                    doris_profile: doris_profile.map(str::to_string),
+                    compute_group: cg.clone(),
+                    concurrency_group: cg.clone(),
+                    task_queue: task_queue_for_step(base_task_queue, cg.as_deref()),
+                    depends_on,
+                    write_semantics: "ddl".to_string(),
+                    retry_safe: true,
+                    sql,
+                    physical_table: Some(iceberg_table.clone()),
+                    audit_expr: None,
+                    tier: Some("primary".to_string()),
+                    start_ts: None,
+                    end_ts: None,
+                    snapshot_id: pm.map(|p| p.fingerprints.snapshot_id.clone()),
+                    plan_json: None,
+                });
+            }
             PlanStep::RunFullRefresh(s) => {
                 let pm = planned_by_name.get(s.model.as_str()).copied();
                 let cg = s
@@ -453,9 +485,15 @@ pub fn extract_temporal_step_requests(
             } => {
                 let pm = planned_by_name.get(model.as_str()).copied();
                 let cg = pm.and_then(|p| p.compute_group.clone());
-                let candidate_tbl = pm
-                    .and_then(|p| p.physical_targets.first())
-                    .map_or_else(|| model.clone(), |pt| pt.table_fqn.clone());
+                let first_target = pm.and_then(|p| p.physical_targets.first());
+                let base_tbl =
+                    first_target.map_or_else(|| model.clone(), |pt| pt.table_fqn.clone());
+                let candidate_tbl = match (plan.wap_branch.as_deref(), first_target) {
+                    (Some(branch), Some(pt)) if pt.storage_kind == "iceberg" => {
+                        format!("{base_tbl}@branch({branch})")
+                    }
+                    _ => base_tbl,
+                };
                 let audit_sql =
                     compile_audit_sql(&candidate_tbl, audit_expr, &project.audits).unwrap_or(sql);
                 out.push(TemporalStepRequest {

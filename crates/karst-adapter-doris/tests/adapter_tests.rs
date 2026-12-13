@@ -411,6 +411,7 @@ fn virtual_env_doris_and_iceberg_wap_round_trip() {
         watermark_column: Some("event_ts".to_string()),
         view_cutoff_ts: Some("2026-11-29 00:00:00".to_string()),
         columns: vec!["event_id".to_string(), "event_ts".to_string()],
+        rollback_tag: None,
     };
 
     let doris_env = DorisViewEnv;
@@ -450,17 +451,34 @@ fn virtual_env_doris_and_iceberg_wap_round_trip() {
         watermark_column: None,
         view_cutoff_ts: None,
         columns: vec!["order_id".to_string()],
+        rollback_tag: None,
     };
     let prod_stmts = wap_env.promote(&mut mock, &[prod_binding]).unwrap();
-    assert_eq!(prod_stmts.len(), 2);
-    assert!(prod_stmts[0].contains("CREATE OR REPLACE TAG wap_prod_latest"));
+    assert_eq!(prod_stmts.len(), 3);
+    assert!(prod_stmts[0].contains("FAST FORWARD 'main' TO 'wap_prod'"));
+    assert!(prod_stmts[1].contains("CREATE OR REPLACE TAG wap_prod_latest"));
+    assert!(prod_stmts[2].contains("CREATE OR REPLACE VIEW lakehouse.prod_silver.orders"));
     for sql in &prod_stmts {
         let p = parse_file(sql);
         assert!(
             p.diagnostics.is_empty(),
-            "prod WAP SQL `{sql}` failed parse"
+            "prod WAP SQL `{sql}` failed parse: {:?}",
+            p.diagnostics
         );
     }
+
+    let rollback_sql =
+        wap_env.render_rollback_sql("lakehouse.mesh__silver.orders__xyz", "wap_prod_latest");
+    assert_eq!(
+        rollback_sql,
+        "ALTER TABLE lakehouse.mesh__silver.orders__xyz FAST FORWARD 'main' TO 'wap_prod_latest';"
+    );
+    let p_rb = parse_file(&rollback_sql);
+    assert!(
+        p_rb.diagnostics.is_empty(),
+        "rollback SQL `{rollback_sql}` failed parse: {:?}",
+        p_rb.diagnostics
+    );
 }
 
 #[test]

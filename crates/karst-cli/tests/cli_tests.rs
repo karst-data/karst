@@ -4703,3 +4703,156 @@ fn cli_export_steps_emits_depends_on_exec_step_emits_events_and_cancel_by_tag_wo
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cli_forward_only_effective_from_dev_preview_and_iceberg_wap_flags() {
+    let tmp = TempDir::new("karst_cli_6c_test");
+    let proj_dir = tmp.path().join("proj");
+    fs::create_dir_all(proj_dir.join("models")).unwrap();
+    fs::write(
+        proj_dir.join("karst.toml"),
+        "[project]\nname = \"fw_proj\"\ndefault_env = \"dev\"\n\n[defaults]\nmetalake = \"ml\"\ncatalog = \"lakehouse\"\n\n[environments.dev]\nvirtual_strategy = \"doris_view\"\n\n[environments.prod]\nvirtual_strategy = \"doris_view\"\n",
+    )
+    .unwrap();
+    let model_path = proj_dir.join("models/events.sql");
+    fs::write(
+        &model_path,
+        r#"
+MODEL (
+  name lakehouse.silver.events,
+  kind INCREMENTAL_BY_TIME_RANGE (time_column ds, batch_size '1 DAY'),
+  storage DORIS (
+    key DUPLICATE (id),
+    distributed_by HASH(id) BUCKETS 4
+  )
+);
+SELECT CAST(id AS BIGINT) AS id, CAST(ds AS DATETIME) AS ds
+FROM lakehouse.bronze.events_raw
+WHERE ds >= @start_ts AND ds < @end_ts;
+"#,
+    )
+    .unwrap();
+
+    let state_db = tmp.path().join("state.db");
+    let proj_str = proj_dir.to_str().unwrap();
+    let state_str = state_db.to_str().unwrap();
+
+    // 1. Initial apply for 2 days
+    let apply_v1 = run_karst(&[
+        "apply",
+        proj_str,
+        "--env",
+        "dev",
+        "--state",
+        state_str,
+        "--start",
+        "2026-10-01 00:00:00",
+        "--end",
+        "2026-10-03 00:00:00",
+        "--dry-run",
+    ]);
+    assert!(apply_v1.status.success(), "{}", stderr_str(&apply_v1));
+
+    // 2. Non-immutable query change -> plan with --forward-only --dev-preview-intervals 1
+    fs::write(
+        &model_path,
+        r#"
+MODEL (
+  name lakehouse.silver.events,
+  kind INCREMENTAL_BY_TIME_RANGE (time_column ds, batch_size '1 DAY'),
+  storage DORIS (
+    key DUPLICATE (id),
+    distributed_by HASH(id) BUCKETS 4
+  )
+);
+SELECT CAST(id AS BIGINT) AS id, CAST(ds AS DATETIME) AS ds, 'v2' AS tag
+FROM lakehouse.bronze.events_raw
+WHERE ds >= @start_ts AND ds < @end_ts;
+"#,
+    )
+    .unwrap();
+
+    let plan_preview = run_karst(&[
+        "plan",
+        proj_str,
+        "--env",
+        "dev",
+        "--state",
+        state_str,
+        "--start",
+        "2026-10-01 00:00:00",
+        "--end",
+        "2026-10-06 00:00:00",
+        "--forward-only",
+        "--dev-preview-intervals",
+        "1",
+        "--json",
+    ]);
+    assert!(
+        plan_preview.status.success(),
+        "{}",
+        stderr_str(&plan_preview)
+    );
+    let json = parse_json(&stdout_str(&plan_preview)).expect("plan json");
+    let models = json.get("models").and_then(JsonValue::as_array).unwrap();
+    assert_eq!(
+        models[0].get("change_category").and_then(JsonValue::as_str),
+        Some("forward_only")
+    );
+    assert!(models[0].get("parent_snapshot_id").is_some());
+
+    let steps = json.get("steps").and_then(JsonValue::as_array).unwrap();
+    assert!(
+        !steps
+            .iter()
+            .any(|s| s.get("type").and_then(JsonValue::as_str) == Some("CreatePhysicalTable")),
+        "expected physical table reuse, steps={steps:?}"
+    );
+    let batches: Vec<_> = steps
+        .iter()
+        .filter(|s| s.get("type").and_then(JsonValue::as_str) == Some("RunIntervalBatch"))
+        .collect();
+    assert_eq!(batches.len(), 1, "batches={batches:?}");
+    assert_eq!(
+        batches[0].get("start_ts").and_then(JsonValue::as_str),
+        Some("2026-10-05 00:00:00")
+    );
+
+    // 3. Plan with --effective-from clamps start range to 2026-10-05
+    let plan_eff = run_karst(&[
+        "plan",
+        proj_str,
+        "--env",
+        "prod",
+        "--state",
+        state_str,
+        "--start",
+        "2026-10-01 00:00:00",
+        "--end",
+        "2026-10-06 00:00:00",
+        "--forward-only",
+        "--effective-from",
+        "2026-10-05 00:00:00",
+        "--strategy",
+        "iceberg_wap",
+        "--json",
+    ]);
+    assert!(plan_eff.status.success(), "{}", stderr_str(&plan_eff));
+    let eff_json = parse_json(&stdout_str(&plan_eff)).expect("eff plan json");
+    assert_eq!(
+        eff_json.get("wap_branch").and_then(JsonValue::as_str),
+        Some("wap_prod")
+    );
+    let eff_batches: Vec<_> = eff_json
+        .get("steps")
+        .and_then(JsonValue::as_array)
+        .unwrap()
+        .iter()
+        .filter(|s| s.get("type").and_then(JsonValue::as_str) == Some("RunIntervalBatch"))
+        .collect();
+    assert_eq!(eff_batches.len(), 1);
+    assert_eq!(
+        eff_batches[0].get("start_ts").and_then(JsonValue::as_str),
+        Some("2026-10-05 00:00:00")
+    );
+}

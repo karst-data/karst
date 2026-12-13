@@ -4,15 +4,15 @@ use std::path::{Path, PathBuf};
 use std::process;
 
 use karst_adapter_doris::{
-    DorisAuthMethod, DorisMysqlConfig, DorisMysqlExecutor, MockSqlExecutor, SqlExecutor, TlsConfig,
-    TlsMode,
+    DorisAuthMethod, DorisMysqlConfig, DorisMysqlExecutor, IcebergBranchWapEnv, MockSqlExecutor,
+    SqlExecutor, TlsConfig, TlsMode,
 };
 use karst_catalog_gravitino::{parse_json, JsonValue};
 use karst_core::{
     build_dry_run_plan_with_options, inject_virtual_model, ExternalMacroEvaluator, LoadedProject,
     MacroContext, PlanOptions, PlannedModel,
 };
-use karst_exec::populate_online_alters_from_ddl_dir;
+use karst_exec::{populate_online_alters_from_ddl_dir, EnvStrategyKind};
 use karst_semantics::{parse_data_type, ColumnMeta, DataType, StorageTarget};
 use karst_syntax::ast::{Expr, StorageSpec};
 use karst_syntax::{Diagnostic, Severity};
@@ -91,6 +91,83 @@ impl DorisCliOpts {
                 Some(2)
             }
             _ => None,
+        }
+    }
+}
+
+pub(crate) struct PlanModeCliOpts {
+    pub(crate) forward_only: bool,
+    pub(crate) effective_from: Option<String>,
+    pub(crate) dev_preview_intervals: Option<usize>,
+    pub(crate) strategy: EnvStrategyKind,
+}
+
+impl Default for PlanModeCliOpts {
+    fn default() -> Self {
+        Self {
+            forward_only: false,
+            effective_from: None,
+            dev_preview_intervals: None,
+            strategy: EnvStrategyKind::DorisView,
+        }
+    }
+}
+
+impl PlanModeCliOpts {
+    pub(crate) fn try_consume(&mut self, flag: &str, slice: &[String]) -> Option<usize> {
+        let val = || {
+            slice.get(1).cloned().unwrap_or_else(|| {
+                eprintln!("error: `{flag}` requires a value");
+                process::exit(2);
+            })
+        };
+        match flag {
+            "--forward-only" => {
+                self.forward_only = true;
+                Some(1)
+            }
+            "--effective-from" => {
+                self.effective_from = Some(val());
+                Some(2)
+            }
+            "--dev-preview-intervals" => {
+                let raw = val();
+                let n = raw.parse::<usize>().unwrap_or_else(|_| {
+                    eprintln!("error: `--dev-preview-intervals` requires a non-negative integer");
+                    process::exit(2);
+                });
+                self.dev_preview_intervals = Some(n);
+                Some(2)
+            }
+            "--strategy" => {
+                let v = val();
+                self.strategy = match v.to_ascii_lowercase().as_str() {
+                    "doris_view" => EnvStrategyKind::DorisView,
+                    "iceberg_wap" | "iceberg_branch_wap" => EnvStrategyKind::IcebergBranchWap {
+                        branch_prefix: "wap".to_string(),
+                    },
+                    other => {
+                        eprintln!(
+                            "error: unknown strategy `{other}` (expected doris_view or iceberg_wap)"
+                        );
+                        process::exit(2);
+                    }
+                };
+                Some(2)
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) fn apply_to(&self, env_name: &str, opts: &mut PlanOptions) {
+        opts.forward_only = self.forward_only;
+        opts.effective_from.clone_from(&self.effective_from);
+        opts.dev_preview_intervals = self.dev_preview_intervals;
+        if let EnvStrategyKind::IcebergBranchWap { ref branch_prefix } = self.strategy {
+            let env_strategy = IcebergBranchWapEnv {
+                branch_prefix: branch_prefix.clone(),
+            };
+            opts.wap_branch = Some(env_strategy.branch_name(env_name));
         }
     }
 }

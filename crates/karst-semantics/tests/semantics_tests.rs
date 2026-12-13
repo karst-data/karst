@@ -528,3 +528,62 @@ fn classifies_all_five_model_diff_categories_and_iceberg_non_drift() {
         ChangeCategory::BreakingBackfill
     );
 }
+
+#[test]
+fn classify_model_diff_with_mode_handles_forward_only_and_rejects_immutable_physical() {
+    use karst_semantics::{classify_model_diff_with_mode, ChangeCategory, ModelSnapshotSummary};
+    use karst_syntax::ast::{
+        DorisBuckets, DorisDistribution, DorisKeyModel, DorisKeyType, DorisStorageSpec, Ident,
+        StorageSpec,
+    };
+    use karst_syntax::Span;
+
+    let id = |s: &str| Ident::new(s, false, Span::default());
+    let doris_a = Some(StorageSpec::Doris(DorisStorageSpec {
+        key_model: Some(DorisKeyModel {
+            key_type: DorisKeyType::Unique,
+            columns: vec![id("id")],
+        }),
+        distributed_by: Some(DorisDistribution::Hash {
+            columns: vec![id("id")],
+            buckets: DorisBuckets::Count(8),
+        }),
+        ..DorisStorageSpec::default()
+    }));
+    let doris_b = Some(StorageSpec::Doris(DorisStorageSpec {
+        key_model: Some(DorisKeyModel {
+            key_type: DorisKeyType::Unique,
+            columns: vec![id("id"), id("tenant_id")],
+        }),
+        distributed_by: Some(DorisDistribution::Hash {
+            columns: vec![id("id")],
+            buckets: DorisBuckets::Count(8),
+        }),
+        ..DorisStorageSpec::default()
+    }));
+
+    let base = ModelSnapshotSummary {
+        data_hash: "d1".into(),
+        physical_hash: "p1".into(),
+        meta_hash: "m1".into(),
+        storage: doris_a,
+        columns: vec![],
+    };
+    let logic_change = ModelSnapshotSummary {
+        data_hash: "d2".into(),
+        ..base.clone()
+    };
+    let fwd =
+        classify_model_diff_with_mode(&base, &logic_change, StorageTarget::DorisInternal, true)
+            .expect("query logic change allowed under forward-only");
+    assert_eq!(fwd.category, ChangeCategory::ForwardOnly);
+
+    let key_change = ModelSnapshotSummary {
+        physical_hash: "p2".into(),
+        storage: doris_b,
+        ..base.clone()
+    };
+    let err = classify_model_diff_with_mode(&base, &key_change, StorageTarget::DorisInternal, true)
+        .unwrap_err();
+    assert!(err.contains("immutable physical change"), "{err}");
+}

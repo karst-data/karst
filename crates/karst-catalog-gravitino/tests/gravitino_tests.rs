@@ -536,3 +536,94 @@ fn gravitino_https_with_oauth2_client_credentials_caches_token() {
     let _hc = HttpClient::new(auth).with_tls(tls);
     let _ = fs::remove_file(ca_path);
 }
+
+#[test]
+fn fast_forward_iceberg_branch_sends_assert_and_set_snapshot_ref() {
+    let get_body = r#"{
+        "metadata-location": "s3://wh/silver/orders/metadata/00001.metadata.json",
+        "metadata": {
+            "format-version": 2,
+            "current-snapshot-id": 1001,
+            "refs": {
+                "main": {"snapshot-id": 1001, "type": "branch"},
+                "wap_prod": {"snapshot-id": 2002, "type": "branch"}
+            }
+        }
+    }"#
+    .to_string();
+    let post_body = r#"{
+        "metadata-location": "s3://wh/silver/orders/metadata/00002.metadata.json",
+        "metadata": {
+            "format-version": 2,
+            "current-snapshot-id": 2002,
+            "refs": {
+                "main": {"snapshot-id": 2002, "type": "branch"},
+                "wap_prod": {"snapshot-id": 2002, "type": "branch"},
+                "wap_prod_epoch_1": {"snapshot-id": 2002, "type": "tag"}
+            }
+        }
+    }"#
+    .to_string();
+
+    let (base_url, captured) = spawn_mock_http_server(vec![
+        (
+            "GET",
+            "/v1/lakehouse/namespaces/silver/tables/orders",
+            MockRoute {
+                status: 200,
+                chunked: false,
+                body: get_body,
+            },
+        ),
+        (
+            "POST",
+            "/v1/lakehouse/namespaces/silver/tables/orders",
+            MockRoute {
+                status: 200,
+                chunked: false,
+                body: post_body,
+            },
+        ),
+    ]);
+
+    let client = GravitinoClient::new(&base_url, HttpAuth::None);
+    let updated = client
+        .fast_forward_iceberg_branch(
+            &base_url,
+            "lakehouse",
+            "silver",
+            "orders",
+            "main",
+            "wap_prod",
+            Some("wap_prod_epoch_1"),
+        )
+        .unwrap();
+
+    assert_eq!(updated.current_snapshot_id, Some(2002));
+    assert_eq!(
+        updated
+            .refs
+            .get("main")
+            .map(|r| (r.snapshot_id, r.ref_type.as_str())),
+        Some((2002, "branch"))
+    );
+    assert_eq!(
+        updated
+            .refs
+            .get("wap_prod_epoch_1")
+            .map(|r| (r.snapshot_id, r.ref_type.as_str())),
+        Some((2002, "tag"))
+    );
+
+    let log = captured.lock().unwrap();
+    let post = log
+        .iter()
+        .find(|r| r.method == "POST")
+        .expect("POST request");
+    assert!(post.body.contains("assert-ref-snapshot-id"));
+    assert!(post.body.contains("\"snapshot-id\":1001"));
+    assert!(post.body.contains("set-snapshot-ref"));
+    assert!(post.body.contains("\"ref-name\":\"main\""));
+    assert!(post.body.contains("\"snapshot-id\":2002"));
+    assert!(post.body.contains("\"ref-name\":\"wap_prod_epoch_1\""));
+}

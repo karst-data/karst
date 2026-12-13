@@ -464,7 +464,7 @@ fn postgres_wire_scram_sha256_auth_and_sig_verification() {
             assert_eq!(tag, b'Q');
             let sql = String::from_utf8_lossy(&payload[..payload.len() - 1]).to_string();
             if sql.contains("karst_schema_migrations") && sql.starts_with("SELECT") {
-                send_pg_rows(&mut stream, &["version"], &[vec![Some("1")]]);
+                send_pg_rows(&mut stream, &["version"], &[vec![Some("2")]]);
             } else {
                 write_pg_msg(&mut stream, b'C', b"OK\0");
                 write_pg_msg(&mut stream, b'Z', b"I");
