@@ -6,3 +6,4 @@ license.workspace = true
 
 [dependencies]
 karst-semantics = { path = "../karst-semantics" }
+karst-net = { path = "../karst-net" }

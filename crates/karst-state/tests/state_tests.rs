@@ -3,7 +3,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use karst_state::{
     compute_missing_batches, format_utc_timestamp, parse_utc_timestamp, EnvBindingRecord,
     IntervalSet, PlanRecord, SnapshotRecord, SqliteStateStore, StateError, StateStore,
-    TimeInterval,
+    TimeInterval, CURRENT_SCHEMA_VERSION,
 };
 
 fn make_snapshot(id: &str, model: &str, created_at: i64) -> SnapshotRecord {
@@ -46,7 +46,14 @@ fn utc_timestamp_parse_and_format_round_trip() {
         let ts = parse_utc_timestamp(sample).unwrap();
         assert_eq!(format_utc_timestamp(ts), sample);
     }
-    assert_eq!(parse_utc_timestamp("1970-01-01").unwrap(), 0);
+    let ts = parse_utc_timestamp("1970-01-01").unwrap();
+    assert_eq!(ts, 0);
+}
+
+#[test]
+fn sqlite_schema_migrations_tracks_current_version() {
+    let store = SqliteStateStore::open_in_memory().unwrap();
+    assert_eq!(store.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
 }
 
 #[test]

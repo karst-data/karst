@@ -11,6 +11,11 @@ use crate::store::{
 };
 
 pub const PG_SCHEMA_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS karst_schema_migrations (
+    version               INTEGER PRIMARY KEY,
+    applied_at            BIGINT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS snapshots (
     snapshot_id           TEXT PRIMARY KEY,
     model_name            TEXT NOT NULL,
@@ -62,6 +67,8 @@ CREATE TABLE IF NOT EXISTS plans (
     created_at            BIGINT NOT NULL,
     completed_at          BIGINT
 );
+
+INSERT INTO karst_schema_migrations (version, applied_at) VALUES (1, 0) ON CONFLICT (version) DO NOTHING;
 "#;
 
 pub struct PostgresStateStore {
@@ -75,6 +82,22 @@ impl PostgresStateStore {
         Ok(Self {
             conn: RefCell::new(conn),
         })
+    }
+
+    pub fn schema_version(&self) -> Result<i64, StateError> {
+        let res = self
+            .conn
+            .borrow_mut()
+            .query("SELECT COALESCE(MAX(version), 0) FROM karst_schema_migrations")
+            .map_err(StateError::Db)?;
+        let version = res
+            .rows
+            .first()
+            .and_then(|r| r.first())
+            .and_then(|c| c.as_deref())
+            .and_then(|v| v.parse::<i64>().ok())
+            .unwrap_or(0);
+        Ok(version)
     }
 
     fn load_intervals_on(

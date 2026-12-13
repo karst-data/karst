@@ -1,6 +1,13 @@
-//! 5-table `StateStore` DDL matching `docs/ARCHITECTURE.md`.
+//! 5-table `StateStore` DDL + schema migration ledger matching `docs/ARCHITECTURE.md`.
+
+pub const CURRENT_SCHEMA_VERSION: i64 = 1;
 
 pub const SCHEMA_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS karst_schema_migrations (
+    version               INTEGER PRIMARY KEY,
+    applied_at            INTEGER NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS snapshots (
     snapshot_id           TEXT PRIMARY KEY,
     model_name            TEXT NOT NULL,
@@ -52,4 +59,6 @@ CREATE TABLE IF NOT EXISTS plans (
     created_at            INTEGER NOT NULL,
     completed_at          INTEGER
 );
+
+INSERT OR IGNORE INTO karst_schema_migrations (version, applied_at) VALUES (1, 0);
 "#;

@@ -18,6 +18,10 @@ pub use catalog::{
 };
 pub use drift::{detect_doris_drift, detect_doris_drift_from_ddl, DriftReport, DriftStatus};
 pub use executor::{MockSqlExecutor, QueryResult, SqlExecutor};
-pub use mysql_wire::{mysql_native_password_scramble, sha1, DorisMysqlConfig, DorisMysqlExecutor};
+pub use karst_net::{TlsConfig, TlsMode};
+pub use mysql_wire::{
+    caching_sha2_password_scramble, mysql_native_password_scramble, sha1, DorisAuthMethod,
+    DorisMysqlConfig, DorisMysqlExecutor,
+};
 pub use stream_load::{stream_load, StreamLoadConfig, StreamLoadFormat, StreamLoadResponse};
 pub use virtual_env::{DorisViewEnv, IcebergBranchWapEnv, VirtualEnvBinding, VirtualEnvStrategy};

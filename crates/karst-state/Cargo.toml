@@ -9,3 +9,4 @@ build = "build.rs"
 karst-syntax = { path = "../karst-syntax" }
 karst-semantics = { path = "../karst-semantics" }
 karst-core = { path = "../karst-core" }
+karst-net = { path = "../karst-net" }

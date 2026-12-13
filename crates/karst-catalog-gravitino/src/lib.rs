@@ -10,4 +10,5 @@ pub use client::{
 };
 pub use http::{base64_encode, HttpAuth, HttpClient, HttpResponse};
 pub use json::{parse_json, JsonValue};
+pub use karst_net::{TlsConfig, TlsMode};
 pub use types::parse_gravitino_type;

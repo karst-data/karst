@@ -2138,3 +2138,56 @@ fn drift_allows_iceberg_and_complex_evolution_nullability_but_flags_tightening_a
     );
     assert_eq!(iceberg_tighten.nullability_mismatches.len(), 1);
 }
+
+#[test]
+fn parse_karst_toml_reads_non_secret_doris_and_gravitino_profiles_and_rejects_secrets() {
+    use karst_core::parse_karst_toml;
+
+    let raw = r#"
+[project]
+name = "lakehouse"
+default_env = "prod"
+
+[environments.prod]
+virtual_strategy = "doris_view"
+doris_profile = "doris_prod"
+gravitino_profile = "grav_prod"
+
+[profiles.doris.doris_prod]
+host = "doris-fe.internal"
+port = 9030
+user = "karst_svc"
+database = "silver"
+tls_mode = "verify-full"
+ca_cert = "/etc/karst/doris-ca.pem"
+auth_method = "sha2"
+
+[profiles.gravitino.grav_prod]
+url = "https://gravitino.internal:8090"
+tls_mode = "verify-full"
+ca_cert = "/etc/karst/grav-ca.pem"
+auth_mode = "oauth2"
+oauth_token_url = "https://idp.internal/oauth/token"
+oauth_scope = "catalog:write"
+"#;
+
+    let cfg = parse_karst_toml(raw).expect("parse profiles");
+    let dp = &cfg.doris_profiles["doris_prod"];
+    assert_eq!(dp.host.as_deref(), Some("doris-fe.internal"));
+    assert_eq!(dp.port, Some(9030));
+    assert_eq!(dp.tls_mode.as_deref(), Some("verify-full"));
+    assert_eq!(dp.auth_method.as_deref(), Some("sha2"));
+
+    let gp = &cfg.gravitino_profiles["grav_prod"];
+    assert_eq!(gp.url.as_deref(), Some("https://gravitino.internal:8090"));
+    assert_eq!(gp.auth_mode.as_deref(), Some("oauth2"));
+    assert_eq!(gp.oauth_scope.as_deref(), Some("catalog:write"));
+
+    let bad = r#"
+[profiles.doris.bad]
+host = "127.0.0.1"
+password = "oops"
+"#;
+    let err = parse_karst_toml(bad).unwrap_err();
+    assert!(err.contains("secrets are forbidden"), "{err}");
+}

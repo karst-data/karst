@@ -1,9 +1,15 @@
-//! Pure-Rust PostgreSQL wire protocol v3.0 client over `TcpStream` (MD5/cleartext auth + Simple Query).
+//! Pure-Rust PostgreSQL wire protocol v3.0 client (`SSLRequest` TLS + `SCRAM-SHA-256`/MD5/cleartext auth + Simple Query).
 
 use std::fmt::Write as _;
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::time::Duration;
+
+use karst_net::crypto::{
+    base64_decode, base64_encode, constant_time_eq, hmac_sha256, pbkdf2_hmac_sha256,
+    random_nonce_base64, sha256,
+};
+use karst_net::{StreamTransport, TlsConfig, TlsMode};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PgConfig {
@@ -13,6 +19,7 @@ pub struct PgConfig {
     pub password: String,
     pub database: String,
     pub timeout_secs: u64,
+    pub tls: TlsConfig,
 }
 
 impl Default for PgConfig {
@@ -24,6 +31,7 @@ impl Default for PgConfig {
             password: String::new(),
             database: "karst".to_string(),
             timeout_secs: 30,
+            tls: TlsConfig::default(),
         }
     }
 }
@@ -107,10 +115,29 @@ impl PgConfig {
         if let Some(query) = query_opt {
             for pair in query.split('&').filter(|s| !s.is_empty()) {
                 let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-                if k == "connect_timeout" {
-                    cfg.timeout_secs = v
-                        .parse::<u64>()
-                        .map_err(|_| format!("invalid `connect_timeout` value `{v}`"))?;
+                let decoded_val = percent_decode(v)?;
+                match k {
+                    "connect_timeout" => {
+                        cfg.timeout_secs = decoded_val.parse::<u64>().map_err(|_| {
+                            format!("invalid `connect_timeout` value `{decoded_val}`")
+                        })?;
+                    }
+                    "sslmode" => {
+                        cfg.tls.mode = TlsMode::parse(&decoded_val)?;
+                    }
+                    "sslrootcert" if !decoded_val.is_empty() => {
+                        cfg.tls.ca_cert_path = Some(decoded_val);
+                    }
+                    "sslcert" if !decoded_val.is_empty() => {
+                        cfg.tls.client_cert_path = Some(decoded_val);
+                    }
+                    "sslkey" if !decoded_val.is_empty() => {
+                        cfg.tls.client_key_path = Some(decoded_val);
+                    }
+                    "sslservername" if !decoded_val.is_empty() => {
+                        cfg.tls.server_name = Some(decoded_val);
+                    }
+                    _ => {}
                 }
             }
         }
@@ -151,25 +178,67 @@ pub struct PgQueryResult {
 
 #[derive(Debug)]
 pub struct PgConn {
-    stream: TcpStream,
+    stream: StreamTransport,
+}
+
+struct ScramState {
+    client_nonce: String,
+    client_first_bare: String,
+    expected_server_sig: Option<[u8; 32]>,
+    verified_final: bool,
 }
 
 impl PgConn {
     pub fn connect(cfg: &PgConfig) -> Result<Self, String> {
         let addr = format!("{}:{}", cfg.host, cfg.port);
-        let mut stream = TcpStream::connect(&addr)
+        let mut tcp = TcpStream::connect(&addr)
             .map_err(|e| format!("Postgres connect `{addr}` failed: {e}"))?;
         if cfg.timeout_secs > 0 {
             let dur = Duration::from_secs(cfg.timeout_secs);
-            let _ = stream.set_read_timeout(Some(dur));
-            let _ = stream.set_write_timeout(Some(dur));
+            let _ = tcp.set_read_timeout(Some(dur));
+            let _ = tcp.set_write_timeout(Some(dur));
         }
+
+        let mut stream = if cfg.tls.mode != TlsMode::Disable {
+            let mut ssl_req = [0u8; 8];
+            ssl_req[..4].copy_from_slice(&8i32.to_be_bytes());
+            ssl_req[4..8].copy_from_slice(&80_877_103i32.to_be_bytes());
+            tcp.write_all(&ssl_req)
+                .map_err(|e| format!("Postgres write SSLRequest failed: {e}"))?;
+            let _ = tcp.flush();
+
+            let mut reply = [0u8; 1];
+            tcp.read_exact(&mut reply)
+                .map_err(|e| format!("Postgres read SSLRequest response failed: {e}"))?;
+            match reply[0] {
+                b'S' => StreamTransport::upgrade_tls(tcp, &cfg.host, &cfg.tls)?,
+                b'N' => {
+                    if cfg.tls.mode == TlsMode::Prefer {
+                        StreamTransport::plain(tcp)
+                    } else {
+                        return Err(format!(
+                            "Postgres server rejected SSLRequest while sslmode={}",
+                            cfg.tls.mode.as_str()
+                        ));
+                    }
+                }
+                other => {
+                    return Err(format!(
+                        "unexpected Postgres SSLRequest reply byte `0x{other:02x}`"
+                    ))
+                }
+            }
+        } else {
+            StreamTransport::plain(tcp)
+        };
 
         let startup = build_startup_message(&cfg.user, &cfg.database);
         stream
             .write_all(&startup)
             .map_err(|e| format!("Postgres write startup failed: {e}"))?;
         let _ = stream.flush();
+
+        let mut scram: Option<ScramState> = None;
 
         loop {
             let (tag, payload) = read_backend_msg(&mut stream)?;
@@ -181,7 +250,16 @@ impl PgConn {
                     let auth_code =
                         i32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]);
                     match auth_code {
-                        0 => {} // AuthenticationOk
+                        0 => {
+                            if let Some(ref st) = scram {
+                                if !st.verified_final {
+                                    return Err(
+                                        "Postgres returned AuthenticationOk before SCRAM server signature verification"
+                                            .to_string(),
+                                    );
+                                }
+                            }
+                        }
                         3 => send_password_msg(&mut stream, cfg.password.as_bytes())?,
                         5 => {
                             if payload.len() < 8 {
@@ -198,6 +276,62 @@ impl PgConn {
                             second_input.extend_from_slice(&payload[4..8]);
                             let auth_str = format!("md5{}", md5_hex(&second_input));
                             send_password_msg(&mut stream, auth_str.as_bytes())?;
+                        }
+                        10 => {
+                            let mechs = parse_sasl_mechanisms(&payload[4..])?;
+                            if !mechs.iter().any(|m| m == "SCRAM-SHA-256") {
+                                return Err(format!(
+                                    "Postgres server does not offer SCRAM-SHA-256 (offered: {})",
+                                    mechs.join(", ")
+                                ));
+                            }
+                            let client_nonce = random_nonce_base64(18);
+                            let client_first_bare = format!("n=,r={client_nonce}");
+                            let client_first = format!("n,,{client_first_bare}");
+                            send_sasl_initial_response(
+                                &mut stream,
+                                "SCRAM-SHA-256",
+                                client_first.as_bytes(),
+                            )?;
+                            scram = Some(ScramState {
+                                client_nonce,
+                                client_first_bare,
+                                expected_server_sig: None,
+                                verified_final: false,
+                            });
+                        }
+                        11 => {
+                            let st = scram.as_mut().ok_or_else(|| {
+                                "unexpected AuthenticationSASLContinue without SASL start"
+                                    .to_string()
+                            })?;
+                            let server_first =
+                                std::str::from_utf8(&payload[4..]).map_err(|_| {
+                                    "non-UTF-8 SCRAM-SHA-256 server-first-message".to_string()
+                                })?;
+                            let (client_final, server_sig) = build_scram_client_final(
+                                &cfg.password,
+                                &st.client_nonce,
+                                &st.client_first_bare,
+                                server_first,
+                            )?;
+                            st.expected_server_sig = Some(server_sig);
+                            send_sasl_response(&mut stream, client_final.as_bytes())?;
+                        }
+                        12 => {
+                            let st = scram.as_mut().ok_or_else(|| {
+                                "unexpected AuthenticationSASLFinal without SASL start".to_string()
+                            })?;
+                            let expected = st.expected_server_sig.ok_or_else(|| {
+                                "unexpected AuthenticationSASLFinal before server-first exchange"
+                                    .to_string()
+                            })?;
+                            let server_final =
+                                std::str::from_utf8(&payload[4..]).map_err(|_| {
+                                    "non-UTF-8 SCRAM-SHA-256 server-final-message".to_string()
+                                })?;
+                            verify_scram_server_final(server_final, &expected)?;
+                            st.verified_final = true;
                         }
                         other => {
                             return Err(format!("unsupported Postgres auth method {other}"));
@@ -301,7 +435,7 @@ fn build_startup_message(user: &str, database: &str) -> Vec<u8> {
     out
 }
 
-fn send_password_msg(stream: &mut TcpStream, password: &[u8]) -> Result<(), String> {
+fn send_password_msg(stream: &mut impl Write, password: &[u8]) -> Result<(), String> {
     let len = (4 + password.len() + 1) as i32;
     let mut msg = Vec::with_capacity(1 + len as usize);
     msg.push(b'p');
@@ -315,7 +449,145 @@ fn send_password_msg(stream: &mut TcpStream, password: &[u8]) -> Result<(), Stri
     Ok(())
 }
 
-fn read_backend_msg(stream: &mut TcpStream) -> Result<(u8, Vec<u8>), String> {
+fn send_sasl_initial_response(
+    stream: &mut impl Write,
+    mechanism: &str,
+    initial_response: &[u8],
+) -> Result<(), String> {
+    let body_len = mechanism.len() + 1 + 4 + initial_response.len();
+    let len = i32::try_from(4 + body_len)
+        .map_err(|_| "SASLInitialResponse exceeds Postgres message size".to_string())?;
+    let resp_len = i32::try_from(initial_response.len())
+        .map_err(|_| "SASLInitialResponse payload too large".to_string())?;
+    let mut msg = Vec::with_capacity(1 + len as usize);
+    msg.push(b'p');
+    msg.extend_from_slice(&len.to_be_bytes());
+    msg.extend_from_slice(mechanism.as_bytes());
+    msg.push(0);
+    msg.extend_from_slice(&resp_len.to_be_bytes());
+    msg.extend_from_slice(initial_response);
+    stream
+        .write_all(&msg)
+        .map_err(|e| format!("Postgres write SASLInitialResponse failed: {e}"))?;
+    let _ = stream.flush();
+    Ok(())
+}
+
+fn send_sasl_response(stream: &mut impl Write, data: &[u8]) -> Result<(), String> {
+    let len = i32::try_from(4 + data.len())
+        .map_err(|_| "SASLResponse exceeds Postgres message size".to_string())?;
+    let mut msg = Vec::with_capacity(1 + len as usize);
+    msg.push(b'p');
+    msg.extend_from_slice(&len.to_be_bytes());
+    msg.extend_from_slice(data);
+    stream
+        .write_all(&msg)
+        .map_err(|e| format!("Postgres write SASLResponse failed: {e}"))?;
+    let _ = stream.flush();
+    Ok(())
+}
+
+fn parse_sasl_mechanisms(raw: &[u8]) -> Result<Vec<String>, String> {
+    let mut mechs = Vec::new();
+    let mut pos = 0usize;
+    while pos < raw.len() {
+        if raw[pos] == 0 {
+            break;
+        }
+        let start = pos;
+        while pos < raw.len() && raw[pos] != 0 {
+            pos += 1;
+        }
+        if pos >= raw.len() {
+            return Err("unterminated SASL mechanism name".to_string());
+        }
+        let name = std::str::from_utf8(&raw[start..pos])
+            .map_err(|_| "non-UTF-8 SASL mechanism name".to_string())?;
+        mechs.push(name.to_string());
+        pos += 1;
+    }
+    Ok(mechs)
+}
+
+fn build_scram_client_final(
+    password: &str,
+    client_nonce: &str,
+    client_first_bare: &str,
+    server_first: &str,
+) -> Result<(String, [u8; 32]), String> {
+    let mut server_nonce: Option<&str> = None;
+    let mut salt_b64: Option<&str> = None;
+    let mut iterations: Option<u32> = None;
+
+    for part in server_first.split(',') {
+        if let Some(v) = part.strip_prefix("r=") {
+            server_nonce = Some(v);
+        } else if let Some(v) = part.strip_prefix("s=") {
+            salt_b64 = Some(v);
+        } else if let Some(v) = part.strip_prefix("i=") {
+            let iter = v
+                .parse::<u32>()
+                .map_err(|_| format!("invalid SCRAM iteration count `{v}`"))?;
+            if iter == 0 {
+                return Err("SCRAM iteration count must be >= 1".to_string());
+            }
+            iterations = Some(iter);
+        }
+    }
+
+    let server_nonce =
+        server_nonce.ok_or_else(|| "SCRAM server-first missing `r=` nonce".to_string())?;
+    if !server_nonce.starts_with(client_nonce) || server_nonce.len() <= client_nonce.len() {
+        return Err("SCRAM server nonce does not extend client nonce".to_string());
+    }
+    let salt_b64 = salt_b64.ok_or_else(|| "SCRAM server-first missing `s=` salt".to_string())?;
+    let salt = base64_decode(salt_b64)
+        .map_err(|e| format!("invalid SCRAM base64 salt `{salt_b64}`: {e}"))?;
+    let iterations =
+        iterations.ok_or_else(|| "SCRAM server-first missing `i=` iteration count".to_string())?;
+
+    let salted_password = pbkdf2_hmac_sha256(password.as_bytes(), &salt, iterations);
+    let client_key = hmac_sha256(&salted_password, b"Client Key");
+    let stored_key = sha256(&client_key);
+
+    let client_final_without_proof = format!("c=biws,r={server_nonce}");
+    let auth_message = format!("{client_first_bare},{server_first},{client_final_without_proof}");
+    let client_signature = hmac_sha256(&stored_key, auth_message.as_bytes());
+    let mut client_proof = [0u8; 32];
+    for i in 0..32 {
+        client_proof[i] = client_key[i] ^ client_signature[i];
+    }
+
+    let server_key = hmac_sha256(&salted_password, b"Server Key");
+    let expected_server_sig = hmac_sha256(&server_key, auth_message.as_bytes());
+    let client_final = format!(
+        "{client_final_without_proof},p={}",
+        base64_encode(&client_proof)
+    );
+    Ok((client_final, expected_server_sig))
+}
+
+fn verify_scram_server_final(server_final: &str, expected_sig: &[u8; 32]) -> Result<(), String> {
+    let mut verifier_b64: Option<&str> = None;
+    for part in server_final.split(',') {
+        if let Some(err) = part.strip_prefix("e=") {
+            return Err(format!("SCRAM server rejected authentication: {err}"));
+        }
+        if let Some(v) = part.strip_prefix("v=") {
+            verifier_b64 = Some(v);
+        }
+    }
+    let verifier_b64 =
+        verifier_b64.ok_or_else(|| "SCRAM server-final missing `v=` signature".to_string())?;
+    let server_sig = base64_decode(verifier_b64)
+        .map_err(|e| format!("invalid SCRAM server signature base64: {e}"))?;
+    if !constant_time_eq(&server_sig, expected_sig) {
+        return Err("SCRAM-SHA-256 server signature verification failed".to_string());
+    }
+    Ok(())
+}
+
+fn read_backend_msg(stream: &mut impl Read) -> Result<(u8, Vec<u8>), String> {
     let mut hdr = [0u8; 5];
     stream
         .read_exact(&mut hdr)

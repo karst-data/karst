@@ -160,6 +160,17 @@ impl SqliteStateStore {
         Ok(Self { conn })
     }
 
+    pub fn schema_version(&self) -> Result<i64, StateError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT COALESCE(MAX(version), 0) FROM karst_schema_migrations")?;
+        if stmt.step()? == StepStatus::Row {
+            Ok(stmt.col_i64(0))
+        } else {
+            Ok(0)
+        }
+    }
+
     fn load_intervals_on(
         conn: &SqliteConn,
         snapshot_id: &str,

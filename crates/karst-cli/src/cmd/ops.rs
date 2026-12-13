@@ -7,7 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use karst_adapter_doris::{
     detect_doris_drift, detect_doris_drift_from_ddl, stream_load,
     sync_catalog_from_ddl_dirs_with_options, sync_doris_schema, DdlCatalogSyncOptions, DriftStatus,
-    StreamLoadConfig, StreamLoadFormat,
+    StreamLoadConfig, StreamLoadFormat, TlsConfig, TlsMode,
 };
 use karst_catalog_gravitino::{GravitinoClient, HttpAuth, JsonValue};
 use karst_core::{
@@ -42,6 +42,12 @@ pub(crate) fn cmd_catalog_sync(flags: &[String]) {
     let mut jdbc_catalog: Option<String> = None;
     let mut user: Option<String> = None;
     let mut token: Option<String> = None;
+    let mut tls_mode = TlsMode::Disable;
+    let mut ca_cert: Option<String> = None;
+    let mut oauth_token_url: Option<String> = None;
+    let mut oauth_client_id: Option<String> = None;
+    let mut oauth_client_secret: Option<String> = None;
+    let mut oauth_scope: Option<String> = None;
     let mut out_path: Option<String> = None;
     let mut doris = DorisCliOpts::default();
 
@@ -114,6 +120,34 @@ pub(crate) fn cmd_catalog_sync(flags: &[String]) {
             }
             "--token" => {
                 token = Some(next_val());
+                i += 2;
+            }
+            "--tls-mode" => {
+                let raw = next_val();
+                tls_mode = TlsMode::parse(&raw).unwrap_or_else(|e| {
+                    eprintln!("error: invalid `--tls-mode`: {e}");
+                    process::exit(2);
+                });
+                i += 2;
+            }
+            "--ca-cert" => {
+                ca_cert = Some(next_val());
+                i += 2;
+            }
+            "--oauth-token-url" => {
+                oauth_token_url = Some(next_val());
+                i += 2;
+            }
+            "--oauth-client-id" => {
+                oauth_client_id = Some(next_val());
+                i += 2;
+            }
+            "--oauth-client-secret" => {
+                oauth_client_secret = Some(next_val());
+                i += 2;
+            }
+            "--oauth-scope" => {
+                oauth_scope = Some(next_val());
                 i += 2;
             }
             "--out" => {
@@ -232,13 +266,32 @@ pub(crate) fn cmd_catalog_sync(flags: &[String]) {
             process::exit(2);
         };
 
-        let auth = match (token, user) {
-            (Some(t), _) => HttpAuth::Bearer(t),
-            (None, Some(u)) => HttpAuth::Simple(u),
-            (None, None) => HttpAuth::None,
+        let auth = if let Some(tok_url) = oauth_token_url {
+            let (Some(cid), Some(csec)) = (oauth_client_id, oauth_client_secret) else {
+                eprintln!(
+                    "error: `--oauth-token-url` requires `--oauth-client-id` and `--oauth-client-secret`"
+                );
+                process::exit(2);
+            };
+            HttpAuth::OAuth2ClientCredentials {
+                token_url: tok_url,
+                client_id: cid,
+                client_secret: csec,
+                scope: oauth_scope,
+            }
+        } else {
+            match (token, user) {
+                (Some(t), _) => HttpAuth::Bearer(t),
+                (None, Some(u)) => HttpAuth::Simple(u),
+                (None, None) => HttpAuth::None,
+            }
         };
 
-        let client = GravitinoClient::new(url, auth);
+        let client = GravitinoClient::new(url, auth).with_tls(TlsConfig {
+            mode: tls_mode,
+            ca_cert_path: ca_cert,
+            ..TlsConfig::default()
+        });
         let snap = client
             .snapshot_schema(
                 &ml,
@@ -1104,6 +1157,9 @@ pub(crate) fn cmd_stream_load(file_path: &Path, flags: &[String]) {
     let mut fe_port: u16 = 8030;
     let mut user = "root".to_string();
     let mut password = String::new();
+    let mut token: Option<String> = None;
+    let mut tls_mode = TlsMode::Disable;
+    let mut ca_cert: Option<String> = None;
     let mut timeout_secs: u64 = 60;
     let mut dry_run = false;
 
@@ -1217,6 +1273,36 @@ pub(crate) fn cmd_stream_load(file_path: &Path, flags: &[String]) {
                     process::exit(2);
                 }
             }
+            "--token" => {
+                if let Some(v) = flags.get(i + 1) {
+                    token = Some(v.clone());
+                    i += 2;
+                } else {
+                    eprintln!("error: `--token` requires a value");
+                    process::exit(2);
+                }
+            }
+            "--tls-mode" => {
+                if let Some(v) = flags.get(i + 1) {
+                    tls_mode = TlsMode::parse(v).unwrap_or_else(|e| {
+                        eprintln!("error: invalid `--tls-mode`: {e}");
+                        process::exit(2);
+                    });
+                    i += 2;
+                } else {
+                    eprintln!("error: `--tls-mode` requires a value");
+                    process::exit(2);
+                }
+            }
+            "--ca-cert" => {
+                if let Some(v) = flags.get(i + 1) {
+                    ca_cert = Some(v.clone());
+                    i += 2;
+                } else {
+                    eprintln!("error: `--ca-cert` requires a value");
+                    process::exit(2);
+                }
+            }
             "--timeout" => {
                 if let Some(v) = flags.get(i + 1) {
                     timeout_secs = v.parse::<u64>().unwrap_or_else(|_| {
@@ -1275,6 +1361,7 @@ pub(crate) fn cmd_stream_load(file_path: &Path, flags: &[String]) {
         fe_port,
         user,
         password,
+        bearer_token: token,
         database: db,
         table: tbl,
         label: resolved_label,
@@ -1282,9 +1369,19 @@ pub(crate) fn cmd_stream_load(file_path: &Path, flags: &[String]) {
         columns,
         format,
         timeout_secs,
+        tls: TlsConfig {
+            mode: tls_mode,
+            ca_cert_path: ca_cert,
+            ..TlsConfig::default()
+        },
     };
 
     if dry_run {
+        let scheme = if cfg.tls.mode != TlsMode::Disable {
+            "https"
+        } else {
+            "http"
+        };
         let mut map = BTreeMap::new();
         map.insert(
             "status".to_string(),
@@ -1293,7 +1390,7 @@ pub(crate) fn cmd_stream_load(file_path: &Path, flags: &[String]) {
         map.insert(
             "url".to_string(),
             JsonValue::String(format!(
-                "http://{}:{}/api/{}/{}/_stream_load",
+                "{scheme}://{}:{}/api/{}/{}/_stream_load",
                 cfg.fe_host, cfg.fe_port, cfg.database, cfg.table
             )),
         );

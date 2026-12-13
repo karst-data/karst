@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use karst_net::TlsConfig;
 use karst_semantics::{CanonicalTableRef, CatalogSnapshot, ColumnMeta, StorageKind, TableMeta};
 
 use crate::http::{HttpAuth, HttpClient};
@@ -113,16 +114,19 @@ impl GravitinoClient {
         let trimmed = raw.trim_end_matches('/').to_string();
         Self {
             base_url: trimmed,
-            http: HttpClient {
-                timeout_secs: 30,
-                auth,
-            },
+            http: HttpClient::new(auth),
         }
     }
 
     #[must_use]
     pub fn with_timeout(mut self, timeout_secs: u64) -> Self {
         self.http.timeout_secs = timeout_secs;
+        self
+    }
+
+    #[must_use]
+    pub fn with_tls(mut self, tls: TlsConfig) -> Self {
+        self.http.tls = tls;
         self
     }
 

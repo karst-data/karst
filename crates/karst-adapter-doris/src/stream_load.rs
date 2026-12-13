@@ -1,10 +1,14 @@
-//! Pure-Rust Doris HTTP Stream Load client (CSV / JSON) with 307 FE->BE redirect handling.
+//! Pure-Rust Doris HTTP/HTTPS Stream Load client (CSV / JSON) with `100-continue`
+//! handshake, `307` FE->BE redirect handling, TLS, and Bearer/Basic auth.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::net::TcpStream;
 use std::time::Duration;
+
+use karst_net::crypto::base64_encode;
+use karst_net::{StreamTransport, TlsConfig, TlsMode};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StreamLoadFormat {
@@ -18,6 +22,7 @@ pub struct StreamLoadConfig {
     pub fe_port: u16,
     pub user: String,
     pub password: String,
+    pub bearer_token: Option<String>,
     pub database: String,
     pub table: String,
     pub label: String,
@@ -25,6 +30,27 @@ pub struct StreamLoadConfig {
     pub columns: Vec<String>,
     pub format: StreamLoadFormat,
     pub timeout_secs: u64,
+    pub tls: TlsConfig,
+}
+
+impl Default for StreamLoadConfig {
+    fn default() -> Self {
+        Self {
+            fe_host: "127.0.0.1".to_string(),
+            fe_port: 8030,
+            user: "root".to_string(),
+            password: String::new(),
+            bearer_token: None,
+            database: String::new(),
+            table: String::new(),
+            label: "karst_load".to_string(),
+            column_separator: ",".to_string(),
+            columns: Vec::new(),
+            format: StreamLoadFormat::Csv,
+            timeout_secs: 60,
+            tls: TlsConfig::default(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,8 +64,13 @@ pub struct StreamLoadResponse {
 }
 
 pub fn stream_load(cfg: &StreamLoadConfig, payload: &[u8]) -> Result<StreamLoadResponse, String> {
+    let scheme = if cfg.tls.mode != TlsMode::Disable {
+        "https"
+    } else {
+        "http"
+    };
     let mut url = format!(
-        "http://{}:{}/api/{}/{}/_stream_load",
+        "{scheme}://{}:{}/api/{}/{}/_stream_load",
         cfg.fe_host, cfg.fe_port, cfg.database, cfg.table
     );
 
@@ -79,22 +110,48 @@ fn send_put_stream_load(
     url: &str,
     payload: &[u8],
 ) -> Result<RawHttpResp, String> {
-    let (host, port, path) = parse_http_url(url)?;
+    let (is_https, host, port, path) = parse_http_url(url)?;
     let addr = format!("{host}:{port}");
-    let mut stream = TcpStream::connect(&addr)
+    let tcp = TcpStream::connect(&addr)
         .map_err(|e| format!("Stream Load connect `{addr}` failed: {e}"))?;
-    if cfg.timeout_secs > 0 {
-        let dur = Duration::from_secs(cfg.timeout_secs);
-        let _ = stream.set_read_timeout(Some(dur));
-        let _ = stream.set_write_timeout(Some(dur));
+    let full_timeout = (cfg.timeout_secs > 0).then(|| Duration::from_secs(cfg.timeout_secs));
+    if let Some(dur) = full_timeout {
+        let _ = tcp.set_read_timeout(Some(dur));
+        let _ = tcp.set_write_timeout(Some(dur));
     }
 
-    let creds = format!("{}:{}", cfg.user, cfg.password);
-    let auth_header = format!("Basic {}", base64_encode(creds.as_bytes()));
+    let mut stream = if is_https {
+        let mut tls_cfg = cfg.tls.clone();
+        if tls_cfg.mode == TlsMode::Disable {
+            tls_cfg.mode = TlsMode::VerifyFull;
+        }
+        StreamTransport::upgrade_tls(tcp, &host, &tls_cfg)?
+    } else {
+        StreamTransport::plain(tcp)
+    };
+
+    let auth_header = match cfg
+        .bearer_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(tok) => format!("Bearer {tok}"),
+        None => {
+            let creds = format!("{}:{}", cfg.user, cfg.password);
+            format!("Basic {}", base64_encode(creds.as_bytes()))
+        }
+    };
+
+    let host_header = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    };
 
     let mut head = String::new();
     let _ = write!(head, "PUT {path} HTTP/1.1\r\n");
-    let _ = write!(head, "Host: {host}:{port}\r\n");
+    let _ = write!(head, "Host: {host_header}\r\n");
     let _ = write!(head, "Authorization: {auth_header}\r\n");
     let _ = write!(head, "label: {}\r\n", cfg.label);
     let _ = write!(head, "column_separator: {}\r\n", cfg.column_separator);
@@ -115,34 +172,60 @@ fn send_put_stream_load(
     stream
         .write_all(head.as_bytes())
         .map_err(|e| format!("Stream Load write header failed: {e}"))?;
-    stream
-        .write_all(payload)
-        .map_err(|e| format!("Stream Load write payload failed: {e}"))?;
     let _ = stream.flush();
 
+    // Wait briefly for `100 Continue` or an immediate `307`/`4xx`/`5xx` redirect/error
+    // before streaming payload bytes.
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
     let mut raw = Vec::new();
     let mut buf = [0u8; 4096];
+    let mut body_sent = false;
     let head_end;
+
     loop {
-        let n = stream
-            .read(&mut buf)
-            .map_err(|e| format!("Stream Load read failed: {e}"))?;
-        if n == 0 {
-            return Err("unexpected EOF reading Stream Load response".to_string());
-        }
-        raw.extend_from_slice(&buf[..n]);
-        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
-            let chunk_head = String::from_utf8_lossy(&raw[..pos]);
-            if chunk_head.starts_with("HTTP/1.1 100") {
-                raw.drain(..pos + 4);
-                if let Some(pos2) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
-                    head_end = pos2;
+        match stream.read(&mut buf) {
+            Ok(0) => {
+                return Err("unexpected EOF reading Stream Load response".to_string());
+            }
+            Ok(n) => {
+                raw.extend_from_slice(&buf[..n]);
+                if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let chunk_head = String::from_utf8_lossy(&raw[..pos]);
+                    if chunk_head.starts_with("HTTP/1.1 100")
+                        || chunk_head.starts_with("HTTP/1.0 100")
+                    {
+                        raw.drain(..pos + 4);
+                        let _ = stream.set_read_timeout(full_timeout);
+                        if !body_sent {
+                            stream
+                                .write_all(payload)
+                                .map_err(|e| format!("Stream Load write payload failed: {e}"))?;
+                            let _ = stream.flush();
+                            body_sent = true;
+                        }
+                        if let Some(pos2) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            head_end = pos2;
+                            break;
+                        }
+                        continue;
+                    }
+                    let _ = stream.set_read_timeout(full_timeout);
+                    head_end = pos;
                     break;
                 }
-                continue;
             }
-            head_end = pos;
-            break;
+            Err(e)
+                if !body_sent
+                    && matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) =>
+            {
+                let _ = stream.set_read_timeout(full_timeout);
+                stream
+                    .write_all(payload)
+                    .map_err(|err| format!("Stream Load write payload failed: {err}"))?;
+                let _ = stream.flush();
+                body_sent = true;
+            }
+            Err(e) => return Err(format!("Stream Load read failed: {e}")),
         }
     }
 
@@ -262,44 +345,42 @@ fn extract_json_u64(body: &str, key: &str) -> Option<u64> {
     extract_json_i64(body, key).and_then(|v| u64::try_from(v).ok())
 }
 
-fn parse_http_url(url: &str) -> Result<(String, u16, String), String> {
-    let rest = url
-        .strip_prefix("http://")
-        .ok_or_else(|| format!("Stream Load requires http:// URL, got `{url}`"))?;
+fn parse_http_url(url: &str) -> Result<(bool, String, u16, String), String> {
+    let (is_https, default_port, rest) = if let Some(r) = url.strip_prefix("https://") {
+        (true, 443u16, r)
+    } else if let Some(r) = url.strip_prefix("http://") {
+        (false, 80u16, r)
+    } else {
+        return Err(format!(
+            "Stream Load requires http:// or https:// URL, got `{url}`"
+        ));
+    };
     let (authority, path) = match rest.find('/') {
         Some(idx) => (&rest[..idx], rest[idx..].to_string()),
         None => (rest, "/".to_string()),
     };
-    let (host, port) = if let Some((h, p_str)) = authority.rsplit_once(':') {
+    let (host, port) = if authority.starts_with('[') {
+        if let Some(end_bracket) = authority.find(']') {
+            let h = &authority[1..end_bracket];
+            let after = &authority[end_bracket + 1..];
+            let p = if let Some(port_str) = after.strip_prefix(':') {
+                port_str
+                    .parse::<u16>()
+                    .map_err(|_| format!("invalid port in URL `{url}`"))?
+            } else {
+                default_port
+            };
+            (h.to_string(), p)
+        } else {
+            return Err(format!("invalid IPv6 host in URL `{url}`"));
+        }
+    } else if let Some((h, p_str)) = authority.rsplit_once(':') {
         let p = p_str
             .parse::<u16>()
             .map_err(|_| format!("invalid port in URL `{url}`"))?;
         (h.to_string(), p)
     } else {
-        (authority.to_string(), 80)
+        (authority.to_string(), default_port)
     };
-    Ok((host, port, path))
-}
-
-fn base64_encode(bytes: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let b0 = chunk[0];
-        let b1 = *chunk.get(1).unwrap_or(&0);
-        let b2 = *chunk.get(2).unwrap_or(&0);
-        out.push(TABLE[(b0 >> 2) as usize] as char);
-        out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
-        out.push(if chunk.len() > 1 {
-            TABLE[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char
-        } else {
-            '='
-        });
-        out.push(if chunk.len() > 2 {
-            TABLE[(b2 & 0x3f) as usize] as char
-        } else {
-            '='
-        });
-    }
-    out
+    Ok((is_https, host, port, path))
 }

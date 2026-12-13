@@ -4545,3 +4545,88 @@ ALTER TABLE azra_lake.tenant_${TENANT_SLUG}.patients ADD COLUMN IF NOT EXISTS li
     );
     assert!(stdout_str(&out).contains("NO_CONTRACT_DRIFT: 2 table(s) match contract cleanly"));
 }
+
+#[test]
+fn cli_validates_tls_auth_flags_and_stream_load_https_dry_run() {
+    let dir = std::env::temp_dir().join(format!("karst_cli_tls_test_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let csv = dir.join("seed.csv");
+    fs::write(&csv, "1,a\n").unwrap();
+
+    // Invalid --tls-mode on stream-load fails with exit code 2
+    let bad_sl = run_karst(&[
+        "stream-load",
+        csv.to_str().unwrap(),
+        "--database",
+        "silver",
+        "--table",
+        "events",
+        "--tls-mode",
+        "bogus",
+        "--dry-run",
+    ]);
+    assert!(!bad_sl.status.success());
+    assert!(stderr_str(&bad_sl).contains("invalid `--tls-mode`"));
+
+    // Valid --tls-mode verify-full renders https:// URL in dry-run output
+    let ok_sl = run_karst(&[
+        "stream-load",
+        csv.to_str().unwrap(),
+        "--database",
+        "silver",
+        "--table",
+        "events",
+        "--fe-host",
+        "doris-fe.internal",
+        "--fe-port",
+        "8430",
+        "--tls-mode",
+        "verify-full",
+        "--token",
+        "jwt_tok",
+        "--dry-run",
+    ]);
+    assert!(ok_sl.status.success(), "{}", stderr_str(&ok_sl));
+    assert!(stdout_str(&ok_sl)
+        .contains("https://doris-fe.internal:8430/api/silver/events/_stream_load"));
+
+    // Invalid --doris-tls and --doris-auth fail fast
+    let bad_doris_tls = run_karst(&[
+        "cancel-step",
+        "--connection-id",
+        "1",
+        "--doris-tls",
+        "invalid",
+    ]);
+    assert!(!bad_doris_tls.status.success());
+    assert!(stderr_str(&bad_doris_tls).contains("invalid `--doris-tls`"));
+
+    let bad_doris_auth = run_karst(&[
+        "cancel-step",
+        "--connection-id",
+        "1",
+        "--doris-auth",
+        "bogus",
+    ]);
+    assert!(!bad_doris_auth.status.success());
+    assert!(stderr_str(&bad_doris_auth).contains("invalid `--doris-auth`"));
+
+    let bad_cat_tls = run_karst(&[
+        "catalog-sync",
+        "--gravitino",
+        "https://grav.internal:8090",
+        "--metalake",
+        "ml",
+        "--catalog",
+        "cat",
+        "--schema",
+        "sch",
+        "--tls-mode",
+        "invalid",
+    ]);
+    assert!(!bad_cat_tls.status.success());
+    assert!(stderr_str(&bad_cat_tls).contains("invalid `--tls-mode`"));
+
+    let _ = fs::remove_dir_all(&dir);
+}

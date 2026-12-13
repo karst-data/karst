@@ -4,6 +4,7 @@ members = [
   "crates/karst-syntax",
   "crates/karst-semantics",
   "crates/karst-core",
+  "crates/karst-net",
   "crates/karst-state",
   "crates/karst-catalog-gravitino",
   "crates/karst-adapter-doris",

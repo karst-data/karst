@@ -1,8 +1,12 @@
+use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process;
 
-use karst_adapter_doris::{DorisMysqlConfig, DorisMysqlExecutor, MockSqlExecutor, SqlExecutor};
+use karst_adapter_doris::{
+    DorisAuthMethod, DorisMysqlConfig, DorisMysqlExecutor, MockSqlExecutor, SqlExecutor, TlsConfig,
+    TlsMode,
+};
 use karst_catalog_gravitino::{parse_json, JsonValue};
 use karst_core::{
     build_dry_run_plan_with_options, inject_virtual_model, ExternalMacroEvaluator, LoadedProject,
@@ -21,6 +25,10 @@ pub(crate) struct DorisCliOpts {
     pub(crate) user: Option<String>,
     pub(crate) password: Option<String>,
     pub(crate) database: Option<String>,
+    pub(crate) tls_mode: Option<String>,
+    pub(crate) ca_cert: Option<String>,
+    pub(crate) auth_method: Option<String>,
+    pub(crate) token: Option<String>,
 }
 
 impl DorisCliOpts {
@@ -56,6 +64,32 @@ impl DorisCliOpts {
                 self.database = Some(val());
                 Some(2)
             }
+            "--doris-tls" => {
+                let v = val();
+                if let Err(e) = TlsMode::parse(&v) {
+                    eprintln!("error: invalid `--doris-tls`: {e}");
+                    process::exit(2);
+                }
+                self.tls_mode = Some(v);
+                Some(2)
+            }
+            "--doris-ca-cert" => {
+                self.ca_cert = Some(val());
+                Some(2)
+            }
+            "--doris-auth" => {
+                let v = val();
+                if let Err(e) = DorisAuthMethod::parse(&v) {
+                    eprintln!("error: invalid `--doris-auth`: {e}");
+                    process::exit(2);
+                }
+                self.auth_method = Some(v);
+                Some(2)
+            }
+            "--doris-token" => {
+                self.token = Some(val());
+                Some(2)
+            }
             _ => None,
         }
     }
@@ -69,13 +103,65 @@ pub(crate) fn open_executor(dry_run: bool, doris: &DorisCliOpts) -> Box<dyn SqlE
         .host
         .clone()
         .unwrap_or_else(|| "127.0.0.1".to_string());
+    let tls_raw = doris
+        .tls_mode
+        .clone()
+        .or_else(|| env::var("KARST_DORIS_TLS").ok().filter(|s| !s.is_empty()));
+    let tls_mode = match tls_raw {
+        Some(raw) => TlsMode::parse(&raw).unwrap_or_else(|e| {
+            eprintln!("error: {e}");
+            process::exit(2);
+        }),
+        None => TlsMode::Disable,
+    };
+    let ca_cert_path = doris.ca_cert.clone().or_else(|| {
+        env::var("KARST_DORIS_CA_CERT")
+            .ok()
+            .filter(|s| !s.is_empty())
+    });
+
+    let token = doris
+        .token
+        .clone()
+        .or_else(|| env::var("KARST_DORIS_TOKEN").ok().filter(|s| !s.is_empty()));
+    let password = doris
+        .password
+        .clone()
+        .or_else(|| {
+            env::var("KARST_DORIS_PASSWORD")
+                .ok()
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| token.clone())
+        .unwrap_or_default();
+
+    let auth_raw = doris
+        .auth_method
+        .clone()
+        .or_else(|| env::var("KARST_DORIS_AUTH").ok().filter(|s| !s.is_empty()));
+    let auth_method = match auth_raw {
+        Some(raw) => DorisAuthMethod::parse(&raw).unwrap_or_else(|e| {
+            eprintln!("error: {e}");
+            process::exit(2);
+        }),
+        None if token.is_some() => DorisAuthMethod::ClearPasswordJwt,
+        None => DorisAuthMethod::Auto,
+    };
+
     let cfg = DorisMysqlConfig {
         host,
         port: doris.port.unwrap_or(9030),
         user: doris.user.clone().unwrap_or_else(|| "root".to_string()),
-        password: doris.password.clone().unwrap_or_default(),
+        password,
         database: doris.database.clone(),
         timeout_secs: 60,
+        tls: TlsConfig {
+            mode: tls_mode,
+            ca_cert_path,
+            ..TlsConfig::default()
+        },
+        auth_method,
+        ..DorisMysqlConfig::default()
     };
     let conn = DorisMysqlExecutor::connect(cfg).unwrap_or_else(|e| {
         eprintln!("doris connection error: {e}");
