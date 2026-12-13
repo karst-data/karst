@@ -37,6 +37,10 @@ jobs:
         run: |
           go mod tidy
           go vet ./...
+      - name: Run Go workflow tests & check integration build
+        run: |
+          go test -v ./...
+          go test -tags=integration -c -o /dev/null .
 
   static-musl:
     name: static musl Linux binary (x86_64)

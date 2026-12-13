@@ -1,0 +1,97 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    entrypoint: ["/bin/sh", "/usr/local/bin/entrypoint-tls.sh"]
+    environment:
+      POSTGRES_USER: ${KARST_PG_USER:-karst}
+      POSTGRES_PASSWORD: ${KARST_PG_PASSWORD:-karst}
+      POSTGRES_DB: ${KARST_PG_DB:-karst}
+      POSTGRES_INITDB_ARGS: "--auth-host=scram-sha-256 --auth-local=scram-sha-256"
+    volumes:
+      - ./integration/postgres/entrypoint-tls.sh:/usr/local/bin/entrypoint-tls.sh:ro
+      - ./integration/.certs:/certs
+    ports:
+      - "${KARST_PG_PORT:-5432}:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${KARST_PG_USER:-karst} -d ${KARST_PG_DB:-karst}"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+
+  doris-fe:
+    image: apache/doris:fe-${KARST_DORIS_VERSION:-4.0.0}
+    environment:
+      FE_SERVERS: fe1:doris-fe:9010
+      FE_ID: "1"
+    ports:
+      - "${KARST_DORIS_HTTP_PORT:-8030}:8030"
+      - "${KARST_DORIS_PORT:-9030}:9030"
+      - "9020:9020"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8030/api/bootstrap | grep -q success"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+
+  doris-be:
+    image: apache/doris:be-${KARST_DORIS_VERSION:-4.0.0}
+    depends_on:
+      doris-fe:
+        condition: service_healthy
+    environment:
+      FE_SERVERS: fe1:doris-fe:9010
+      BE_ADDR: doris-be:9050
+    ports:
+      - "8040:8040"
+      - "9050:9050"
+      - "9060:9060"
+      - "8060:8060"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8040/api/health | grep -qi online"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+
+  gravitino:
+    image: apache/gravitino:${KARST_GRAVITINO_VERSION:-0.8.0}
+    ports:
+      - "${KARST_GRAVITINO_PORT:-8090}:8090"
+      - "${KARST_ICEBERG_REST_PORT:-9001}:9001"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8090/api/version"]
+      interval: 10s
+      timeout: 5s
+      retries: 20
+
+  temporal:
+    image: temporalio/auto-setup:1.25
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DB: postgres12
+      DB_PORT: 5432
+      POSTGRES_USER: ${KARST_PG_USER:-karst}
+      POSTGRES_PWD: ${KARST_PG_PASSWORD:-karst}
+      POSTGRES_SEEDS: postgres
+    ports:
+      - "${TEMPORAL_PORT:-7233}:7233"
+
+  karst-temporal-worker:
+    build:
+      context: .
+      dockerfile: integration/Dockerfile.worker
+    depends_on:
+      temporal:
+        condition: service_started
+      doris-fe:
+        condition: service_healthy
+    environment:
+      TEMPORAL_ADDRESS: temporal:7233
+      KARST_TASK_QUEUE: ${KARST_TASK_QUEUE:-karst-env-apply}
+      KARST_DORIS_HOST: doris-fe
+      KARST_DORIS_PORT: 9030
+      KARST_DORIS_USER: ${KARST_DORIS_USER:-root}
+      KARST_DORIS_PASSWORD: ${KARST_DORIS_PASSWORD:-}
+      KARST_DORIS_TLS: ${KARST_DORIS_TLS:-disable}
+      KARST_DORIS_AUTH: ${KARST_DORIS_AUTH:-auto}
