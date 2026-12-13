@@ -18,6 +18,7 @@ pub use local::{
     ExecutionConfig, ExecutionReport, RollbackConfig, RollbackReport, StepExecutionLog, StepStatus,
 };
 pub use temporal::{
-    cancel_temporal_step, execute_temporal_step, extract_temporal_step_requests, is_retry_safe,
-    task_queue_for_step, TemporalStepRequest, TemporalStepResponse,
+    cancel_temporal_step, cancel_temporal_step_by_tag, execute_temporal_step,
+    extract_temporal_step_requests, format_connected_event, is_retry_safe, task_queue_for_step,
+    TemporalStepRequest, TemporalStepResponse,
 };

@@ -248,10 +248,10 @@ USAGE:\n  \
   karst test         <project_dir> [--test <name>] [--env <env>] [--var KEY=VAL] [--render-only | --doris-host <h> ...]\n  \
   karst audit        <project_dir> [--model <name>] [--env <env>] [--var KEY=VAL] [--state <db|postgres://...>] [--json] <--render-only | --dry-run | --doris-host <h> ...>\n  \
   karst export-steps <project_dir> [--env <env>] [--var KEY=VAL] [--state <db|postgres://...>] [--select <sel>] [--live-ddl-dir <dir>] [--start <ts>] [--end <ts>] [--restate] [--evict-hot-before <ts>] [--plugin <file.wasm>] [--workflow-id <id>] [--cutoff <ts>] [--task-queue <q>]\n  \
-  karst exec-step    --payload <json_file> [--project <dir>] [--env <env>] [--var KEY=VAL] [--state <db|postgres://...>] [--dry-run | --doris-host <h> ...]\n  \
+  karst exec-step    --payload <json_file> [--project <dir>] [--env <env>] [--var KEY=VAL] [--state <db|postgres://...>] [--emit-events] [--dry-run | --doris-host <h> ...]\n  \
   karst stream-load  <file> --database <db> --table <tbl> [--format <csv|json>] [--separator <sep>] [--columns <c1,c2>] [--label <lbl>] [--fe-host <h>] [--fe-port <8030>] [--tls-mode <m>] [--ca-cert <pem>] [--token <tok>] [--dry-run]\n  \
   karst gc           --state <db|postgres://...> [--keep-recent <n>] [--dry-run | --doris-host <h> ...]\n  \
-  karst cancel-step  --connection-id <id> [--dry-run | --doris-host <h> ...]\n  \
+  karst cancel-step  <--connection-id <id> | --query-tag <tag>> [--dry-run | --doris-host <h> ...]\n  \
   karst transpile    <file> --from <spark|hive|postgres|trino|snowflake|bigquery|clickhouse|duckdb|mysql|redshift|tsql|oracle|databricks|sqlite|starrocks|doris> [--explain] [--out <file>]\n  \
   karst plugin       <inspect|lint|eval-macro|init-sample> [options]\n  \
   karst lsp          (run JSON-RPC 2.0 Language Server over stdio)";

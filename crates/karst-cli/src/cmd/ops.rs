@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::{self, Write as _};
 use std::path::Path;
 use std::process;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -18,8 +19,9 @@ use karst_core::{
     ProtoCatalogSyncOptions,
 };
 use karst_exec::{
-    cancel_temporal_step, execute_temporal_step, extract_temporal_step_requests,
-    populate_state_plan_options, TemporalStepRequest,
+    cancel_temporal_step, cancel_temporal_step_by_tag, execute_temporal_step,
+    extract_temporal_step_requests, format_connected_event, populate_state_plan_options,
+    query_attribution_comment, TemporalStepRequest,
 };
 use karst_semantics::{CatalogSnapshot, StorageKind};
 use karst_state::open_state_store;
@@ -1026,6 +1028,7 @@ pub(crate) fn cmd_exec_step(flags: &[String]) {
     let mut env_override: Option<String> = None;
     let mut vars: BTreeMap<String, String> = BTreeMap::new();
     let mut dry_run = false;
+    let mut emit_events = false;
     let mut doris = DorisCliOpts::default();
 
     let mut i = 0;
@@ -1085,6 +1088,10 @@ pub(crate) fn cmd_exec_step(flags: &[String]) {
                 dry_run = true;
                 i += 1;
             }
+            "--emit-events" => {
+                emit_events = true;
+                i += 1;
+            }
             other => {
                 eprintln!("error: unknown flag `{other}`");
                 process::exit(2);
@@ -1133,6 +1140,19 @@ pub(crate) fn cmd_exec_step(flags: &[String]) {
         .map_or(0, |d| d.as_secs() as i64);
 
     let mut exec = open_executor(dry_run, &doris);
+    if emit_events {
+        let query_tag = query_attribution_comment(
+            &req.plan_id,
+            &req.model,
+            &req.step_id,
+            Some(&req.workflow_id),
+        );
+        eprintln!(
+            "KARST_EVENT {}",
+            format_connected_event(&req.step_id, exec.connection_id(), &query_tag)
+        );
+        let _ = io::stderr().flush();
+    }
     let resp = execute_temporal_step(
         &req,
         exec.as_mut(),
@@ -1520,7 +1540,9 @@ pub(crate) fn cmd_gc(flags: &[String]) {
         model: String::new(),
         doris_profile: None,
         compute_group: None,
+        concurrency_group: None,
         task_queue: "karst-env-apply".to_string(),
+        depends_on: Vec::new(),
         write_semantics: "ddl".to_string(),
         retry_safe: true,
         sql: String::new(),
@@ -1543,6 +1565,7 @@ pub(crate) fn cmd_gc(flags: &[String]) {
 
 pub(crate) fn cmd_cancel_step(flags: &[String]) {
     let mut connection_id: Option<u32> = None;
+    let mut query_tag: Option<String> = None;
     let mut dry_run = false;
     let mut doris = DorisCliOpts::default();
 
@@ -1563,6 +1586,15 @@ pub(crate) fn cmd_cancel_step(flags: &[String]) {
                     process::exit(2);
                 }
             }
+            "--query-tag" => {
+                if let Some(v) = flags.get(i + 1) {
+                    query_tag = Some(v.clone());
+                    i += 2;
+                } else {
+                    eprintln!("error: `--query-tag` requires a value");
+                    process::exit(2);
+                }
+            }
             "--dry-run" => {
                 dry_run = true;
                 i += 1;
@@ -1574,22 +1606,36 @@ pub(crate) fn cmd_cancel_step(flags: &[String]) {
         }
     }
 
-    let Some(conn_id) = connection_id else {
-        eprintln!("error: `cancel-step` requires `--connection-id <id>`");
+    if connection_id.is_none() && query_tag.is_none() {
+        eprintln!("error: `cancel-step` requires `--connection-id <id>` or `--query-tag <tag>`");
         process::exit(2);
-    };
+    }
     if !dry_run && doris.host.is_none() {
         eprintln!("error: `cancel-step` requires either `--dry-run` or `--doris-host <host>`");
         process::exit(2);
     }
 
     let mut exec = open_executor(dry_run, &doris);
-    if let Err(e) = cancel_temporal_step(exec.as_mut(), conn_id) {
-        eprintln!("cancel-step error: {e}");
-        process::exit(1);
+    let mode_label = if dry_run { "dry-run" } else { "live" };
+    if let Some(conn_id) = connection_id {
+        if let Err(e) = cancel_temporal_step(exec.as_mut(), conn_id) {
+            eprintln!("cancel-step error: {e}");
+            process::exit(1);
+        }
+        println!("Cancelled query connection {conn_id} ({mode_label})");
+    } else if let Some(tag) = query_tag {
+        match cancel_temporal_step_by_tag(exec.as_mut(), &tag) {
+            Ok(ids) => {
+                println!(
+                    "Cancelled {} matching query connection(s) for tag `{tag}` ({mode_label}): {:?}",
+                    ids.len(),
+                    ids
+                );
+            }
+            Err(e) => {
+                eprintln!("cancel-step error: {e}");
+                process::exit(1);
+            }
+        }
     }
-    println!(
-        "Cancelled query connection {conn_id} ({})",
-        if dry_run { "dry-run" } else { "live" }
-    );
 }

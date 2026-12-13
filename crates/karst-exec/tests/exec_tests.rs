@@ -286,7 +286,9 @@ fn temporal_gc_sweep_drops_expired_unreferenced_snapshots() {
         model: String::new(),
         doris_profile: None,
         compute_group: None,
+        concurrency_group: None,
         task_queue: "karst-env-apply".to_string(),
+        depends_on: Vec::new(),
         write_semantics: "ddl".to_string(),
         retry_safe: true,
         sql: String::new(),
@@ -1173,4 +1175,61 @@ fn templated_unit_tests_and_live_ddl_dir_interpolate_project_vars() {
             && drift_warnings[0].contains("updated_at"),
         "got {drift_warnings:?}"
     );
+}
+
+#[test]
+fn temporal_step_requests_preserve_depends_on_and_cancel_by_tag_kills_matching_queries() {
+    use karst_exec::{cancel_temporal_step_by_tag, format_connected_event};
+
+    let project = load_project(&lakehouse_root()).expect("lakehouse project loads");
+    let ctx = MacroContext::default_for_env("prod", "");
+    let plan = build_dry_run_plan(&project, "prod", &ctx).expect("plan succeeds");
+    let requests = extract_temporal_step_requests(
+        &project,
+        &plan,
+        "env-apply-prod",
+        0,
+        "2026-10-31 00:00:00",
+        "karst-env-apply",
+        None,
+    );
+
+    let promote = requests
+        .iter()
+        .find(|r| r.step_kind == "PromoteEnvironment")
+        .expect("promote step");
+    assert!(!promote.depends_on.is_empty());
+    let round_trip = TemporalStepRequest::from_json(&promote.to_json()).unwrap();
+    assert_eq!(round_trip.depends_on, promote.depends_on);
+
+    let evt = format_connected_event("s1", Some(4242), "/* karst: wf=w1 step=s1 */");
+    assert!(evt.contains("\"event\":\"connected\""));
+    assert!(evt.contains("\"connection_id\":4242"));
+
+    let mut mock = MockSqlExecutor::new();
+    mock.push_response(QueryResult {
+        columns: vec!["Id".to_string(), "User".to_string(), "Info".to_string()],
+        rows: vec![
+            vec![
+                Some("101".to_string()),
+                Some("karst".to_string()),
+                Some("/* karst: wf=w1 step=s1 */ INSERT INTO t SELECT * FROM src".to_string()),
+            ],
+            vec![
+                Some("102".to_string()),
+                Some("karst".to_string()),
+                Some("/* karst: wf=w1 step=s1 */ SHOW FULL PROCESSLIST".to_string()),
+            ],
+            vec![
+                Some("103".to_string()),
+                Some("other".to_string()),
+                Some("SELECT 1".to_string()),
+            ],
+        ],
+        ..QueryResult::default()
+    });
+
+    let killed = cancel_temporal_step_by_tag(&mut mock, "wf=w1 step=s1").unwrap();
+    assert_eq!(killed, vec![101]);
+    assert_eq!(mock.killed_ids(), vec![101]);
 }

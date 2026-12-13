@@ -4630,3 +4630,76 @@ fn cli_validates_tls_auth_flags_and_stream_load_https_dry_run() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cli_export_steps_emits_depends_on_exec_step_emits_events_and_cancel_by_tag_works() {
+    let dir = std::env::temp_dir().join(format!("karst_cli_6b_test_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    let exported = run_karst(&[
+        "export-steps",
+        lakehouse_dir().to_str().unwrap(),
+        "--env",
+        "dev",
+        "--workflow-id",
+        "wf-6b-test",
+    ]);
+    assert!(exported.status.success(), "{}", stderr_str(&exported));
+    let exported_json = stdout_str(&exported);
+    assert!(exported_json.contains("\"depends_on\""), "{exported_json}");
+    assert!(
+        exported_json.contains("\"concurrency_group\""),
+        "{exported_json}"
+    );
+
+    let step_path = dir.join("step.json");
+    fs::write(
+        &step_path,
+        r#"{
+          "plan_id": "plan_6b",
+          "workflow_id": "wf-6b-test",
+          "env_name": "dev",
+          "expected_env_epoch": 0,
+          "step_id": "step_a",
+          "step_kind": "RunFullRefresh",
+          "model": "silver.orders",
+          "task_queue": "karst-env-apply",
+          "depends_on": [],
+          "write_semantics": "full_replace",
+          "retry_safe": true,
+          "sql": "SELECT 1;"
+        }"#,
+    )
+    .unwrap();
+
+    let exec_out = run_karst(&[
+        "exec-step",
+        "--payload",
+        step_path.to_str().unwrap(),
+        "--emit-events",
+        "--dry-run",
+    ]);
+    assert!(exec_out.status.success(), "{}", stderr_str(&exec_out));
+    assert!(
+        stderr_str(&exec_out).contains("KARST_EVENT {\"connection_id\":"),
+        "stderr={}",
+        stderr_str(&exec_out)
+    );
+    assert!(
+        stderr_str(&exec_out).contains("\"event\":\"connected\""),
+        "stderr={}",
+        stderr_str(&exec_out)
+    );
+
+    let cancel_out = run_karst(&[
+        "cancel-step",
+        "--query-tag",
+        "karst: wf=wf-6b-test step=step_a",
+        "--dry-run",
+    ]);
+    assert!(cancel_out.status.success(), "{}", stderr_str(&cancel_out));
+    assert!(stdout_str(&cancel_out).contains("Cancelled 0 matching query connection(s)"));
+
+    let _ = fs::remove_dir_all(&dir);
+}

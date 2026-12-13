@@ -2191,3 +2191,40 @@ password = "oops"
     let err = parse_karst_toml(bad).unwrap_err();
     assert!(err.contains("secrets are forbidden"), "{err}");
 }
+
+#[test]
+fn execution_plan_layers_groups_independent_models_and_enforces_dag_order() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/lakehouse");
+    let loaded = load_project(&root).expect("lakehouse project loads");
+    let ctx = MacroContext::default_for_env("dev", "");
+    let plan = build_dry_run_plan(&loaded, "dev", &ctx).expect("plan succeeds");
+    let layers = plan.execution_layers().expect("acyclic layers");
+
+    assert!(layers.len() >= 3);
+    // Wave 0 must contain steps with zero dependencies (e.g. root table creation)
+    assert!(layers[0].iter().all(|s| s.depends_on().is_empty()));
+    // Final wave must contain PromoteEnvironment (after all audits/executions)
+    let last_wave = layers.last().unwrap();
+    assert!(last_wave
+        .iter()
+        .any(|s| matches!(s, PlanStep::PromoteEnvironment { .. })));
+
+    // Every step's dependencies must strictly appear in an earlier wave
+    let mut wave_by_id = std::collections::BTreeMap::new();
+    for (wave_idx, wave) in layers.iter().enumerate() {
+        for step in wave {
+            wave_by_id.insert(step.step_id(), wave_idx);
+        }
+    }
+    for (wave_idx, wave) in layers.iter().enumerate() {
+        for step in wave {
+            for dep in step.depends_on() {
+                assert!(
+                    wave_by_id[dep.as_str()] < wave_idx,
+                    "dep {dep} must precede {} in wave {wave_idx}",
+                    step.step_id()
+                );
+            }
+        }
+    }
+}

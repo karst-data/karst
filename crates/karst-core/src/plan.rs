@@ -206,6 +206,22 @@ impl PlanStep {
             Self::RunIntervalBatch(s) => &s.step_id,
         }
     }
+
+    #[must_use]
+    pub fn depends_on(&self) -> &[String] {
+        match self {
+            Self::CreatePhysicalTable { depends_on, .. }
+            | Self::AlterPhysicalTable { depends_on, .. }
+            | Self::OffloadHotToCold { depends_on, .. }
+            | Self::RefreshMaterializedView { depends_on, .. }
+            | Self::RunAudit { depends_on, .. }
+            | Self::LoadSeed { depends_on, .. }
+            | Self::PromoteEnvironment { depends_on, .. }
+            | Self::EvictHotPartitions { depends_on, .. } => depends_on,
+            Self::RunFullRefresh(s) => &s.depends_on,
+            Self::RunIntervalBatch(s) => &s.depends_on,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -218,6 +234,65 @@ pub struct ExecutionPlan {
 }
 
 impl ExecutionPlan {
+    /// Group `self.steps` into deterministic topological execution waves where every step in
+    /// wave `k` has all its `depends_on` predecessors satisfied in waves `< k`.
+    pub fn execution_layers(&self) -> Result<Vec<Vec<&PlanStep>>, String> {
+        let mut idx_by_id: BTreeMap<&str, usize> = BTreeMap::new();
+        for (idx, step) in self.steps.iter().enumerate() {
+            let sid = step.step_id();
+            if idx_by_id.insert(sid, idx).is_some() {
+                return Err(format!("duplicate step_id `{sid}` in execution plan"));
+            }
+        }
+
+        let n = self.steps.len();
+        let mut in_degree = vec![0usize; n];
+        let mut dependents: Vec<Vec<usize>> = vec![Vec::new(); n];
+        for (idx, step) in self.steps.iter().enumerate() {
+            let mut seen_deps: BTreeSet<&str> = BTreeSet::new();
+            for dep in step.depends_on() {
+                if !seen_deps.insert(dep.as_str()) {
+                    continue;
+                }
+                let &dep_idx = idx_by_id.get(dep.as_str()).ok_or_else(|| {
+                    format!(
+                        "step `{}` references unknown dependency `{dep}`",
+                        step.step_id()
+                    )
+                })?;
+                in_degree[idx] += 1;
+                dependents[dep_idx].push(idx);
+            }
+        }
+
+        let mut layers: Vec<Vec<&PlanStep>> = Vec::new();
+        let mut remaining = n;
+        let mut ready: Vec<usize> = (0..n).filter(|&i| in_degree[i] == 0).collect();
+
+        while !ready.is_empty() {
+            let mut wave = Vec::with_capacity(ready.len());
+            let mut next_ready = Vec::new();
+            for idx in ready {
+                wave.push(&self.steps[idx]);
+                remaining -= 1;
+                for &child in &dependents[idx] {
+                    in_degree[child] -= 1;
+                    if in_degree[child] == 0 {
+                        next_ready.push(child);
+                    }
+                }
+            }
+            next_ready.sort_unstable();
+            layers.push(wave);
+            ready = next_ready;
+        }
+
+        if remaining > 0 {
+            return Err("cycle detected in execution plan step dependencies".to_string());
+        }
+        Ok(layers)
+    }
+
     #[must_use]
     pub fn render_summary(&self) -> String {
         let mut out = String::new();
