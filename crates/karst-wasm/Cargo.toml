@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+wasmi = "0.40"
 karst-syntax = { path = "../karst-syntax" }
 karst-core = { path = "../karst-core" }
 karst-catalog-gravitino = { path = "../karst-catalog-gravitino" }

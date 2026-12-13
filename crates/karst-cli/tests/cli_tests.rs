@@ -4856,3 +4856,54 @@ WHERE ds >= @start_ts AND ds < @end_ts;
         Some("2026-10-05 00:00:00")
     );
 }
+
+#[test]
+fn cli_wasm_plugin_populates_project_cache_dir() {
+    let tmp = TempDir::new("karst_cli_6e_cache");
+    let proj_dir = tmp.path().join("proj");
+    fs::create_dir_all(proj_dir.join("models")).unwrap();
+    fs::write(
+        proj_dir.join("karst.toml"),
+        "[project]\nname = \"wasm_cache_proj\"\ndefault_env = \"dev\"\n\n[defaults]\nmetalake = \"ml\"\ncatalog = \"lakehouse\"\n",
+    )
+    .unwrap();
+    fs::write(
+        proj_dir.join("models/m1.sql"),
+        "MODEL (name lakehouse.gold.m1, kind FULL);\nSELECT 1 AS id;\n",
+    )
+    .unwrap();
+
+    let wasm_path = tmp.path().join("sample.wasm");
+    let init_out = run_karst(&[
+        "plugin",
+        "init-sample",
+        "--out",
+        wasm_path.to_str().unwrap(),
+    ]);
+    assert!(init_out.status.success(), "{}", stderr_str(&init_out));
+
+    let wasm_bytes = fs::read(&wasm_path).unwrap();
+    let expected_sha = karst_core::sha256_hex(&wasm_bytes);
+
+    let plan_out = run_karst(&[
+        "plan",
+        proj_dir.to_str().unwrap(),
+        "--env",
+        "dev",
+        "--plugin",
+        wasm_path.to_str().unwrap(),
+        "--json",
+    ]);
+    assert!(plan_out.status.success(), "{}", stderr_str(&plan_out));
+
+    let cached = proj_dir
+        .join(".karst-cache")
+        .join("wasm")
+        .join(format!("{expected_sha}.wasm"));
+    assert!(
+        cached.exists(),
+        "expected cached wasm artifact at {}",
+        cached.display()
+    );
+    assert_eq!(fs::read(&cached).unwrap(), wasm_bytes);
+}

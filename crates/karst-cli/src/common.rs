@@ -16,7 +16,7 @@ use karst_exec::{populate_online_alters_from_ddl_dir, EnvStrategyKind};
 use karst_semantics::{parse_data_type, ColumnMeta, DataType, StorageTarget};
 use karst_syntax::ast::{Expr, StorageSpec};
 use karst_syntax::{Diagnostic, Severity};
-use karst_wasm::{WasmPlugin, WasmPluginSet};
+use karst_wasm::{WasmPlugin, WasmPluginCache, WasmPluginSet};
 
 #[derive(Default)]
 pub(crate) struct DorisCliOpts {
@@ -280,12 +280,26 @@ pub(crate) fn load_plugin_set(
     if plugin_paths.is_empty() {
         return None;
     }
+    let cache = WasmPluginCache::for_project_root(&project.root);
     let mut plugins = Vec::with_capacity(plugin_paths.len());
     for path in plugin_paths {
-        let plugin = WasmPlugin::from_file(Path::new(path)).unwrap_or_else(|e| {
-            eprintln!("plugin error ({path}): {e}");
-            process::exit(1);
-        });
+        let p = Path::new(path);
+        let plugin = match cache.load_or_cache_file(p) {
+            Ok((loaded, _, _)) => loaded,
+            Err(cache_err) => {
+                // Fall back to direct read if the project directory is read-only (while still
+                // surfacing invalid binary / ABI errors directly).
+                if p.exists() && cache_err.to_string().contains("cache directory") {
+                    WasmPlugin::from_file(p).unwrap_or_else(|e| {
+                        eprintln!("plugin error ({path}): {e}");
+                        process::exit(1);
+                    })
+                } else {
+                    eprintln!("plugin error ({path}): {cache_err}");
+                    process::exit(1);
+                }
+            }
+        };
         plugins.push(plugin);
     }
     let set = WasmPluginSet::new(plugins);

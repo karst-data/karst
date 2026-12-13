@@ -38,6 +38,7 @@
             rustfmt
             clippy
             rust-analyzer
+            lld
             lefthook
             pkg-config
             openssl

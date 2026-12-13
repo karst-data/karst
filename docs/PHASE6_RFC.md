@@ -1,7 +1,7 @@
 # Karst Phase 6 RFC — Production Readiness
 
-**Status:** Proposed / Milestone 6A In Progress  
-**Target Branch:** `feat/phase6a-wire-tls-auth`  
+**Status:** Implemented (Milestones 6A–6E)  
+**Branches:** `feat/phase6a-wire-tls-auth` .. `feat/phase6e-wasmi-and-plugins`  
 **Target Engines:** Apache Doris 4.x+ (Nereids) & Apache Iceberg (via Apache Gravitino)  
 **Orchestration:** Temporal + local `LocalExecutor`
 
