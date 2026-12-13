@@ -58,6 +58,7 @@ jobs:
         env:
           KARST_SQLITE_STATIC: "1"
           RUSTFLAGS: "-C target-feature=+crt-static"
+          CC_x86_64_unknown_linux_musl: musl-gcc
         run: |
           set -euo pipefail
           curl -fsSL https://www.sqlite.org/2026/sqlite-amalgamation-3540100.zip -o sqlite-amalgamation.zip
