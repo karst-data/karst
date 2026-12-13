@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use karst_net::TlsConfig;
 use karst_semantics::{CanonicalTableRef, CatalogSnapshot, ColumnMeta, StorageKind, TableMeta};
 
 use crate::http::{HttpAuth, HttpClient};
@@ -113,16 +114,19 @@ impl GravitinoClient {
         let trimmed = raw.trim_end_matches('/').to_string();
         Self {
             base_url: trimmed,
-            http: HttpClient {
-                timeout_secs: 30,
-                auth,
-            },
+            http: HttpClient::new(auth),
         }
     }
 
     #[must_use]
     pub fn with_timeout(mut self, timeout_secs: u64) -> Self {
         self.http.timeout_secs = timeout_secs;
+        self
+    }
+
+    #[must_use]
+    pub fn with_tls(mut self, tls: TlsConfig) -> Self {
+        self.http.tls = tls;
         self
     }
 
@@ -365,76 +369,72 @@ impl GravitinoClient {
         namespace: &str,
         table: &str,
     ) -> Result<IcebergTableSnapshot, String> {
-        let base = iceberg_base_url.trim_end_matches('/');
-        let pfx = prefix.trim_matches('/');
-        let url = if pfx.is_empty() {
-            format!("{base}/v1/namespaces/{namespace}/tables/{table}")
-        } else {
-            format!("{base}/v1/{pfx}/namespaces/{namespace}/tables/{table}")
-        };
+        let url = iceberg_table_url(iceberg_base_url, prefix, namespace, table);
         let json = self.get_json(&url)?;
-        let metadata_location = json
-            .get("metadata-location")
-            .and_then(JsonValue::as_str)
-            .map(str::to_string);
-        let meta = json.get("metadata").unwrap_or(&json);
-        let current_snapshot_id = meta.get("current-snapshot-id").and_then(JsonValue::as_i64);
-        let format_version = meta.get("format-version").and_then(JsonValue::as_i64);
+        Ok(parse_iceberg_table_snapshot(&json))
+    }
 
-        let mut refs = BTreeMap::new();
-        if let Some(refs_obj) = meta.get("refs").and_then(JsonValue::as_object) {
-            for (ref_name, ref_val) in refs_obj {
-                if let Some(snap_id) = ref_val.get("snapshot-id").and_then(JsonValue::as_i64) {
-                    let ref_type = ref_val
-                        .get("type")
-                        .and_then(JsonValue::as_str)
-                        .unwrap_or("branch")
-                        .to_string();
-                    refs.insert(
-                        ref_name.clone(),
-                        IcebergRef {
-                            snapshot_id: snap_id,
-                            ref_type,
-                        },
-                    );
-                }
-            }
+    /// Atomically fast-forward an Iceberg branch (e.g. `main`) to `source_branch`
+    /// via Iceberg REST catalog table commit (`assert-ref-snapshot-id` + `set-snapshot-ref`),
+    /// optionally recording a rollback tag on the promoted snapshot.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fast_forward_iceberg_branch(
+        &self,
+        iceberg_base_url: &str,
+        prefix: &str,
+        namespace: &str,
+        table: &str,
+        target_branch: &str,
+        source_branch: &str,
+        rollback_tag: Option<&str>,
+    ) -> Result<IcebergTableSnapshot, String> {
+        let current = self.get_iceberg_table(iceberg_base_url, prefix, namespace, table)?;
+        let source_snap_id = current
+            .refs
+            .get(source_branch)
+            .map(|r| r.snapshot_id)
+            .ok_or_else(|| {
+                format!(
+                    "Iceberg source branch `{source_branch}` not found on `{namespace}.{table}`"
+                )
+            })?;
+
+        let mut requirements = Vec::new();
+        if let Some(target_ref) = current.refs.get(target_branch) {
+            let mut req = BTreeMap::new();
+            req.insert(
+                "type".to_string(),
+                JsonValue::String("assert-ref-snapshot-id".to_string()),
+            );
+            req.insert(
+                "ref".to_string(),
+                JsonValue::String(target_branch.to_string()),
+            );
+            req.insert(
+                "snapshot-id".to_string(),
+                JsonValue::Int(target_ref.snapshot_id),
+            );
+            requirements.push(JsonValue::Object(req));
         }
 
-        let mut field_ids = BTreeMap::new();
-        let current_schema_id = meta.get("current-schema-id").and_then(JsonValue::as_i64);
-        if let Some(schemas) = meta.get("schemas").and_then(JsonValue::as_array) {
-            let active_schema = schemas
-                .iter()
-                .find(|s| {
-                    current_schema_id.is_none()
-                        || s.get("schema-id").and_then(JsonValue::as_i64) == current_schema_id
-                })
-                .or_else(|| schemas.first());
-            if let Some(fields) = active_schema
-                .and_then(|s| s.get("fields"))
-                .and_then(JsonValue::as_array)
-            {
-                for f in fields {
-                    if let (Some(name), Some(id)) = (
-                        f.get("name").and_then(JsonValue::as_str),
-                        f.get("id").and_then(JsonValue::as_i64),
-                    ) {
-                        if let Ok(id_i32) = i32::try_from(id) {
-                            field_ids.insert(name.to_string(), id_i32);
-                        }
-                    }
-                }
-            }
+        let mut updates = Vec::new();
+        updates.push(set_snapshot_ref_update(
+            target_branch,
+            "branch",
+            source_snap_id,
+        ));
+        if let Some(tag) = rollback_tag {
+            updates.push(set_snapshot_ref_update(tag, "tag", source_snap_id));
         }
 
-        Ok(IcebergTableSnapshot {
-            current_snapshot_id,
-            metadata_location,
-            format_version,
-            refs,
-            field_ids,
-        })
+        let mut root = BTreeMap::new();
+        root.insert("requirements".to_string(), JsonValue::Array(requirements));
+        root.insert("updates".to_string(), JsonValue::Array(updates));
+        let payload = JsonValue::Object(root).to_json_string();
+
+        let url = iceberg_table_url(iceberg_base_url, prefix, namespace, table);
+        let json = self.post_json(&url, &payload)?;
+        Ok(parse_iceberg_table_snapshot(&json))
     }
 
     /// Snapshot all tables in `metalake.catalog.schema` into a frozen `CatalogSnapshot`.
@@ -563,6 +563,112 @@ impl GravitinoClient {
         let body_str = std::str::from_utf8(&resp.body)
             .map_err(|_| format!("GET `{url}` returned non-UTF-8 JSON response"))?;
         parse_json(body_str)
+    }
+
+    fn post_json(&self, url: &str, payload: &str) -> Result<JsonValue, String> {
+        let resp = self
+            .http
+            .request("POST", url, &[], Some(payload.as_bytes()))?;
+        if resp.status >= 400 {
+            return Err(format!(
+                "POST `{url}` returned HTTP {}: {}",
+                resp.status,
+                String::from_utf8_lossy(&resp.body)
+            ));
+        }
+        let body_str = std::str::from_utf8(&resp.body)
+            .map_err(|_| format!("POST `{url}` returned non-UTF-8 JSON response"))?;
+        parse_json(body_str)
+    }
+}
+
+fn iceberg_table_url(iceberg_base_url: &str, prefix: &str, namespace: &str, table: &str) -> String {
+    let base = iceberg_base_url.trim_end_matches('/');
+    let pfx = prefix.trim_matches('/');
+    if pfx.is_empty() {
+        format!("{base}/v1/namespaces/{namespace}/tables/{table}")
+    } else {
+        format!("{base}/v1/{pfx}/namespaces/{namespace}/tables/{table}")
+    }
+}
+
+fn set_snapshot_ref_update(ref_name: &str, ref_type: &str, snapshot_id: i64) -> JsonValue {
+    let mut upd = BTreeMap::new();
+    upd.insert(
+        "action".to_string(),
+        JsonValue::String("set-snapshot-ref".to_string()),
+    );
+    upd.insert(
+        "ref-name".to_string(),
+        JsonValue::String(ref_name.to_string()),
+    );
+    upd.insert("type".to_string(), JsonValue::String(ref_type.to_string()));
+    upd.insert("snapshot-id".to_string(), JsonValue::Int(snapshot_id));
+    JsonValue::Object(upd)
+}
+
+fn parse_iceberg_table_snapshot(json: &JsonValue) -> IcebergTableSnapshot {
+    let metadata_location = json
+        .get("metadata-location")
+        .and_then(JsonValue::as_str)
+        .map(str::to_string);
+    let meta = json.get("metadata").unwrap_or(json);
+    let current_snapshot_id = meta.get("current-snapshot-id").and_then(JsonValue::as_i64);
+    let format_version = meta.get("format-version").and_then(JsonValue::as_i64);
+
+    let mut refs = BTreeMap::new();
+    if let Some(refs_obj) = meta.get("refs").and_then(JsonValue::as_object) {
+        for (ref_name, ref_val) in refs_obj {
+            if let Some(snap_id) = ref_val.get("snapshot-id").and_then(JsonValue::as_i64) {
+                let ref_type = ref_val
+                    .get("type")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("branch")
+                    .to_string();
+                refs.insert(
+                    ref_name.clone(),
+                    IcebergRef {
+                        snapshot_id: snap_id,
+                        ref_type,
+                    },
+                );
+            }
+        }
+    }
+
+    let mut field_ids = BTreeMap::new();
+    let current_schema_id = meta.get("current-schema-id").and_then(JsonValue::as_i64);
+    if let Some(schemas) = meta.get("schemas").and_then(JsonValue::as_array) {
+        let active_schema = schemas
+            .iter()
+            .find(|s| {
+                current_schema_id.is_none()
+                    || s.get("schema-id").and_then(JsonValue::as_i64) == current_schema_id
+            })
+            .or_else(|| schemas.first());
+        if let Some(fields) = active_schema
+            .and_then(|s| s.get("fields"))
+            .and_then(JsonValue::as_array)
+        {
+            for f in fields {
+                if let (Some(name), Some(id)) = (
+                    f.get("name").and_then(JsonValue::as_str),
+                    f.get("id").and_then(JsonValue::as_i64),
+                ) {
+                    if let Ok(id_i32) = i32::try_from(id) {
+                        field_ids.insert(name.to_string(), id_i32);
+                    }
+                }
+            }
+        }
+    }
+
+    IcebergTableSnapshot {
+        current_snapshot_id,
+        metadata_location,
+        format_version,
+        refs,
+        field_ids,
     }
 }
 

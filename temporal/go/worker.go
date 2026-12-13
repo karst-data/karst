@@ -39,6 +39,9 @@ func RunWorker() error {
 	w := worker.New(c, taskQueue, worker.Options{})
 	w.RegisterWorkflow(EnvApplyWorkflow)
 	w.RegisterWorkflow(EnvGcWorkflow)
+	w.RegisterWorkflow(PlanAndApplyWorkflow)
+	w.RegisterWorkflow(MultiTenantApplyWorkflow)
+	w.RegisterActivity(ExportStepsActivity)
 	w.RegisterActivity(ExecStepActivity)
 	w.RegisterActivity(CancelStepActivity)
 

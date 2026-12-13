@@ -136,6 +136,30 @@ pub trait StateStore {
         keep_recent_plans: usize,
         now_ts: i64,
     ) -> Result<Vec<SnapshotRecord>, StateError>;
+    fn set_snapshot_change_meta(
+        &self,
+        snapshot_id: &str,
+        change_category: &str,
+        parent_snapshot_id: Option<&str>,
+    ) -> Result<(), StateError>;
+    fn get_snapshot_change_meta(
+        &self,
+        snapshot_id: &str,
+    ) -> Result<(Option<String>, Option<String>), StateError>;
+    fn carry_forward_intervals(
+        &self,
+        from_snapshot_id: &str,
+        to_snapshot_id: &str,
+        tier: &str,
+        plan_id: &str,
+        filled_at: i64,
+    ) -> Result<usize, StateError>;
+    fn set_snapshot_storage_header(
+        &self,
+        snapshot_id: &str,
+        storage_header_sql: &str,
+    ) -> Result<(), StateError>;
+    fn get_snapshot_storage_header(&self, snapshot_id: &str) -> Result<Option<String>, StateError>;
 }
 
 pub struct SqliteStateStore {
@@ -150,6 +174,7 @@ impl SqliteStateStore {
         let conn = SqliteConn::open(path_str)?;
         conn.exec_batch("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;")?;
         conn.exec_batch(SCHEMA_SQL)?;
+        ensure_sqlite_v2_columns(&conn)?;
         Ok(Self { conn })
     }
 
@@ -157,7 +182,19 @@ impl SqliteStateStore {
         let conn = SqliteConn::open_in_memory()?;
         conn.exec_batch("PRAGMA foreign_keys = ON;")?;
         conn.exec_batch(SCHEMA_SQL)?;
+        ensure_sqlite_v2_columns(&conn)?;
         Ok(Self { conn })
+    }
+
+    pub fn schema_version(&self) -> Result<i64, StateError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT COALESCE(MAX(version), 0) FROM karst_schema_migrations")?;
+        if stmt.step()? == StepStatus::Row {
+            Ok(stmt.col_i64(0))
+        } else {
+            Ok(0)
+        }
     }
 
     fn load_intervals_on(
@@ -653,4 +690,104 @@ impl StateStore for SqliteStateStore {
 
         Ok(candidates)
     }
+
+    fn set_snapshot_change_meta(
+        &self,
+        snapshot_id: &str,
+        change_category: &str,
+        parent_snapshot_id: Option<&str>,
+    ) -> Result<(), StateError> {
+        let mut stmt = self.conn.prepare(
+            "UPDATE snapshots SET change_category = ?1, parent_snapshot_id = ?2 WHERE snapshot_id = ?3",
+        )?;
+        stmt.bind_text(1, change_category)?;
+        stmt.bind_opt_text(2, parent_snapshot_id)?;
+        stmt.bind_text(3, snapshot_id)?;
+        stmt.step()?;
+        Ok(())
+    }
+
+    fn get_snapshot_change_meta(
+        &self,
+        snapshot_id: &str,
+    ) -> Result<(Option<String>, Option<String>), StateError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT change_category, parent_snapshot_id FROM snapshots WHERE snapshot_id = ?1",
+        )?;
+        stmt.bind_text(1, snapshot_id)?;
+        if stmt.step()? == StepStatus::Row {
+            Ok((stmt.col_opt_text(0), stmt.col_opt_text(1)))
+        } else {
+            Ok((None, None))
+        }
+    }
+
+    fn carry_forward_intervals(
+        &self,
+        from_snapshot_id: &str,
+        to_snapshot_id: &str,
+        tier: &str,
+        plan_id: &str,
+        filled_at: i64,
+    ) -> Result<usize, StateError> {
+        let prev = Self::load_intervals_on(&self.conn, from_snapshot_id, tier)?;
+        let count = prev.ranges().len();
+        if count > 0 {
+            self.record_intervals(to_snapshot_id, tier, prev.ranges(), plan_id, filled_at)?;
+        }
+        Ok(count)
+    }
+
+    fn set_snapshot_storage_header(
+        &self,
+        snapshot_id: &str,
+        storage_header_sql: &str,
+    ) -> Result<(), StateError> {
+        let mut stmt = self
+            .conn
+            .prepare("UPDATE snapshots SET storage_header_sql = ?1 WHERE snapshot_id = ?2")?;
+        stmt.bind_text(1, storage_header_sql)?;
+        stmt.bind_text(2, snapshot_id)?;
+        stmt.step()?;
+        Ok(())
+    }
+
+    fn get_snapshot_storage_header(&self, snapshot_id: &str) -> Result<Option<String>, StateError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT storage_header_sql FROM snapshots WHERE snapshot_id = ?1")?;
+        stmt.bind_text(1, snapshot_id)?;
+        if stmt.step()? == StepStatus::Row {
+            Ok(stmt.col_opt_text(0))
+        } else {
+            Ok(None)
+        }
+    }
+}
+
+fn ensure_sqlite_v2_columns(conn: &SqliteConn) -> Result<(), StateError> {
+    let has_col = |table: &str, col: &str| -> Result<bool, StateError> {
+        let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+        while stmt.step()? == StepStatus::Row {
+            if stmt.col_text(1).eq_ignore_ascii_case(col) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    };
+    if !has_col("snapshots", "change_category")? {
+        conn.exec_batch("ALTER TABLE snapshots ADD COLUMN change_category TEXT;")?;
+    }
+    if !has_col("snapshots", "parent_snapshot_id")? {
+        conn.exec_batch("ALTER TABLE snapshots ADD COLUMN parent_snapshot_id TEXT;")?;
+    }
+    if !has_col("snapshots", "storage_header_sql")? {
+        conn.exec_batch("ALTER TABLE snapshots ADD COLUMN storage_header_sql TEXT;")?;
+    }
+    if !has_col("environment_bindings", "physical_table_override")? {
+        conn.exec_batch(
+            "ALTER TABLE environment_bindings ADD COLUMN physical_table_override TEXT;",
+        )?;
+    }
+    Ok(())
 }

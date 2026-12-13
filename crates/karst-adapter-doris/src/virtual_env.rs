@@ -15,6 +15,7 @@ pub struct VirtualEnvBinding {
     pub watermark_column: Option<String>,
     pub view_cutoff_ts: Option<String>,
     pub columns: Vec<String>,
+    pub rollback_tag: Option<String>,
 }
 
 pub trait VirtualEnvStrategy {
@@ -103,6 +104,11 @@ impl IcebergBranchWapEnv {
         let branch = self.branch_name(env_name);
         format!("ALTER TABLE {table_fqn} CREATE OR REPLACE BRANCH {branch};")
     }
+
+    #[must_use]
+    pub fn render_rollback_sql(&self, table_fqn: &str, tag: &str) -> String {
+        format!("ALTER TABLE {table_fqn} FAST FORWARD 'main' TO '{tag}';")
+    }
 }
 
 impl VirtualEnvStrategy for IcebergBranchWapEnv {
@@ -118,7 +124,9 @@ impl VirtualEnvStrategy for IcebergBranchWapEnv {
             .unwrap_or(binding.primary_table_fqn.as_str());
 
         if binding.env_name.eq_ignore_ascii_case("prod") {
-            let tag = format!("{}_prod_latest", self.branch_prefix);
+            let branch = self.branch_name(&binding.env_name);
+            let default_tag = format!("{}_prod_latest", self.branch_prefix);
+            let tag = binding.rollback_tag.as_deref().unwrap_or(&default_tag);
             let mut view_sql = String::new();
             let _ = write!(
                 view_sql,
@@ -126,6 +134,7 @@ impl VirtualEnvStrategy for IcebergBranchWapEnv {
                 binding.virtual_view_fqn
             );
             vec![
+                format!("ALTER TABLE {target_table} FAST FORWARD 'main' TO '{branch}';"),
                 format!("ALTER TABLE {target_table} CREATE OR REPLACE TAG {tag};"),
                 view_sql,
             ]

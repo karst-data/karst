@@ -4,8 +4,12 @@ Reference Temporal Go SDK orchestration package wrapping Karst's deterministic p
 
 ## Structure
 
-- `workflows.go` — `EnvApplyWorkflow` (executes `TemporalStepRequest` steps sequentially, honors per-step `TaskQueue` routing, sets `MaximumAttempts = 1` when `!RetrySafe`, and halts before promotion on error) and `EnvGcWorkflow` (dispatches a `gc_sweep` step).
-- `activities.go` — `ExecStepActivity` (writes `TemporalStepRequest` JSON payloads to a temp file, emits heartbeats every 15s, and invokes `karst exec-step --payload`) and `CancelStepActivity` (invokes `karst cancel-step --connection-id <id>` to issue Doris `KILL QUERY`).
+- `workflows.go` —
+  - `EnvApplyWorkflow`: bounded-concurrency DAG scheduler (`MaxParallelSteps`, `MaxPerGroup`) honoring `DependsOn` and per-step `TaskQueue`/`ConcurrencyGroup` routing, setting `MaximumAttempts = 1` when `!RetrySafe`, cancelling in-flight siblings on failure, and halting before `PromoteEnvironment`.
+  - `PlanAndApplyWorkflow`: dynamically exports steps via `ExportStepsActivity`, optionally awaits a `karst-plan-approval` signal (`RequireApproval`), and executes `EnvApplyWorkflow` as a child workflow.
+  - `MultiTenantApplyWorkflow`: fans out `PlanAndApplyWorkflow` across a `${VAR}` tenant matrix with bounded `MaxConcurrentTenants` and `ContinueOnError` / fail-fast control.
+  - `EnvGcWorkflow`: dispatches a `gc_sweep` step.
+- `activities.go` — `ExecStepActivity` (writes `TemporalStepRequest` JSON payloads to a temp file, streams `KARST_EVENT` connection-ID/query-tag heartbeats, invokes `karst exec-step --payload --emit-events`, and executes `karst cancel-step` on cancellation), `CancelStepActivity` (invokes `karst cancel-step --connection-id` or `--query-tag` to issue Doris `KILL QUERY`), and `ExportStepsActivity`.
 - `worker.go` — `RunWorker` (`TEMPORAL_ADDRESS`, `TEMPORAL_NAMESPACE`, `KARST_TASK_QUEUE`, defaulting to `karst-env-apply`).
 
 ## Zero-Secret Payloads & Worker Env Vars
@@ -17,6 +21,10 @@ Workflow histories carry zero database credentials. State stores can be local SQ
 - `KARST_DORIS_USER` -> `--doris-user`
 - `KARST_DORIS_PASSWORD` -> `--doris-password`
 - `KARST_DORIS_DB` -> `--doris-db`
+- `KARST_DORIS_TLS` -> `--doris-tls` (`disable|prefer|require|verify-ca|verify-full`)
+- `KARST_DORIS_CA_CERT` -> `--doris-ca-cert`
+- `KARST_DORIS_AUTH` -> `--doris-auth` (`auto|native|sha2|jwt`)
+- `KARST_DORIS_TOKEN` -> `--doris-token`
 
 ## Usage
 
@@ -24,5 +32,9 @@ Workflow histories carry zero database credentials. State stores can be local SQ
    ```sh
    karst export-steps examples/lakehouse --env prod --workflow-id env-apply-prod > steps.json
    ```
-   For multi-tenant templated projects (`examples/multi_tenant`), populate `Vars` (and optionally `ProjectDir`) on `EnvApplyInput`, `ExportStepsInput`, or `ExecStepInput` to forward sorted `--var KEY=VAL` overrides cleanly to every `export-steps` and `exec-step` invocation.
+   For multi-tenant templated projects (`examples/multi_tenant`), populate `Vars` (and optionally `ProjectDir`) on `EnvApplyInput`, `ExportStepsInput`, `ExecStepInput`, or `MultiTenantApplyInput` to forward sorted `--var KEY=VAL` overrides cleanly to every `export-steps` and `exec-step` invocation.
 2. Start a worker (`KARST_BIN` overrides the `karst` executable path on `$PATH`), ensuring callers start workflows with ID `env-apply-<env>` for single-writer serialization per environment.
+3. Run Go unit tests:
+   ```sh
+   cd temporal/go && go test -v ./...
+   ```

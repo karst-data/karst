@@ -66,6 +66,8 @@ pub struct PlannedModel {
     pub external_sources: Vec<String>,
     pub compute_group: Option<String>,
     pub expanded_sql: Option<String>,
+    pub change_category: Option<String>,
+    pub parent_snapshot_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -108,6 +110,13 @@ pub enum PlanStep {
         model: String,
         physical_table: String,
         alter_sql: String,
+        depends_on: Vec<String>,
+    },
+    PrepareWapBranch {
+        step_id: String,
+        model: String,
+        iceberg_table: String,
+        branch: String,
         depends_on: Vec<String>,
     },
     RunFullRefresh(Box<FullRefreshStep>),
@@ -167,6 +176,20 @@ pub struct PlanOptions {
     pub interval_batches: BTreeMap<String, Vec<(String, String)>>,
     /// Optional dbt/SQLMesh-style model selectors (`model`, `+model`, `model+`, `+model+`).
     pub model_selectors: Vec<String>,
+    /// Reuse existing physical tables and carry forward historical intervals on breaking logic changes.
+    pub forward_only: bool,
+    /// Earliest UTC timestamp (`YYYY-MM-DD[ HH:MM:SS]`) to backfill in forward-only mode.
+    pub effective_from: Option<String>,
+    /// Cap missing interval batches in non-prod environments when previewing forward-only changes.
+    pub dev_preview_intervals: Option<usize>,
+    /// Physical target overrides per model FQN (populated from active bindings on forward-only/non-breaking reuse).
+    pub physical_table_overrides: BTreeMap<String, Vec<PhysicalTarget>>,
+    /// Classified change category per model FQN (for `StateStore` v2 tracking).
+    pub change_categories: BTreeMap<String, String>,
+    /// Prior active `snapshot_id` per model FQN (for `StateStore` v2 interval carry-forward).
+    pub parent_snapshot_ids: BTreeMap<String, String>,
+    /// When set, isolate Iceberg table writes and audits onto this WAP branch before promotion.
+    pub wap_branch: Option<String>,
 }
 
 /// Parse an interval batch size specification (e.g. `"1 DAY"`, `"1 HOUR"`, `"15 MINUTES"`)
@@ -196,6 +219,7 @@ impl PlanStep {
         match self {
             Self::CreatePhysicalTable { step_id, .. }
             | Self::AlterPhysicalTable { step_id, .. }
+            | Self::PrepareWapBranch { step_id, .. }
             | Self::OffloadHotToCold { step_id, .. }
             | Self::RefreshMaterializedView { step_id, .. }
             | Self::RunAudit { step_id, .. }
@@ -206,18 +230,95 @@ impl PlanStep {
             Self::RunIntervalBatch(s) => &s.step_id,
         }
     }
+
+    #[must_use]
+    pub fn depends_on(&self) -> &[String] {
+        match self {
+            Self::CreatePhysicalTable { depends_on, .. }
+            | Self::AlterPhysicalTable { depends_on, .. }
+            | Self::PrepareWapBranch { depends_on, .. }
+            | Self::OffloadHotToCold { depends_on, .. }
+            | Self::RefreshMaterializedView { depends_on, .. }
+            | Self::RunAudit { depends_on, .. }
+            | Self::LoadSeed { depends_on, .. }
+            | Self::PromoteEnvironment { depends_on, .. }
+            | Self::EvictHotPartitions { depends_on, .. } => depends_on,
+            Self::RunFullRefresh(s) => &s.depends_on,
+            Self::RunIntervalBatch(s) => &s.depends_on,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExecutionPlan {
     pub plan_id: String,
     pub env: String,
+    pub wap_branch: Option<String>,
     pub topo_order: Vec<String>,
     pub models: Vec<PlannedModel>,
     pub steps: Vec<PlanStep>,
 }
 
 impl ExecutionPlan {
+    /// Group `self.steps` into deterministic topological execution waves where every step in
+    /// wave `k` has all its `depends_on` predecessors satisfied in waves `< k`.
+    pub fn execution_layers(&self) -> Result<Vec<Vec<&PlanStep>>, String> {
+        let mut idx_by_id: BTreeMap<&str, usize> = BTreeMap::new();
+        for (idx, step) in self.steps.iter().enumerate() {
+            let sid = step.step_id();
+            if idx_by_id.insert(sid, idx).is_some() {
+                return Err(format!("duplicate step_id `{sid}` in execution plan"));
+            }
+        }
+
+        let n = self.steps.len();
+        let mut in_degree = vec![0usize; n];
+        let mut dependents: Vec<Vec<usize>> = vec![Vec::new(); n];
+        for (idx, step) in self.steps.iter().enumerate() {
+            let mut seen_deps: BTreeSet<&str> = BTreeSet::new();
+            for dep in step.depends_on() {
+                if !seen_deps.insert(dep.as_str()) {
+                    continue;
+                }
+                let &dep_idx = idx_by_id.get(dep.as_str()).ok_or_else(|| {
+                    format!(
+                        "step `{}` references unknown dependency `{dep}`",
+                        step.step_id()
+                    )
+                })?;
+                in_degree[idx] += 1;
+                dependents[dep_idx].push(idx);
+            }
+        }
+
+        let mut layers: Vec<Vec<&PlanStep>> = Vec::new();
+        let mut remaining = n;
+        let mut ready: Vec<usize> = (0..n).filter(|&i| in_degree[i] == 0).collect();
+
+        while !ready.is_empty() {
+            let mut wave = Vec::with_capacity(ready.len());
+            let mut next_ready = Vec::new();
+            for idx in ready {
+                wave.push(&self.steps[idx]);
+                remaining -= 1;
+                for &child in &dependents[idx] {
+                    in_degree[child] -= 1;
+                    if in_degree[child] == 0 {
+                        next_ready.push(child);
+                    }
+                }
+            }
+            next_ready.sort_unstable();
+            layers.push(wave);
+            ready = next_ready;
+        }
+
+        if remaining > 0 {
+            return Err("cycle detected in execution plan step dependencies".to_string());
+        }
+        Ok(layers)
+    }
+
     #[must_use]
     pub fn render_summary(&self) -> String {
         let mut out = String::new();
@@ -261,6 +362,9 @@ impl ExecutionPlan {
         out.push_str("{\n");
         let _ = writeln!(out, "  \"plan_id\": \"{}\",", json_escape(&self.plan_id));
         let _ = writeln!(out, "  \"env\": \"{}\",", json_escape(&self.env));
+        if let Some(ref branch) = self.wap_branch {
+            let _ = writeln!(out, "  \"wap_branch\": \"{}\",", json_escape(branch));
+        }
 
         out.push_str("  \"topo_order\": [");
         for (i, m) in self.topo_order.iter().enumerate() {
@@ -481,7 +585,15 @@ pub fn build_dry_run_plan_with_options(
 
         let expanded_query = lin.and_then(|l| l.expanded_query.as_ref());
         let write_semantics = determine_write_semantics(model);
-        let physical_targets = derive_physical_targets(model, &fingerprints.snapshot_id);
+        let reused_existing_physical = options
+            .physical_table_overrides
+            .get(&model_fqn)
+            .filter(|v| !v.is_empty())
+            .cloned();
+        let physical_targets = reused_existing_physical
+            .as_ref()
+            .cloned()
+            .unwrap_or_else(|| derive_physical_targets(model, &fingerprints.snapshot_id));
         let compute_group = extract_compute_group(model);
         let expanded_sql = expanded_query.map(format_query_sql);
 
@@ -492,7 +604,7 @@ pub fn build_dry_run_plan_with_options(
             .collect();
 
         let mut model_exec_deps = Vec::new();
-        if write_semantics != WriteSemantics::ViewOnly {
+        if write_semantics != WriteSemantics::ViewOnly && reused_existing_physical.is_none() {
             for pt in &physical_targets {
                 if pt.storage_kind == "external_doris" {
                     continue;
@@ -526,6 +638,21 @@ pub fn build_dry_run_plan_with_options(
                     depends_on: std::mem::take(&mut model_exec_deps),
                 });
                 model_exec_deps.push(alter_id);
+            }
+        }
+        if let Some(branch) = options.wap_branch.as_deref().filter(|b| !b.is_empty()) {
+            for pt in &physical_targets {
+                if pt.storage_kind == "iceberg" {
+                    let wap_id = next_step_id("wap_branch");
+                    steps.push(PlanStep::PrepareWapBranch {
+                        step_id: wap_id.clone(),
+                        model: model_fqn.clone(),
+                        iceberg_table: pt.table_fqn.clone(),
+                        branch: branch.to_string(),
+                        depends_on: std::mem::take(&mut model_exec_deps),
+                    });
+                    model_exec_deps.push(wap_id);
+                }
             }
         }
 
@@ -829,6 +956,9 @@ pub fn build_dry_run_plan_with_options(
             terminal_step_by_model.insert(name.clone(), model_terminals);
         }
 
+        let change_category = options.change_categories.get(&model_fqn).cloned();
+        let parent_snapshot_id = options.parent_snapshot_ids.get(&model_fqn).cloned();
+
         planned_models.push(PlannedModel {
             name: model_fqn,
             kind: model_kind_label(&model.def.header.kind).to_string(),
@@ -848,6 +978,8 @@ pub fn build_dry_run_plan_with_options(
                 .collect(),
             compute_group,
             expanded_sql,
+            change_category,
+            parent_snapshot_id,
         });
     }
 
@@ -894,6 +1026,7 @@ pub fn build_dry_run_plan_with_options(
     Ok(ExecutionPlan {
         plan_id,
         env: env.to_string(),
+        wap_branch: options.wap_branch.clone(),
         topo_order: dag
             .topo_order
             .iter()
@@ -1093,6 +1226,13 @@ fn describe_step(step: &PlanStep) -> String {
             alter_sql,
             ..
         } => format!("{step_id}: ALTER {model} ({physical_table}) :: {alter_sql}"),
+        PlanStep::PrepareWapBranch {
+            step_id,
+            model,
+            iceberg_table,
+            branch,
+            ..
+        } => format!("{step_id}: PREPARE_WAP {model} ({iceberg_table} branch={branch})"),
         PlanStep::RunFullRefresh(s) => {
             format!(
                 "{}: FULL_REFRESH {} -> {} ({})",
@@ -1201,6 +1341,16 @@ fn write_planned_model_json(m: &PlannedModel, out: &mut String) {
             out.push_str("      \"compute_group\": null,\n");
         }
     }
+    if let Some(ref cat) = m.change_category {
+        let _ = writeln!(out, "      \"change_category\": \"{}\",", json_escape(cat));
+    }
+    if let Some(ref pid) = m.parent_snapshot_id {
+        let _ = writeln!(
+            out,
+            "      \"parent_snapshot_id\": \"{}\",",
+            json_escape(pid)
+        );
+    }
     out.push_str("      \"physical_targets\": [");
     for (i, pt) in m.physical_targets.iter().enumerate() {
         if i > 0 {
@@ -1271,6 +1421,23 @@ fn write_step_json(step: &PlanStep, out: &mut String) {
                 json_escape(model),
                 json_escape(physical_table),
                 json_escape(alter_sql),
+                json_str_array(depends_on)
+            );
+        }
+        PlanStep::PrepareWapBranch {
+            step_id,
+            model,
+            iceberg_table,
+            branch,
+            depends_on,
+        } => {
+            let _ = write!(
+                out,
+                "\"step_id\": \"{}\", \"type\": \"PrepareWapBranch\", \"model\": \"{}\", \"iceberg_table\": \"{}\", \"branch\": \"{}\", \"depends_on\": {}",
+                json_escape(step_id),
+                json_escape(model),
+                json_escape(iceberg_table),
+                json_escape(branch),
                 json_str_array(depends_on)
             );
         }

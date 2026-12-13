@@ -4545,3 +4545,365 @@ ALTER TABLE azra_lake.tenant_${TENANT_SLUG}.patients ADD COLUMN IF NOT EXISTS li
     );
     assert!(stdout_str(&out).contains("NO_CONTRACT_DRIFT: 2 table(s) match contract cleanly"));
 }
+
+#[test]
+fn cli_validates_tls_auth_flags_and_stream_load_https_dry_run() {
+    let dir = std::env::temp_dir().join(format!("karst_cli_tls_test_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let csv = dir.join("seed.csv");
+    fs::write(&csv, "1,a\n").unwrap();
+
+    // Invalid --tls-mode on stream-load fails with exit code 2
+    let bad_sl = run_karst(&[
+        "stream-load",
+        csv.to_str().unwrap(),
+        "--database",
+        "silver",
+        "--table",
+        "events",
+        "--tls-mode",
+        "bogus",
+        "--dry-run",
+    ]);
+    assert!(!bad_sl.status.success());
+    assert!(stderr_str(&bad_sl).contains("invalid `--tls-mode`"));
+
+    // Valid --tls-mode verify-full renders https:// URL in dry-run output
+    let ok_sl = run_karst(&[
+        "stream-load",
+        csv.to_str().unwrap(),
+        "--database",
+        "silver",
+        "--table",
+        "events",
+        "--fe-host",
+        "doris-fe.internal",
+        "--fe-port",
+        "8430",
+        "--tls-mode",
+        "verify-full",
+        "--token",
+        "jwt_tok",
+        "--dry-run",
+    ]);
+    assert!(ok_sl.status.success(), "{}", stderr_str(&ok_sl));
+    assert!(stdout_str(&ok_sl)
+        .contains("https://doris-fe.internal:8430/api/silver/events/_stream_load"));
+
+    // Invalid --doris-tls and --doris-auth fail fast
+    let bad_doris_tls = run_karst(&[
+        "cancel-step",
+        "--connection-id",
+        "1",
+        "--doris-tls",
+        "invalid",
+    ]);
+    assert!(!bad_doris_tls.status.success());
+    assert!(stderr_str(&bad_doris_tls).contains("invalid `--doris-tls`"));
+
+    let bad_doris_auth = run_karst(&[
+        "cancel-step",
+        "--connection-id",
+        "1",
+        "--doris-auth",
+        "bogus",
+    ]);
+    assert!(!bad_doris_auth.status.success());
+    assert!(stderr_str(&bad_doris_auth).contains("invalid `--doris-auth`"));
+
+    let bad_cat_tls = run_karst(&[
+        "catalog-sync",
+        "--gravitino",
+        "https://grav.internal:8090",
+        "--metalake",
+        "ml",
+        "--catalog",
+        "cat",
+        "--schema",
+        "sch",
+        "--tls-mode",
+        "invalid",
+    ]);
+    assert!(!bad_cat_tls.status.success());
+    assert!(stderr_str(&bad_cat_tls).contains("invalid `--tls-mode`"));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_export_steps_emits_depends_on_exec_step_emits_events_and_cancel_by_tag_works() {
+    let dir = std::env::temp_dir().join(format!("karst_cli_6b_test_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    let exported = run_karst(&[
+        "export-steps",
+        lakehouse_dir().to_str().unwrap(),
+        "--env",
+        "dev",
+        "--workflow-id",
+        "wf-6b-test",
+    ]);
+    assert!(exported.status.success(), "{}", stderr_str(&exported));
+    let exported_json = stdout_str(&exported);
+    assert!(exported_json.contains("\"depends_on\""), "{exported_json}");
+    assert!(
+        exported_json.contains("\"concurrency_group\""),
+        "{exported_json}"
+    );
+
+    let step_path = dir.join("step.json");
+    fs::write(
+        &step_path,
+        r#"{
+          "plan_id": "plan_6b",
+          "workflow_id": "wf-6b-test",
+          "env_name": "dev",
+          "expected_env_epoch": 0,
+          "step_id": "step_a",
+          "step_kind": "RunFullRefresh",
+          "model": "silver.orders",
+          "task_queue": "karst-env-apply",
+          "depends_on": [],
+          "write_semantics": "full_replace",
+          "retry_safe": true,
+          "sql": "SELECT 1;"
+        }"#,
+    )
+    .unwrap();
+
+    let exec_out = run_karst(&[
+        "exec-step",
+        "--payload",
+        step_path.to_str().unwrap(),
+        "--emit-events",
+        "--dry-run",
+    ]);
+    assert!(exec_out.status.success(), "{}", stderr_str(&exec_out));
+    assert!(
+        stderr_str(&exec_out).contains("KARST_EVENT {\"connection_id\":"),
+        "stderr={}",
+        stderr_str(&exec_out)
+    );
+    assert!(
+        stderr_str(&exec_out).contains("\"event\":\"connected\""),
+        "stderr={}",
+        stderr_str(&exec_out)
+    );
+
+    let cancel_out = run_karst(&[
+        "cancel-step",
+        "--query-tag",
+        "karst: wf=wf-6b-test step=step_a",
+        "--dry-run",
+    ]);
+    assert!(cancel_out.status.success(), "{}", stderr_str(&cancel_out));
+    assert!(stdout_str(&cancel_out).contains("Cancelled 0 matching query connection(s)"));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_forward_only_effective_from_dev_preview_and_iceberg_wap_flags() {
+    let tmp = TempDir::new("karst_cli_6c_test");
+    let proj_dir = tmp.path().join("proj");
+    fs::create_dir_all(proj_dir.join("models")).unwrap();
+    fs::write(
+        proj_dir.join("karst.toml"),
+        "[project]\nname = \"fw_proj\"\ndefault_env = \"dev\"\n\n[defaults]\nmetalake = \"ml\"\ncatalog = \"lakehouse\"\n\n[environments.dev]\nvirtual_strategy = \"doris_view\"\n\n[environments.prod]\nvirtual_strategy = \"doris_view\"\n",
+    )
+    .unwrap();
+    let model_path = proj_dir.join("models/events.sql");
+    fs::write(
+        &model_path,
+        r#"
+MODEL (
+  name lakehouse.silver.events,
+  kind INCREMENTAL_BY_TIME_RANGE (time_column ds, batch_size '1 DAY'),
+  storage DORIS (
+    key DUPLICATE (id),
+    distributed_by HASH(id) BUCKETS 4
+  )
+);
+SELECT CAST(id AS BIGINT) AS id, CAST(ds AS DATETIME) AS ds
+FROM lakehouse.bronze.events_raw
+WHERE ds >= @start_ts AND ds < @end_ts;
+"#,
+    )
+    .unwrap();
+
+    let state_db = tmp.path().join("state.db");
+    let proj_str = proj_dir.to_str().unwrap();
+    let state_str = state_db.to_str().unwrap();
+
+    // 1. Initial apply for 2 days
+    let apply_v1 = run_karst(&[
+        "apply",
+        proj_str,
+        "--env",
+        "dev",
+        "--state",
+        state_str,
+        "--start",
+        "2026-10-01 00:00:00",
+        "--end",
+        "2026-10-03 00:00:00",
+        "--dry-run",
+    ]);
+    assert!(apply_v1.status.success(), "{}", stderr_str(&apply_v1));
+
+    // 2. Non-immutable query change -> plan with --forward-only --dev-preview-intervals 1
+    fs::write(
+        &model_path,
+        r#"
+MODEL (
+  name lakehouse.silver.events,
+  kind INCREMENTAL_BY_TIME_RANGE (time_column ds, batch_size '1 DAY'),
+  storage DORIS (
+    key DUPLICATE (id),
+    distributed_by HASH(id) BUCKETS 4
+  )
+);
+SELECT CAST(id AS BIGINT) AS id, CAST(ds AS DATETIME) AS ds, 'v2' AS tag
+FROM lakehouse.bronze.events_raw
+WHERE ds >= @start_ts AND ds < @end_ts;
+"#,
+    )
+    .unwrap();
+
+    let plan_preview = run_karst(&[
+        "plan",
+        proj_str,
+        "--env",
+        "dev",
+        "--state",
+        state_str,
+        "--start",
+        "2026-10-01 00:00:00",
+        "--end",
+        "2026-10-06 00:00:00",
+        "--forward-only",
+        "--dev-preview-intervals",
+        "1",
+        "--json",
+    ]);
+    assert!(
+        plan_preview.status.success(),
+        "{}",
+        stderr_str(&plan_preview)
+    );
+    let json = parse_json(&stdout_str(&plan_preview)).expect("plan json");
+    let models = json.get("models").and_then(JsonValue::as_array).unwrap();
+    assert_eq!(
+        models[0].get("change_category").and_then(JsonValue::as_str),
+        Some("forward_only")
+    );
+    assert!(models[0].get("parent_snapshot_id").is_some());
+
+    let steps = json.get("steps").and_then(JsonValue::as_array).unwrap();
+    assert!(
+        !steps
+            .iter()
+            .any(|s| s.get("type").and_then(JsonValue::as_str) == Some("CreatePhysicalTable")),
+        "expected physical table reuse, steps={steps:?}"
+    );
+    let batches: Vec<_> = steps
+        .iter()
+        .filter(|s| s.get("type").and_then(JsonValue::as_str) == Some("RunIntervalBatch"))
+        .collect();
+    assert_eq!(batches.len(), 1, "batches={batches:?}");
+    assert_eq!(
+        batches[0].get("start_ts").and_then(JsonValue::as_str),
+        Some("2026-10-05 00:00:00")
+    );
+
+    // 3. Plan with --effective-from clamps start range to 2026-10-05
+    let plan_eff = run_karst(&[
+        "plan",
+        proj_str,
+        "--env",
+        "prod",
+        "--state",
+        state_str,
+        "--start",
+        "2026-10-01 00:00:00",
+        "--end",
+        "2026-10-06 00:00:00",
+        "--forward-only",
+        "--effective-from",
+        "2026-10-05 00:00:00",
+        "--strategy",
+        "iceberg_wap",
+        "--json",
+    ]);
+    assert!(plan_eff.status.success(), "{}", stderr_str(&plan_eff));
+    let eff_json = parse_json(&stdout_str(&plan_eff)).expect("eff plan json");
+    assert_eq!(
+        eff_json.get("wap_branch").and_then(JsonValue::as_str),
+        Some("wap_prod")
+    );
+    let eff_batches: Vec<_> = eff_json
+        .get("steps")
+        .and_then(JsonValue::as_array)
+        .unwrap()
+        .iter()
+        .filter(|s| s.get("type").and_then(JsonValue::as_str) == Some("RunIntervalBatch"))
+        .collect();
+    assert_eq!(eff_batches.len(), 1);
+    assert_eq!(
+        eff_batches[0].get("start_ts").and_then(JsonValue::as_str),
+        Some("2026-10-05 00:00:00")
+    );
+}
+
+#[test]
+fn cli_wasm_plugin_populates_project_cache_dir() {
+    let tmp = TempDir::new("karst_cli_6e_cache");
+    let proj_dir = tmp.path().join("proj");
+    fs::create_dir_all(proj_dir.join("models")).unwrap();
+    fs::write(
+        proj_dir.join("karst.toml"),
+        "[project]\nname = \"wasm_cache_proj\"\ndefault_env = \"dev\"\n\n[defaults]\nmetalake = \"ml\"\ncatalog = \"lakehouse\"\n",
+    )
+    .unwrap();
+    fs::write(
+        proj_dir.join("models/m1.sql"),
+        "MODEL (name lakehouse.gold.m1, kind FULL);\nSELECT 1 AS id;\n",
+    )
+    .unwrap();
+
+    let wasm_path = tmp.path().join("sample.wasm");
+    let init_out = run_karst(&[
+        "plugin",
+        "init-sample",
+        "--out",
+        wasm_path.to_str().unwrap(),
+    ]);
+    assert!(init_out.status.success(), "{}", stderr_str(&init_out));
+
+    let wasm_bytes = fs::read(&wasm_path).unwrap();
+    let expected_sha = karst_core::sha256_hex(&wasm_bytes);
+
+    let plan_out = run_karst(&[
+        "plan",
+        proj_dir.to_str().unwrap(),
+        "--env",
+        "dev",
+        "--plugin",
+        wasm_path.to_str().unwrap(),
+        "--json",
+    ]);
+    assert!(plan_out.status.success(), "{}", stderr_str(&plan_out));
+
+    let cached = proj_dir
+        .join(".karst-cache")
+        .join("wasm")
+        .join(format!("{expected_sha}.wasm"));
+    assert!(
+        cached.exists(),
+        "expected cached wasm artifact at {}",
+        cached.display()
+    );
+    assert_eq!(fs::read(&cached).unwrap(), wasm_bytes);
+}

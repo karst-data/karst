@@ -1,0 +1,49 @@
+name: Live Integration Conformance
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '0 6 * * 0'
+
+jobs:
+  live-integration:
+    name: Doris 4.x + Gravitino + Postgres + Temporal
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install SQLite dev libraries
+        run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev pkg-config
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.22'
+
+      - name: Build karst binary for worker path
+        run: cargo build --release -p karst-cli
+
+      - name: Start integration services
+        run: |
+          docker compose -f docker-compose.integration.yml up -d postgres doris-fe doris-be gravitino gravitino-iceberg-rest temporal
+          for i in $(seq 1 60); do
+            if docker compose -f docker-compose.integration.yml ps | grep -E "unhealthy|starting|Restarting" >/dev/null; then
+              sleep 5
+            else
+              break
+            fi
+          done
+          docker compose -f docker-compose.integration.yml ps
+
+      - name: Run live integration conformance suite
+        env:
+          PATH: "${{ github.workspace }}/target/release:${{ env.PATH }}"
+        run: ./scripts/run-integration-tests.sh
+
+      - name: Tear down integration stack
+        if: always()
+        run: docker compose -f docker-compose.integration.yml down -v

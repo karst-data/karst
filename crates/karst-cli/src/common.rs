@@ -1,18 +1,22 @@
+use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process;
 
-use karst_adapter_doris::{DorisMysqlConfig, DorisMysqlExecutor, MockSqlExecutor, SqlExecutor};
+use karst_adapter_doris::{
+    DorisAuthMethod, DorisMysqlConfig, DorisMysqlExecutor, IcebergBranchWapEnv, MockSqlExecutor,
+    SqlExecutor, TlsConfig, TlsMode,
+};
 use karst_catalog_gravitino::{parse_json, JsonValue};
 use karst_core::{
     build_dry_run_plan_with_options, inject_virtual_model, ExternalMacroEvaluator, LoadedProject,
     MacroContext, PlanOptions, PlannedModel,
 };
-use karst_exec::populate_online_alters_from_ddl_dir;
+use karst_exec::{populate_online_alters_from_ddl_dir, EnvStrategyKind};
 use karst_semantics::{parse_data_type, ColumnMeta, DataType, StorageTarget};
 use karst_syntax::ast::{Expr, StorageSpec};
 use karst_syntax::{Diagnostic, Severity};
-use karst_wasm::{WasmPlugin, WasmPluginSet};
+use karst_wasm::{WasmPlugin, WasmPluginCache, WasmPluginSet};
 
 #[derive(Default)]
 pub(crate) struct DorisCliOpts {
@@ -21,6 +25,10 @@ pub(crate) struct DorisCliOpts {
     pub(crate) user: Option<String>,
     pub(crate) password: Option<String>,
     pub(crate) database: Option<String>,
+    pub(crate) tls_mode: Option<String>,
+    pub(crate) ca_cert: Option<String>,
+    pub(crate) auth_method: Option<String>,
+    pub(crate) token: Option<String>,
 }
 
 impl DorisCliOpts {
@@ -56,7 +64,110 @@ impl DorisCliOpts {
                 self.database = Some(val());
                 Some(2)
             }
+            "--doris-tls" => {
+                let v = val();
+                if let Err(e) = TlsMode::parse(&v) {
+                    eprintln!("error: invalid `--doris-tls`: {e}");
+                    process::exit(2);
+                }
+                self.tls_mode = Some(v);
+                Some(2)
+            }
+            "--doris-ca-cert" => {
+                self.ca_cert = Some(val());
+                Some(2)
+            }
+            "--doris-auth" => {
+                let v = val();
+                if let Err(e) = DorisAuthMethod::parse(&v) {
+                    eprintln!("error: invalid `--doris-auth`: {e}");
+                    process::exit(2);
+                }
+                self.auth_method = Some(v);
+                Some(2)
+            }
+            "--doris-token" => {
+                self.token = Some(val());
+                Some(2)
+            }
             _ => None,
+        }
+    }
+}
+
+pub(crate) struct PlanModeCliOpts {
+    pub(crate) forward_only: bool,
+    pub(crate) effective_from: Option<String>,
+    pub(crate) dev_preview_intervals: Option<usize>,
+    pub(crate) strategy: EnvStrategyKind,
+}
+
+impl Default for PlanModeCliOpts {
+    fn default() -> Self {
+        Self {
+            forward_only: false,
+            effective_from: None,
+            dev_preview_intervals: None,
+            strategy: EnvStrategyKind::DorisView,
+        }
+    }
+}
+
+impl PlanModeCliOpts {
+    pub(crate) fn try_consume(&mut self, flag: &str, slice: &[String]) -> Option<usize> {
+        let val = || {
+            slice.get(1).cloned().unwrap_or_else(|| {
+                eprintln!("error: `{flag}` requires a value");
+                process::exit(2);
+            })
+        };
+        match flag {
+            "--forward-only" => {
+                self.forward_only = true;
+                Some(1)
+            }
+            "--effective-from" => {
+                self.effective_from = Some(val());
+                Some(2)
+            }
+            "--dev-preview-intervals" => {
+                let raw = val();
+                let n = raw.parse::<usize>().unwrap_or_else(|_| {
+                    eprintln!("error: `--dev-preview-intervals` requires a non-negative integer");
+                    process::exit(2);
+                });
+                self.dev_preview_intervals = Some(n);
+                Some(2)
+            }
+            "--strategy" => {
+                let v = val();
+                self.strategy = match v.to_ascii_lowercase().as_str() {
+                    "doris_view" => EnvStrategyKind::DorisView,
+                    "iceberg_wap" | "iceberg_branch_wap" => EnvStrategyKind::IcebergBranchWap {
+                        branch_prefix: "wap".to_string(),
+                    },
+                    other => {
+                        eprintln!(
+                            "error: unknown strategy `{other}` (expected doris_view or iceberg_wap)"
+                        );
+                        process::exit(2);
+                    }
+                };
+                Some(2)
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) fn apply_to(&self, env_name: &str, opts: &mut PlanOptions) {
+        opts.forward_only = self.forward_only;
+        opts.effective_from.clone_from(&self.effective_from);
+        opts.dev_preview_intervals = self.dev_preview_intervals;
+        if let EnvStrategyKind::IcebergBranchWap { ref branch_prefix } = self.strategy {
+            let env_strategy = IcebergBranchWapEnv {
+                branch_prefix: branch_prefix.clone(),
+            };
+            opts.wap_branch = Some(env_strategy.branch_name(env_name));
         }
     }
 }
@@ -69,13 +180,65 @@ pub(crate) fn open_executor(dry_run: bool, doris: &DorisCliOpts) -> Box<dyn SqlE
         .host
         .clone()
         .unwrap_or_else(|| "127.0.0.1".to_string());
+    let tls_raw = doris
+        .tls_mode
+        .clone()
+        .or_else(|| env::var("KARST_DORIS_TLS").ok().filter(|s| !s.is_empty()));
+    let tls_mode = match tls_raw {
+        Some(raw) => TlsMode::parse(&raw).unwrap_or_else(|e| {
+            eprintln!("error: {e}");
+            process::exit(2);
+        }),
+        None => TlsMode::Disable,
+    };
+    let ca_cert_path = doris.ca_cert.clone().or_else(|| {
+        env::var("KARST_DORIS_CA_CERT")
+            .ok()
+            .filter(|s| !s.is_empty())
+    });
+
+    let token = doris
+        .token
+        .clone()
+        .or_else(|| env::var("KARST_DORIS_TOKEN").ok().filter(|s| !s.is_empty()));
+    let password = doris
+        .password
+        .clone()
+        .or_else(|| {
+            env::var("KARST_DORIS_PASSWORD")
+                .ok()
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| token.clone())
+        .unwrap_or_default();
+
+    let auth_raw = doris
+        .auth_method
+        .clone()
+        .or_else(|| env::var("KARST_DORIS_AUTH").ok().filter(|s| !s.is_empty()));
+    let auth_method = match auth_raw {
+        Some(raw) => DorisAuthMethod::parse(&raw).unwrap_or_else(|e| {
+            eprintln!("error: {e}");
+            process::exit(2);
+        }),
+        None if token.is_some() => DorisAuthMethod::ClearPasswordJwt,
+        None => DorisAuthMethod::Auto,
+    };
+
     let cfg = DorisMysqlConfig {
         host,
         port: doris.port.unwrap_or(9030),
         user: doris.user.clone().unwrap_or_else(|| "root".to_string()),
-        password: doris.password.clone().unwrap_or_default(),
+        password,
         database: doris.database.clone(),
         timeout_secs: 60,
+        tls: TlsConfig {
+            mode: tls_mode,
+            ca_cert_path,
+            ..TlsConfig::default()
+        },
+        auth_method,
+        ..DorisMysqlConfig::default()
     };
     let conn = DorisMysqlExecutor::connect(cfg).unwrap_or_else(|e| {
         eprintln!("doris connection error: {e}");
@@ -117,12 +280,26 @@ pub(crate) fn load_plugin_set(
     if plugin_paths.is_empty() {
         return None;
     }
+    let cache = WasmPluginCache::for_project_root(&project.root);
     let mut plugins = Vec::with_capacity(plugin_paths.len());
     for path in plugin_paths {
-        let plugin = WasmPlugin::from_file(Path::new(path)).unwrap_or_else(|e| {
-            eprintln!("plugin error ({path}): {e}");
-            process::exit(1);
-        });
+        let p = Path::new(path);
+        let plugin = match cache.load_or_cache_file(p) {
+            Ok((loaded, _, _)) => loaded,
+            Err(cache_err) => {
+                // Fall back to direct read if the project directory is read-only (while still
+                // surfacing invalid binary / ABI errors directly).
+                if p.exists() && cache_err.to_string().contains("cache directory") {
+                    WasmPlugin::from_file(p).unwrap_or_else(|e| {
+                        eprintln!("plugin error ({path}): {e}");
+                        process::exit(1);
+                    })
+                } else {
+                    eprintln!("plugin error ({path}): {cache_err}");
+                    process::exit(1);
+                }
+            }
+        };
         plugins.push(plugin);
     }
     let set = WasmPluginSet::new(plugins);

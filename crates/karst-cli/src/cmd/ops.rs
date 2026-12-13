@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::{self, Write as _};
 use std::path::Path;
 use std::process;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -7,7 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use karst_adapter_doris::{
     detect_doris_drift, detect_doris_drift_from_ddl, stream_load,
     sync_catalog_from_ddl_dirs_with_options, sync_doris_schema, DdlCatalogSyncOptions, DriftStatus,
-    StreamLoadConfig, StreamLoadFormat,
+    StreamLoadConfig, StreamLoadFormat, TlsConfig, TlsMode,
 };
 use karst_catalog_gravitino::{GravitinoClient, HttpAuth, JsonValue};
 use karst_core::{
@@ -18,8 +19,9 @@ use karst_core::{
     ProtoCatalogSyncOptions,
 };
 use karst_exec::{
-    cancel_temporal_step, execute_temporal_step, extract_temporal_step_requests,
-    populate_state_plan_options, TemporalStepRequest,
+    cancel_temporal_step, cancel_temporal_step_by_tag, execute_temporal_step,
+    extract_temporal_step_requests, format_connected_event, populate_state_plan_options,
+    query_attribution_comment, TemporalStepRequest,
 };
 use karst_semantics::{CatalogSnapshot, StorageKind};
 use karst_state::open_state_store;
@@ -42,6 +44,12 @@ pub(crate) fn cmd_catalog_sync(flags: &[String]) {
     let mut jdbc_catalog: Option<String> = None;
     let mut user: Option<String> = None;
     let mut token: Option<String> = None;
+    let mut tls_mode = TlsMode::Disable;
+    let mut ca_cert: Option<String> = None;
+    let mut oauth_token_url: Option<String> = None;
+    let mut oauth_client_id: Option<String> = None;
+    let mut oauth_client_secret: Option<String> = None;
+    let mut oauth_scope: Option<String> = None;
     let mut out_path: Option<String> = None;
     let mut doris = DorisCliOpts::default();
 
@@ -114,6 +122,34 @@ pub(crate) fn cmd_catalog_sync(flags: &[String]) {
             }
             "--token" => {
                 token = Some(next_val());
+                i += 2;
+            }
+            "--tls-mode" => {
+                let raw = next_val();
+                tls_mode = TlsMode::parse(&raw).unwrap_or_else(|e| {
+                    eprintln!("error: invalid `--tls-mode`: {e}");
+                    process::exit(2);
+                });
+                i += 2;
+            }
+            "--ca-cert" => {
+                ca_cert = Some(next_val());
+                i += 2;
+            }
+            "--oauth-token-url" => {
+                oauth_token_url = Some(next_val());
+                i += 2;
+            }
+            "--oauth-client-id" => {
+                oauth_client_id = Some(next_val());
+                i += 2;
+            }
+            "--oauth-client-secret" => {
+                oauth_client_secret = Some(next_val());
+                i += 2;
+            }
+            "--oauth-scope" => {
+                oauth_scope = Some(next_val());
                 i += 2;
             }
             "--out" => {
@@ -232,13 +268,32 @@ pub(crate) fn cmd_catalog_sync(flags: &[String]) {
             process::exit(2);
         };
 
-        let auth = match (token, user) {
-            (Some(t), _) => HttpAuth::Bearer(t),
-            (None, Some(u)) => HttpAuth::Simple(u),
-            (None, None) => HttpAuth::None,
+        let auth = if let Some(tok_url) = oauth_token_url {
+            let (Some(cid), Some(csec)) = (oauth_client_id, oauth_client_secret) else {
+                eprintln!(
+                    "error: `--oauth-token-url` requires `--oauth-client-id` and `--oauth-client-secret`"
+                );
+                process::exit(2);
+            };
+            HttpAuth::OAuth2ClientCredentials {
+                token_url: tok_url,
+                client_id: cid,
+                client_secret: csec,
+                scope: oauth_scope,
+            }
+        } else {
+            match (token, user) {
+                (Some(t), _) => HttpAuth::Bearer(t),
+                (None, Some(u)) => HttpAuth::Simple(u),
+                (None, None) => HttpAuth::None,
+            }
         };
 
-        let client = GravitinoClient::new(url, auth);
+        let client = GravitinoClient::new(url, auth).with_tls(TlsConfig {
+            mode: tls_mode,
+            ca_cert_path: ca_cert,
+            ..TlsConfig::default()
+        });
         let snap = client
             .snapshot_schema(
                 &ml,
@@ -778,10 +833,15 @@ pub(crate) fn cmd_export_steps(root: &Path, flags: &[String]) {
     let mut plugin_paths: Vec<String> = Vec::new();
     let mut task_queue = "karst-exec".to_string();
     let mut doris_profile: Option<String> = None;
+    let mut plan_mode = PlanModeCliOpts::default();
 
     let mut i = 0;
     while i < flags.len() {
         let flag = flags[i].as_str();
+        if let Some(consumed) = plan_mode.try_consume(flag, &flags[i..]) {
+            i += consumed;
+            continue;
+        }
         let next_val = || {
             flags.get(i + 1).cloned().unwrap_or_else(|| {
                 eprintln!("error: `{flag}` requires a value");
@@ -892,6 +952,7 @@ pub(crate) fn cmd_export_steps(root: &Path, flags: &[String]) {
         model_selectors,
         ..PlanOptions::default()
     };
+    plan_mode.apply_to(&env_name, &mut plan_opts);
     let mut expected_env_epoch: i64 = 0;
     if let Some(ref spec) = state_path {
         let store = open_state_store(spec).unwrap_or_else(|e| {
@@ -973,6 +1034,7 @@ pub(crate) fn cmd_exec_step(flags: &[String]) {
     let mut env_override: Option<String> = None;
     let mut vars: BTreeMap<String, String> = BTreeMap::new();
     let mut dry_run = false;
+    let mut emit_events = false;
     let mut doris = DorisCliOpts::default();
 
     let mut i = 0;
@@ -1032,6 +1094,10 @@ pub(crate) fn cmd_exec_step(flags: &[String]) {
                 dry_run = true;
                 i += 1;
             }
+            "--emit-events" => {
+                emit_events = true;
+                i += 1;
+            }
             other => {
                 eprintln!("error: unknown flag `{other}`");
                 process::exit(2);
@@ -1080,6 +1146,19 @@ pub(crate) fn cmd_exec_step(flags: &[String]) {
         .map_or(0, |d| d.as_secs() as i64);
 
     let mut exec = open_executor(dry_run, &doris);
+    if emit_events {
+        let query_tag = query_attribution_comment(
+            &req.plan_id,
+            &req.model,
+            &req.step_id,
+            Some(&req.workflow_id),
+        );
+        eprintln!(
+            "KARST_EVENT {}",
+            format_connected_event(&req.step_id, exec.connection_id(), &query_tag)
+        );
+        let _ = io::stderr().flush();
+    }
     let resp = execute_temporal_step(
         &req,
         exec.as_mut(),
@@ -1104,6 +1183,9 @@ pub(crate) fn cmd_stream_load(file_path: &Path, flags: &[String]) {
     let mut fe_port: u16 = 8030;
     let mut user = "root".to_string();
     let mut password = String::new();
+    let mut token: Option<String> = None;
+    let mut tls_mode = TlsMode::Disable;
+    let mut ca_cert: Option<String> = None;
     let mut timeout_secs: u64 = 60;
     let mut dry_run = false;
 
@@ -1217,6 +1299,36 @@ pub(crate) fn cmd_stream_load(file_path: &Path, flags: &[String]) {
                     process::exit(2);
                 }
             }
+            "--token" => {
+                if let Some(v) = flags.get(i + 1) {
+                    token = Some(v.clone());
+                    i += 2;
+                } else {
+                    eprintln!("error: `--token` requires a value");
+                    process::exit(2);
+                }
+            }
+            "--tls-mode" => {
+                if let Some(v) = flags.get(i + 1) {
+                    tls_mode = TlsMode::parse(v).unwrap_or_else(|e| {
+                        eprintln!("error: invalid `--tls-mode`: {e}");
+                        process::exit(2);
+                    });
+                    i += 2;
+                } else {
+                    eprintln!("error: `--tls-mode` requires a value");
+                    process::exit(2);
+                }
+            }
+            "--ca-cert" => {
+                if let Some(v) = flags.get(i + 1) {
+                    ca_cert = Some(v.clone());
+                    i += 2;
+                } else {
+                    eprintln!("error: `--ca-cert` requires a value");
+                    process::exit(2);
+                }
+            }
             "--timeout" => {
                 if let Some(v) = flags.get(i + 1) {
                     timeout_secs = v.parse::<u64>().unwrap_or_else(|_| {
@@ -1275,6 +1387,7 @@ pub(crate) fn cmd_stream_load(file_path: &Path, flags: &[String]) {
         fe_port,
         user,
         password,
+        bearer_token: token,
         database: db,
         table: tbl,
         label: resolved_label,
@@ -1282,9 +1395,20 @@ pub(crate) fn cmd_stream_load(file_path: &Path, flags: &[String]) {
         columns,
         format,
         timeout_secs,
+        tls: TlsConfig {
+            mode: tls_mode,
+            ca_cert_path: ca_cert,
+            ..TlsConfig::default()
+        },
+        redirect_host_override: None,
     };
 
     if dry_run {
+        let scheme = if cfg.tls.mode != TlsMode::Disable {
+            "https"
+        } else {
+            "http"
+        };
         let mut map = BTreeMap::new();
         map.insert(
             "status".to_string(),
@@ -1293,7 +1417,7 @@ pub(crate) fn cmd_stream_load(file_path: &Path, flags: &[String]) {
         map.insert(
             "url".to_string(),
             JsonValue::String(format!(
-                "http://{}:{}/api/{}/{}/_stream_load",
+                "{scheme}://{}:{}/api/{}/{}/_stream_load",
                 cfg.fe_host, cfg.fe_port, cfg.database, cfg.table
             )),
         );
@@ -1423,7 +1547,9 @@ pub(crate) fn cmd_gc(flags: &[String]) {
         model: String::new(),
         doris_profile: None,
         compute_group: None,
+        concurrency_group: None,
         task_queue: "karst-env-apply".to_string(),
+        depends_on: Vec::new(),
         write_semantics: "ddl".to_string(),
         retry_safe: true,
         sql: String::new(),
@@ -1446,6 +1572,7 @@ pub(crate) fn cmd_gc(flags: &[String]) {
 
 pub(crate) fn cmd_cancel_step(flags: &[String]) {
     let mut connection_id: Option<u32> = None;
+    let mut query_tag: Option<String> = None;
     let mut dry_run = false;
     let mut doris = DorisCliOpts::default();
 
@@ -1466,6 +1593,15 @@ pub(crate) fn cmd_cancel_step(flags: &[String]) {
                     process::exit(2);
                 }
             }
+            "--query-tag" => {
+                if let Some(v) = flags.get(i + 1) {
+                    query_tag = Some(v.clone());
+                    i += 2;
+                } else {
+                    eprintln!("error: `--query-tag` requires a value");
+                    process::exit(2);
+                }
+            }
             "--dry-run" => {
                 dry_run = true;
                 i += 1;
@@ -1477,22 +1613,36 @@ pub(crate) fn cmd_cancel_step(flags: &[String]) {
         }
     }
 
-    let Some(conn_id) = connection_id else {
-        eprintln!("error: `cancel-step` requires `--connection-id <id>`");
+    if connection_id.is_none() && query_tag.is_none() {
+        eprintln!("error: `cancel-step` requires `--connection-id <id>` or `--query-tag <tag>`");
         process::exit(2);
-    };
+    }
     if !dry_run && doris.host.is_none() {
         eprintln!("error: `cancel-step` requires either `--dry-run` or `--doris-host <host>`");
         process::exit(2);
     }
 
     let mut exec = open_executor(dry_run, &doris);
-    if let Err(e) = cancel_temporal_step(exec.as_mut(), conn_id) {
-        eprintln!("cancel-step error: {e}");
-        process::exit(1);
+    let mode_label = if dry_run { "dry-run" } else { "live" };
+    if let Some(conn_id) = connection_id {
+        if let Err(e) = cancel_temporal_step(exec.as_mut(), conn_id) {
+            eprintln!("cancel-step error: {e}");
+            process::exit(1);
+        }
+        println!("Cancelled query connection {conn_id} ({mode_label})");
+    } else if let Some(tag) = query_tag {
+        match cancel_temporal_step_by_tag(exec.as_mut(), &tag) {
+            Ok(ids) => {
+                println!(
+                    "Cancelled {} matching query connection(s) for tag `{tag}` ({mode_label}): {:?}",
+                    ids.len(),
+                    ids
+                );
+            }
+            Err(e) => {
+                eprintln!("cancel-step error: {e}");
+                process::exit(1);
+            }
+        }
     }
-    println!(
-        "Cancelled query connection {conn_id} ({})",
-        if dry_run { "dry-run" } else { "live" }
-    );
 }

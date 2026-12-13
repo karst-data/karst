@@ -1,14 +1,18 @@
+use std::fs;
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpListener;
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use karst_adapter_doris::{
-    detect_doris_drift_from_ddl, mysql_native_password_scramble, poll_alter_table_column,
-    stream_load, AlterJobState, AlterPollConfig, DorisMysqlConfig, DorisMysqlExecutor,
-    DorisViewEnv, DriftStatus, IcebergBranchWapEnv, MockSqlExecutor, QueryResult, SqlExecutor,
-    StreamLoadConfig, StreamLoadFormat, VirtualEnvBinding, VirtualEnvStrategy,
+    caching_sha2_password_scramble, detect_doris_drift_from_ddl, mysql_native_password_scramble,
+    poll_alter_table_column, stream_load, AlterJobState, AlterPollConfig, DorisAuthMethod,
+    DorisMysqlConfig, DorisMysqlExecutor, DorisViewEnv, DriftStatus, IcebergBranchWapEnv,
+    MockSqlExecutor, QueryResult, SqlExecutor, StreamLoadConfig, StreamLoadFormat, TlsConfig,
+    TlsMode, VirtualEnvBinding, VirtualEnvStrategy,
 };
+use karst_net::tls::{accept_tls_stream, build_server_config_from_pem};
 use karst_semantics::{ColumnMeta, DataType};
 use karst_syntax::ast::{
     DorisBuckets, DorisDistribution, DorisIndex, DorisKeyModel, DorisKeyType, DorisStorageSpec,
@@ -16,7 +20,7 @@ use karst_syntax::ast::{
 };
 use karst_syntax::{parse_file, Span};
 
-fn mysql_write_pkt(stream: &mut TcpStream, seq: u8, payload: &[u8]) {
+fn mysql_write_pkt(stream: &mut impl Write, seq: u8, payload: &[u8]) {
     let len = payload.len();
     let hdr = [
         (len & 0xff) as u8,
@@ -29,7 +33,7 @@ fn mysql_write_pkt(stream: &mut TcpStream, seq: u8, payload: &[u8]) {
     stream.flush().unwrap();
 }
 
-fn mysql_read_pkt(stream: &mut TcpStream) -> (u8, Vec<u8>) {
+fn mysql_read_pkt(stream: &mut impl Read) -> (u8, Vec<u8>) {
     let mut hdr = [0u8; 4];
     stream.read_exact(&mut hdr).unwrap();
     let len = (hdr[0] as usize) | ((hdr[1] as usize) << 8) | ((hdr[2] as usize) << 16);
@@ -133,6 +137,7 @@ fn mysql_wire_handshake_query_and_kill() {
         password: "doris_secret".to_string(),
         database: Some("silver".to_string()),
         timeout_secs: 5,
+        ..DorisMysqlConfig::default()
     })
     .expect("connect to mock MySQL FE");
     assert_eq!(exec.connection_id(), Some(700));
@@ -209,7 +214,7 @@ fn stream_load_follows_307_redirect_to_be() {
         let mut buf = [0u8; 4096];
         let _ = stream.read(&mut buf).unwrap();
         let redirect = format!(
-            "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://{be_addr}/api/bronze/seed_codes/_stream_load\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://root:@{be_addr}/api/bronze/seed_codes/_stream_load\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
         );
         stream.write_all(redirect.as_bytes()).unwrap();
         stream.flush().unwrap();
@@ -227,6 +232,7 @@ fn stream_load_follows_307_redirect_to_be() {
         columns: vec!["code".to_string(), "name".to_string()],
         format: StreamLoadFormat::Csv,
         timeout_secs: 5,
+        ..StreamLoadConfig::default()
     };
 
     let resp = stream_load(&cfg, b"US,United States\nCA,Canada\n").unwrap();
@@ -405,6 +411,7 @@ fn virtual_env_doris_and_iceberg_wap_round_trip() {
         watermark_column: Some("event_ts".to_string()),
         view_cutoff_ts: Some("2026-11-29 00:00:00".to_string()),
         columns: vec!["event_id".to_string(), "event_ts".to_string()],
+        rollback_tag: None,
     };
 
     let doris_env = DorisViewEnv;
@@ -444,17 +451,34 @@ fn virtual_env_doris_and_iceberg_wap_round_trip() {
         watermark_column: None,
         view_cutoff_ts: None,
         columns: vec!["order_id".to_string()],
+        rollback_tag: None,
     };
     let prod_stmts = wap_env.promote(&mut mock, &[prod_binding]).unwrap();
-    assert_eq!(prod_stmts.len(), 2);
-    assert!(prod_stmts[0].contains("CREATE OR REPLACE TAG wap_prod_latest"));
+    assert_eq!(prod_stmts.len(), 3);
+    assert!(prod_stmts[0].contains("FAST FORWARD 'main' TO 'wap_prod'"));
+    assert!(prod_stmts[1].contains("CREATE OR REPLACE TAG wap_prod_latest"));
+    assert!(prod_stmts[2].contains("CREATE OR REPLACE VIEW lakehouse.prod_silver.orders"));
     for sql in &prod_stmts {
         let p = parse_file(sql);
         assert!(
             p.diagnostics.is_empty(),
-            "prod WAP SQL `{sql}` failed parse"
+            "prod WAP SQL `{sql}` failed parse: {:?}",
+            p.diagnostics
         );
     }
+
+    let rollback_sql =
+        wap_env.render_rollback_sql("lakehouse.mesh__silver.orders__xyz", "wap_prod_latest");
+    assert_eq!(
+        rollback_sql,
+        "ALTER TABLE lakehouse.mesh__silver.orders__xyz FAST FORWARD 'main' TO 'wap_prod_latest';"
+    );
+    let p_rb = parse_file(&rollback_sql);
+    assert!(
+        p_rb.diagnostics.is_empty(),
+        "rollback SQL `{rollback_sql}` failed parse: {:?}",
+        p_rb.diagnostics
+    );
 }
 
 #[test]
@@ -1058,4 +1082,358 @@ ALTER TABLE internal.tenant_demo.patients ADD COLUMN golden_overrides ARRAY<STRU
             ),
         ])))
     );
+}
+
+const DORIS_TEST_CA_PEM: &str = "\
+-----BEGIN CERTIFICATE-----
+MIIBljCCATugAwIBAgIUENaVgTsIg+giM6/NlyEIO7SsQmcwCgYIKoZIzj0EAwIw
+GDEWMBQGA1UEAwwNS2Fyc3QgVGVzdCBDQTAeFw0yNjEyMTMyMDIyMTlaFw00NjEy
+MDgyMDIyMTlaMBgxFjAUBgNVBAMMDUthcnN0IFRlc3QgQ0EwWTATBgcqhkjOPQIB
+BggqhkjOPQMBBwNCAAShU7IYEfKvTnHefNyPYW2IG0pi1TXnPYylnxWp82sKncjZ
+zqRurtLfPcyQlMvmSyNjB62KdzEWi3Gp4eV88ngEo2MwYTAdBgNVHQ4EFgQUNauy
+YFoWNz3KfoOkZSCD8p19gJwwHwYDVR0jBBgwFoAUNauyYFoWNz3KfoOkZSCD8p19
+gJwwDwYDVR0TAQH/BAUwAwEB/zAOBgNVHQ8BAf8EBAMCAQYwCgYIKoZIzj0EAwID
+SQAwRgIhAJSw1QdT4cdLMK33Q66fvnUV0b/JDAkbJU0EOY0rN2qSAiEAmBWtSGfe
+YFrw0rPBwXYSukl6Jdb/KUU33nchlZi9M5I=
+-----END CERTIFICATE-----
+";
+
+const DORIS_TEST_CERT_PEM: &str = "\
+-----BEGIN CERTIFICATE-----
+MIIBwDCCAWegAwIBAgIUSU0wAekTjL8shFAp2VM+gsLS9/wwCgYIKoZIzj0EAwIw
+GDEWMBQGA1UEAwwNS2Fyc3QgVGVzdCBDQTAeFw0yNjEyMTMyMDIyMTlaFw00NjEy
+MDgyMDIyMTlaMBQxEjAQBgNVBAMMCWxvY2FsaG9zdDBZMBMGByqGSM49AgEGCCqG
+SM49AwEHA0IABErhbBxS/zpmkwv1tQ+vPBqFBeFXUc7q8d5J0NdURvyQRSeFWRqF
+Lw+LImz+5Dodg+NXRHZjFQw0dz2Pgj1xUQujgZIwgY8wDAYDVR0TAQH/BAIwADAO
+BgNVHQ8BAf8EBAMCB4AwEwYDVR0lBAwwCgYIKwYBBQUHAwEwGgYDVR0RBBMwEYIJ
+bG9jYWxob3N0hwR/AAABMB0GA1UdDgQWBBRTXPmt3JjtvxDW9lj0QYAY8+2AEjAf
+BgNVHSMEGDAWgBQ1q7JgWhY3Pcp+g6RlIIPynX2AnDAKBggqhkjOPQQDAgNHADBE
+AiAhfvoyAWNI91Fky1V9zd332YVKf9/0FrbIPZvmtRrBlgIgK9xqVaDOu2WFZeGZ
+jBjhLK6OqRnBPV9EyDGHP7P5Xws=
+-----END CERTIFICATE-----
+";
+
+const DORIS_TEST_KEY_PEM: &str = "\
+-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQg+DIKg1SaoUkmeLoG
+QjCeC2pt0j0mK2iFnUTX24JImCOhRANCAARK4WwcUv86ZpML9bUPrzwahQXhV1HO
+6vHeSdDXVEb8kEUnhVkahS8PiyJs/uQ6HYPjV0R2YxUMNHc9j4I9cVEL
+-----END PRIVATE KEY-----
+";
+
+fn build_handshake_v10_with_caps(
+    conn_id: u32,
+    scramble: &[u8; 20],
+    caps: u32,
+    plugin: &str,
+) -> Vec<u8> {
+    let mut g = Vec::new();
+    g.push(10);
+    g.extend_from_slice(b"8.0.36-Doris-4.0\0");
+    g.extend_from_slice(&conn_id.to_le_bytes());
+    g.extend_from_slice(&scramble[..8]);
+    g.push(0);
+    g.extend_from_slice(&(caps as u16).to_le_bytes());
+    g.push(33);
+    g.extend_from_slice(&2u16.to_le_bytes());
+    g.extend_from_slice(&((caps >> 16) as u16).to_le_bytes());
+    g.push(21);
+    g.extend_from_slice(&[0u8; 10]);
+    g.extend_from_slice(&scramble[8..20]);
+    g.push(0);
+    g.extend_from_slice(plugin.as_bytes());
+    g.push(0);
+    g
+}
+
+#[test]
+fn mysql_tls_caching_sha2_fast_and_full_auth_with_session_vars() {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(1);
+    let ca_path = std::env::temp_dir().join(format!("karst_doris_ca_{nanos}.pem"));
+    fs::write(&ca_path, DORIS_TEST_CA_PEM).unwrap();
+    let server_cfg = build_server_config_from_pem(DORIS_TEST_CERT_PEM, DORIS_TEST_KEY_PEM).unwrap();
+
+    for full_auth in [false, true] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let scfg = Arc::clone(&server_cfg);
+        let session_queries = Arc::new(Mutex::new(Vec::<String>::new()));
+        let sq_bg = Arc::clone(&session_queries);
+
+        let srv = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let scramble: [u8; 20] = *b"0123456789abcdefghij";
+            let caps: u32 = 1 | 512 | 0x0800 | 32768 | (1 << 19);
+            let greeting =
+                build_handshake_v10_with_caps(888, &scramble, caps, "caching_sha2_password");
+            mysql_write_pkt(&mut stream, 0, &greeting);
+
+            // Expect SSLRequest on seq 1
+            let (seq1, ssl_pkt) = mysql_read_pkt(&mut stream);
+            assert_eq!(seq1, 1);
+            assert_eq!(ssl_pkt.len(), 32);
+            let req_caps = u32::from_le_bytes([ssl_pkt[0], ssl_pkt[1], ssl_pkt[2], ssl_pkt[3]]);
+            assert_ne!(req_caps & 0x0800, 0);
+
+            let mut tls = accept_tls_stream(scfg, stream).unwrap();
+
+            // Expect HandshakeResponse41 on seq 2
+            let (seq2, auth_pkt) = mysql_read_pkt(&mut tls);
+            assert_eq!(seq2, 2);
+            let resp_caps =
+                u32::from_le_bytes([auth_pkt[0], auth_pkt[1], auth_pkt[2], auth_pkt[3]]);
+            assert_ne!(resp_caps & 0x0800, 0);
+            let user_start = 32;
+            assert_eq!(&auth_pkt[user_start..user_start + 5], b"root\0");
+            assert_eq!(auth_pkt[user_start + 5], 32);
+            let expected_sha2 = caching_sha2_password_scramble("doris_sha2_pw", &scramble);
+            assert_eq!(&auth_pkt[user_start + 6..user_start + 38], &expected_sha2);
+
+            if full_auth {
+                // AuthMoreData 0x04 -> expect cleartext password over TLS
+                mysql_write_pkt(&mut tls, 3, &[0x01, 0x04]);
+                let (seq4, pw_pkt) = mysql_read_pkt(&mut tls);
+                assert_eq!(seq4, 4);
+                assert_eq!(pw_pkt, b"doris_sha2_pw\0");
+                mysql_write_pkt(&mut tls, 5, &[0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00]);
+            } else {
+                // AuthMoreData 0x03 -> followed by OK
+                mysql_write_pkt(&mut tls, 3, &[0x01, 0x03]);
+                mysql_write_pkt(&mut tls, 4, &[0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00]);
+            }
+
+            for _ in 0..2 {
+                let (_, cmd) = mysql_read_pkt(&mut tls);
+                assert_eq!(cmd[0], 0x03);
+                sq_bg
+                    .lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&cmd[1..]).to_string());
+                mysql_write_pkt(&mut tls, 1, &[0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00]);
+            }
+        });
+
+        let exec = DorisMysqlExecutor::connect(DorisMysqlConfig {
+            host: addr.ip().to_string(),
+            port: addr.port(),
+            user: "root".to_string(),
+            password: "doris_sha2_pw".to_string(),
+            timeout_secs: 5,
+            tls: TlsConfig {
+                mode: TlsMode::VerifyFull,
+                ca_cert_path: Some(ca_path.to_string_lossy().to_string()),
+                ..TlsConfig::default()
+            },
+            auth_method: DorisAuthMethod::Auto,
+            session_vars: vec![
+                ("query_timeout".to_string(), "300".to_string()),
+                ("workload_group".to_string(), "etl".to_string()),
+            ],
+            ..DorisMysqlConfig::default()
+        })
+        .expect("TLS caching_sha2_password connect");
+        assert_eq!(exec.connection_id(), Some(888));
+        srv.join().unwrap();
+
+        let recorded = session_queries.lock().unwrap();
+        assert_eq!(
+            recorded.as_slice(),
+            &["SET query_timeout = 300", "SET workload_group = 'etl'"]
+        );
+    }
+
+    let _ = fs::remove_file(ca_path);
+}
+
+#[test]
+fn mysql_jwt_clear_password_requires_tls_and_works_on_auth_switch() {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(2);
+    let ca_path = std::env::temp_dir().join(format!("karst_doris_jwt_ca_{nanos}.pem"));
+    fs::write(&ca_path, DORIS_TEST_CA_PEM).unwrap();
+    let server_cfg = build_server_config_from_pem(DORIS_TEST_CERT_PEM, DORIS_TEST_KEY_PEM).unwrap();
+
+    // 1. Plaintext JWT auth must be rejected client-side before sending token
+    let plain_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let plain_addr = plain_listener.local_addr().unwrap();
+    let plain_srv = thread::spawn(move || {
+        let (mut stream, _) = plain_listener.accept().unwrap();
+        let scramble = *b"abcdefghijklmnopqrst";
+        let caps: u32 = 1 | 512 | 32768 | (1 << 19);
+        let greeting = build_handshake_v10_with_caps(901, &scramble, caps, "mysql_clear_password");
+        mysql_write_pkt(&mut stream, 0, &greeting);
+    });
+    let err = DorisMysqlExecutor::connect(DorisMysqlConfig {
+        host: plain_addr.ip().to_string(),
+        port: plain_addr.port(),
+        user: "jwt_user".to_string(),
+        password: "eyJhbGciOiJSUzI1NiJ9.payload.sig".to_string(),
+        auth_method: DorisAuthMethod::ClearPasswordJwt,
+        ..DorisMysqlConfig::default()
+    })
+    .unwrap_err();
+    assert!(err.contains("requires TLS"), "{err}");
+    plain_srv.join().unwrap();
+
+    // 2. TLS + AuthSwitchRequest -> mysql_clear_password succeeds
+    let tls_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let tls_addr = tls_listener.local_addr().unwrap();
+    let srv = thread::spawn(move || {
+        let (mut stream, _) = tls_listener.accept().unwrap();
+        let scramble = *b"abcdefghijklmnopqrst";
+        let caps: u32 = 1 | 512 | 0x0800 | 32768 | (1 << 19);
+        let greeting = build_handshake_v10_with_caps(902, &scramble, caps, "mysql_native_password");
+        mysql_write_pkt(&mut stream, 0, &greeting);
+        let (_, _) = mysql_read_pkt(&mut stream); // SSLRequest
+        let mut tls = accept_tls_stream(server_cfg, stream).unwrap();
+        let (_, _) = mysql_read_pkt(&mut tls); // HandshakeResponse41
+
+        let mut switch_pkt = vec![0xFE];
+        switch_pkt.extend_from_slice(b"mysql_clear_password\0");
+        switch_pkt.extend_from_slice(&scramble);
+        mysql_write_pkt(&mut tls, 3, &switch_pkt);
+
+        let (seq4, jwt_pkt) = mysql_read_pkt(&mut tls);
+        assert_eq!(seq4, 4);
+        assert_eq!(jwt_pkt, b"eyJhbGciOiJSUzI1NiJ9.payload.sig\0");
+        mysql_write_pkt(&mut tls, 5, &[0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00]);
+    });
+
+    let exec = DorisMysqlExecutor::connect(DorisMysqlConfig {
+        host: tls_addr.ip().to_string(),
+        port: tls_addr.port(),
+        user: "jwt_user".to_string(),
+        password: "eyJhbGciOiJSUzI1NiJ9.payload.sig".to_string(),
+        tls: TlsConfig {
+            mode: TlsMode::VerifyFull,
+            ca_cert_path: Some(ca_path.to_string_lossy().to_string()),
+            ..TlsConfig::default()
+        },
+        ..DorisMysqlConfig::default()
+    })
+    .expect("TLS JWT auth switch connect");
+    assert_eq!(exec.connection_id(), Some(902));
+    srv.join().unwrap();
+
+    let _ = fs::remove_file(ca_path);
+}
+
+#[test]
+fn stream_load_https_100_continue_redirect_and_bearer_auth() {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(3);
+    let ca_path = std::env::temp_dir().join(format!("karst_sl_ca_{nanos}.pem"));
+    fs::write(&ca_path, DORIS_TEST_CA_PEM).unwrap();
+    let server_cfg = build_server_config_from_pem(DORIS_TEST_CERT_PEM, DORIS_TEST_KEY_PEM).unwrap();
+
+    let be_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let be_addr = be_listener.local_addr().unwrap();
+    let fe_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let fe_addr = fe_listener.local_addr().unwrap();
+
+    let be_scfg = Arc::clone(&server_cfg);
+    let be_thread = thread::spawn(move || {
+        let (stream, _) = be_listener.accept().unwrap();
+        let mut tls = accept_tls_stream(be_scfg, stream).unwrap();
+        let mut raw = Vec::new();
+        let mut buf = [0u8; 4096];
+        let head_end;
+        loop {
+            let n = tls.read(&mut buf).unwrap();
+            raw.extend_from_slice(&buf[..n]);
+            if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                head_end = pos;
+                break;
+            }
+        }
+        let head = String::from_utf8_lossy(&raw[..head_end]).to_string();
+        assert!(head.contains("Authorization: Bearer jwt-sl-token"));
+        assert!(head.contains("Expect: 100-continue"));
+        assert_eq!(raw.len(), head_end + 4); // Payload not sent before 100 Continue!
+
+        tls.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").unwrap();
+        tls.flush().unwrap();
+
+        let cl: usize = head
+            .lines()
+            .find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                k.eq_ignore_ascii_case("content-length")
+                    .then(|| v.trim().parse().ok())
+                    .flatten()
+            })
+            .unwrap();
+        let mut body = Vec::new();
+        while body.len() < cl {
+            let n = tls.read(&mut buf).unwrap();
+            if n == 0 {
+                break;
+            }
+            body.extend_from_slice(&buf[..n]);
+        }
+        assert_eq!(String::from_utf8_lossy(&body[..cl]), "[{\"id\":1}]");
+
+        let json_resp = r#"{"TxnId": 555, "Label": "karst_https_1", "Status": "Success", "Message": "OK", "NumberLoadedRows": 1, "NumberFilteredRows": 0}"#;
+        let http_resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json_resp}",
+            json_resp.len()
+        );
+        tls.write_all(http_resp.as_bytes()).unwrap();
+        tls.flush().unwrap();
+    });
+
+    let fe_thread = thread::spawn(move || {
+        let (stream, _) = fe_listener.accept().unwrap();
+        let mut tls = accept_tls_stream(server_cfg, stream).unwrap();
+        let mut raw = Vec::new();
+        let mut buf = [0u8; 4096];
+        let head_end;
+        loop {
+            let n = tls.read(&mut buf).unwrap();
+            raw.extend_from_slice(&buf[..n]);
+            if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                head_end = pos;
+                break;
+            }
+        }
+        // FE must receive redirect cleanly without client streaming body before 307
+        assert_eq!(raw.len(), head_end + 4);
+        let redirect = format!(
+            "HTTP/1.1 307 Temporary Redirect\r\nLocation: https://{be_addr}/api/silver/events/_stream_load\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        tls.write_all(redirect.as_bytes()).unwrap();
+        tls.flush().unwrap();
+    });
+
+    let cfg = StreamLoadConfig {
+        fe_host: fe_addr.ip().to_string(),
+        fe_port: fe_addr.port(),
+        bearer_token: Some("jwt-sl-token".to_string()),
+        database: "silver".to_string(),
+        table: "events".to_string(),
+        label: "karst_https_1".to_string(),
+        format: StreamLoadFormat::Json,
+        timeout_secs: 5,
+        tls: TlsConfig {
+            mode: TlsMode::VerifyFull,
+            ca_cert_path: Some(ca_path.to_string_lossy().to_string()),
+            ..TlsConfig::default()
+        },
+        ..StreamLoadConfig::default()
+    };
+
+    let resp = stream_load(&cfg, b"[{\"id\":1}]").expect("HTTPS Stream Load succeeds");
+    fe_thread.join().unwrap();
+    be_thread.join().unwrap();
+    assert_eq!(resp.txn_id, Some(555));
+    assert_eq!(resp.number_loaded_rows, 1);
+
+    let _ = fs::remove_file(ca_path);
 }

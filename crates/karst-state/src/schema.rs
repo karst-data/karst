@@ -1,6 +1,13 @@
-//! 5-table `StateStore` DDL matching `docs/ARCHITECTURE.md`.
+//! 5-table `StateStore` DDL + schema migration ledger matching `docs/ARCHITECTURE.md`.
+
+pub const CURRENT_SCHEMA_VERSION: i64 = 2;
 
 pub const SCHEMA_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS karst_schema_migrations (
+    version               INTEGER PRIMARY KEY,
+    applied_at            INTEGER NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS snapshots (
     snapshot_id           TEXT PRIMARY KEY,
     model_name            TEXT NOT NULL,
@@ -11,7 +18,10 @@ CREATE TABLE IF NOT EXISTS snapshots (
     physical_targets_json TEXT NOT NULL,
     schema_json           TEXT NOT NULL,
     upstream_ids_json     TEXT NOT NULL,
-    created_at            INTEGER NOT NULL
+    created_at            INTEGER NOT NULL,
+    change_category       TEXT,
+    parent_snapshot_id    TEXT,
+    storage_header_sql    TEXT
 );
 
 CREATE TABLE IF NOT EXISTS environments (
@@ -23,11 +33,12 @@ CREATE TABLE IF NOT EXISTS environments (
 );
 
 CREATE TABLE IF NOT EXISTS environment_bindings (
-    env_name              TEXT NOT NULL,
-    model_name            TEXT NOT NULL,
-    snapshot_id           TEXT NOT NULL REFERENCES snapshots(snapshot_id),
-    virtual_ref           TEXT NOT NULL,
-    view_cutoff_ts        INTEGER,
+    env_name                TEXT NOT NULL,
+    model_name              TEXT NOT NULL,
+    snapshot_id             TEXT NOT NULL REFERENCES snapshots(snapshot_id),
+    virtual_ref             TEXT NOT NULL,
+    view_cutoff_ts          INTEGER,
+    physical_table_override TEXT,
     PRIMARY KEY (env_name, model_name)
 );
 
@@ -52,4 +63,7 @@ CREATE TABLE IF NOT EXISTS plans (
     created_at            INTEGER NOT NULL,
     completed_at          INTEGER
 );
+
+INSERT OR IGNORE INTO karst_schema_migrations (version, applied_at) VALUES (1, 0);
+INSERT OR IGNORE INTO karst_schema_migrations (version, applied_at) VALUES (2, 0);
 "#;

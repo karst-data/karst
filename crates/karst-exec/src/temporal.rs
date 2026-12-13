@@ -41,7 +41,9 @@ pub struct TemporalStepRequest {
     pub model: String,
     pub doris_profile: Option<String>,
     pub compute_group: Option<String>,
+    pub concurrency_group: Option<String>,
     pub task_queue: String,
+    pub depends_on: Vec<String>,
     pub write_semantics: String,
     pub retry_safe: bool,
     pub sql: String,
@@ -92,8 +94,21 @@ impl TemporalStepRequest {
             opt_str_json(&self.compute_group),
         );
         map.insert(
+            "concurrency_group".to_string(),
+            opt_str_json(&self.concurrency_group),
+        );
+        map.insert(
             "task_queue".to_string(),
             JsonValue::String(self.task_queue.clone()),
+        );
+        map.insert(
+            "depends_on".to_string(),
+            JsonValue::Array(
+                self.depends_on
+                    .iter()
+                    .map(|d| JsonValue::String(d.clone()))
+                    .collect(),
+            ),
         );
         map.insert(
             "write_semantics".to_string(),
@@ -126,6 +141,17 @@ impl TemporalStepRequest {
         };
         let opt_str = |k: &str| json.get(k).and_then(JsonValue::as_str).map(str::to_string);
 
+        let depends_on = json
+            .get("depends_on")
+            .and_then(JsonValue::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+
         Ok(Self {
             plan_id: req_str("plan_id")?,
             workflow_id: req_str("workflow_id")?,
@@ -139,7 +165,9 @@ impl TemporalStepRequest {
             model: req_str("model")?,
             doris_profile: opt_str("doris_profile"),
             compute_group: opt_str("compute_group"),
+            concurrency_group: opt_str("concurrency_group"),
             task_queue: req_str("task_queue")?,
+            depends_on,
             write_semantics: req_str("write_semantics")?,
             retry_safe: json
                 .get("retry_safe")
@@ -226,6 +254,7 @@ pub fn extract_temporal_step_requests(
     let mut out = Vec::with_capacity(plan.steps.len());
     for step in &plan.steps {
         let step_id = step.step_id().to_string();
+        let depends_on = step.depends_on().to_vec();
         let sql = sql_by_step
             .get(&step_id)
             .map(|v| v.join("\n"))
@@ -250,7 +279,9 @@ pub fn extract_temporal_step_requests(
                     model: model.clone(),
                     doris_profile: doris_profile.map(str::to_string),
                     compute_group: cg.clone(),
+                    concurrency_group: cg.clone(),
                     task_queue: task_queue_for_step(base_task_queue, cg.as_deref()),
+                    depends_on,
                     write_semantics: "ddl".to_string(),
                     retry_safe: true,
                     sql,
@@ -280,11 +311,45 @@ pub fn extract_temporal_step_requests(
                     model: model.clone(),
                     doris_profile: doris_profile.map(str::to_string),
                     compute_group: cg.clone(),
+                    concurrency_group: cg.clone(),
                     task_queue: task_queue_for_step(base_task_queue, cg.as_deref()),
+                    depends_on,
                     write_semantics: "ddl".to_string(),
                     retry_safe: true,
                     sql,
                     physical_table: Some(physical_table.clone()),
+                    audit_expr: None,
+                    tier: Some("primary".to_string()),
+                    start_ts: None,
+                    end_ts: None,
+                    snapshot_id: pm.map(|p| p.fingerprints.snapshot_id.clone()),
+                    plan_json: None,
+                });
+            }
+            PlanStep::PrepareWapBranch {
+                model,
+                iceberg_table,
+                ..
+            } => {
+                let pm = planned_by_name.get(model.as_str()).copied();
+                let cg = pm.and_then(|p| p.compute_group.clone());
+                out.push(TemporalStepRequest {
+                    plan_id: plan.plan_id.clone(),
+                    workflow_id: workflow_id.to_string(),
+                    env_name: plan.env.clone(),
+                    expected_env_epoch,
+                    step_id,
+                    step_kind: "PrepareWapBranch".to_string(),
+                    model: model.clone(),
+                    doris_profile: doris_profile.map(str::to_string),
+                    compute_group: cg.clone(),
+                    concurrency_group: cg.clone(),
+                    task_queue: task_queue_for_step(base_task_queue, cg.as_deref()),
+                    depends_on,
+                    write_semantics: "ddl".to_string(),
+                    retry_safe: true,
+                    sql,
+                    physical_table: Some(iceberg_table.clone()),
                     audit_expr: None,
                     tier: Some("primary".to_string()),
                     start_ts: None,
@@ -309,7 +374,9 @@ pub fn extract_temporal_step_requests(
                     model: s.model.clone(),
                     doris_profile: doris_profile.map(str::to_string),
                     compute_group: cg.clone(),
+                    concurrency_group: cg.clone(),
                     task_queue: task_queue_for_step(base_task_queue, cg.as_deref()),
+                    depends_on,
                     write_semantics: s.write_semantics.as_str().to_string(),
                     retry_safe: is_retry_safe(s.write_semantics),
                     sql,
@@ -338,7 +405,9 @@ pub fn extract_temporal_step_requests(
                     model: s.model.clone(),
                     doris_profile: doris_profile.map(str::to_string),
                     compute_group: cg.clone(),
+                    concurrency_group: cg.clone(),
                     task_queue: task_queue_for_step(base_task_queue, cg.as_deref()),
+                    depends_on,
                     write_semantics: s.write_semantics.as_str().to_string(),
                     retry_safe: is_retry_safe(s.write_semantics),
                     sql,
@@ -366,7 +435,9 @@ pub fn extract_temporal_step_requests(
                     model: model.clone(),
                     doris_profile: doris_profile.map(str::to_string),
                     compute_group: cg.clone(),
+                    concurrency_group: cg.clone(),
                     task_queue: task_queue_for_step(base_task_queue, cg.as_deref()),
+                    depends_on,
                     write_semantics: "overwrite_partition".to_string(),
                     retry_safe: true,
                     sql,
@@ -394,7 +465,9 @@ pub fn extract_temporal_step_requests(
                     model: model.clone(),
                     doris_profile: doris_profile.map(str::to_string),
                     compute_group: cg.clone(),
+                    concurrency_group: cg.clone(),
                     task_queue: task_queue_for_step(base_task_queue, cg.as_deref()),
+                    depends_on,
                     write_semantics: "refresh_mtmv".to_string(),
                     retry_safe: true,
                     sql,
@@ -412,9 +485,15 @@ pub fn extract_temporal_step_requests(
             } => {
                 let pm = planned_by_name.get(model.as_str()).copied();
                 let cg = pm.and_then(|p| p.compute_group.clone());
-                let candidate_tbl = pm
-                    .and_then(|p| p.physical_targets.first())
-                    .map_or_else(|| model.clone(), |pt| pt.table_fqn.clone());
+                let first_target = pm.and_then(|p| p.physical_targets.first());
+                let base_tbl =
+                    first_target.map_or_else(|| model.clone(), |pt| pt.table_fqn.clone());
+                let candidate_tbl = match (plan.wap_branch.as_deref(), first_target) {
+                    (Some(branch), Some(pt)) if pt.storage_kind == "iceberg" => {
+                        format!("{base_tbl}@branch({branch})")
+                    }
+                    _ => base_tbl,
+                };
                 let audit_sql =
                     compile_audit_sql(&candidate_tbl, audit_expr, &project.audits).unwrap_or(sql);
                 out.push(TemporalStepRequest {
@@ -427,7 +506,9 @@ pub fn extract_temporal_step_requests(
                     model: model.clone(),
                     doris_profile: doris_profile.map(str::to_string),
                     compute_group: cg.clone(),
+                    concurrency_group: cg.clone(),
                     task_queue: task_queue_for_step(base_task_queue, cg.as_deref()),
+                    depends_on,
                     write_semantics: "view_only".to_string(),
                     retry_safe: true,
                     sql: audit_sql,
@@ -457,7 +538,9 @@ pub fn extract_temporal_step_requests(
                     model: model.clone(),
                     doris_profile: doris_profile.map(str::to_string),
                     compute_group: cg.clone(),
+                    concurrency_group: cg.clone(),
                     task_queue: task_queue_for_step(base_task_queue, cg.as_deref()),
+                    depends_on,
                     write_semantics: "full_replace".to_string(),
                     retry_safe: true,
                     sql,
@@ -481,7 +564,9 @@ pub fn extract_temporal_step_requests(
                     model: env.clone(),
                     doris_profile: doris_profile.map(str::to_string),
                     compute_group: None,
+                    concurrency_group: None,
                     task_queue: base_task_queue.to_string(),
+                    depends_on,
                     write_semantics: "view_only".to_string(),
                     retry_safe: true,
                     sql,
@@ -520,7 +605,9 @@ pub fn extract_temporal_step_requests(
                     model: model.clone(),
                     doris_profile: doris_profile.map(str::to_string),
                     compute_group: cg.clone(),
+                    concurrency_group: cg.clone(),
                     task_queue: task_queue_for_step(base_task_queue, cg.as_deref()),
+                    depends_on,
                     write_semantics: "overwrite_partition".to_string(),
                     retry_safe: true,
                     sql,
@@ -1033,6 +1120,84 @@ pub fn cancel_temporal_step(
     connection_id: u32,
 ) -> Result<(), String> {
     sql_exec.kill_query(connection_id)
+}
+
+/// Format a structured single-line JSON event emitted before query execution so
+/// Temporal activities can capture live `connection_id` and `query_tag` for cancellation.
+#[must_use]
+pub fn format_connected_event(
+    step_id: &str,
+    connection_id: Option<u32>,
+    query_tag: &str,
+) -> String {
+    let mut map = BTreeMap::new();
+    map.insert(
+        "event".to_string(),
+        JsonValue::String("connected".to_string()),
+    );
+    map.insert(
+        "step_id".to_string(),
+        JsonValue::String(step_id.to_string()),
+    );
+    map.insert(
+        "connection_id".to_string(),
+        match connection_id {
+            Some(id) => JsonValue::Int(i64::from(id)),
+            None => JsonValue::Null,
+        },
+    );
+    map.insert(
+        "query_tag".to_string(),
+        JsonValue::String(query_tag.to_string()),
+    );
+    JsonValue::Object(map).to_json_string()
+}
+
+/// Cancel all active Doris queries whose `SHOW FULL PROCESSLIST` `Info` column matches
+/// `query_tag` (fallback when the connection ID was not captured before worker/activity cancel).
+pub fn cancel_temporal_step_by_tag(
+    sql_exec: &mut dyn SqlExecutor,
+    query_tag: &str,
+) -> Result<Vec<u32>, String> {
+    let needle = query_tag.trim();
+    if needle.is_empty() {
+        return Err("query_tag must not be empty".to_string());
+    }
+    let self_id = sql_exec.connection_id();
+    let res = sql_exec.execute("SHOW FULL PROCESSLIST")?;
+
+    let id_col = res
+        .columns
+        .iter()
+        .position(|c| c.eq_ignore_ascii_case("id"))
+        .unwrap_or(0);
+    let info_col = res
+        .columns
+        .iter()
+        .position(|c| c.eq_ignore_ascii_case("info"))
+        .unwrap_or_else(|| res.columns.len().saturating_sub(1));
+
+    let mut killed = Vec::new();
+    for row in &res.rows {
+        let Some(info) = row.get(info_col).and_then(|c| c.as_deref()) else {
+            continue;
+        };
+        if !info.contains(needle) || info.contains("SHOW FULL PROCESSLIST") {
+            continue;
+        }
+        let Some(id_str) = row.get(id_col).and_then(|c| c.as_deref()) else {
+            continue;
+        };
+        let Ok(conn_id) = id_str.trim().parse::<u32>() else {
+            continue;
+        };
+        if self_id == Some(conn_id) {
+            continue;
+        }
+        sql_exec.kill_query(conn_id)?;
+        killed.push(conn_id);
+    }
+    Ok(killed)
 }
 
 fn extract_physical_table_fqns(raw: &str) -> Vec<String> {

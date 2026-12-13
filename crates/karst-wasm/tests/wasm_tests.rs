@@ -9,7 +9,8 @@ use karst_syntax::ast::FileItem;
 use karst_syntax::parse_file;
 use karst_wasm::{
     build_infinite_loop_plugin, build_static_abi_v1_plugin, build_substr_lint_plugin,
-    GenerateRequest, MacroRequest, WasmError, WasmPlugin, WasmPluginSet, ABI_VERSION, DEFAULT_FUEL,
+    GenerateRequest, MacroRequest, WasmError, WasmPlugin, WasmPluginCache, WasmPluginSet,
+    ABI_VERSION, DEFAULT_FUEL,
 };
 
 #[test]
@@ -252,4 +253,170 @@ fn wasm_plugin_generate_models_injects_into_project_and_plans() {
         .models
         .iter()
         .any(|m| m.name == "prod_ml.lakehouse.gold.generated_dim"));
+}
+
+#[test]
+fn wasm_plugin_cache_stores_reuses_and_detects_tampering() {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(1);
+    let tmp = std::env::temp_dir().join(format!("karst_wasm_cache_{}_{nanos}", std::process::id()));
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    let src_wasm = tmp.join("sample.wasm");
+    let bytes = build_static_abi_v1_plugin(
+        ABI_VERSION,
+        Some(r#"{"sql_fragment": "COALESCE(x, 0)"}"#),
+        None,
+        None,
+    );
+    let expected_sha = sha256_hex(&bytes);
+    std::fs::write(&src_wasm, &bytes).unwrap();
+
+    let cache = WasmPluginCache::for_project_root(&tmp);
+    let (p1, cached_path, hit1) = cache.load_or_cache_file(&src_wasm).unwrap();
+    assert!(!hit1);
+    assert_eq!(p1.sha256(), expected_sha);
+    assert!(cached_path.exists());
+    assert_eq!(
+        cache.list_cached_hashes().unwrap(),
+        vec![expected_sha.clone()]
+    );
+
+    let (p2, _, hit2) = cache.load_or_cache_file(&src_wasm).unwrap();
+    assert!(hit2);
+    assert_eq!(p2.sha256(), expected_sha);
+
+    let loaded_by_sha = cache.load_by_sha256(&expected_sha).unwrap().unwrap();
+    assert_eq!(loaded_by_sha.sha256(), expected_sha);
+
+    // Tamper with cached artifact -> load_by_sha256 and load_or_cache_file reject hash mismatch
+    std::fs::write(&cached_path, b"corrupted wasm bytes").unwrap();
+    let err_sha = cache.load_by_sha256(&expected_sha).unwrap_err();
+    assert!(matches!(err_sha, WasmError::InvalidBinary(_)));
+    let err_file = cache.load_or_cache_file(&src_wasm).unwrap_err();
+    assert!(matches!(err_file, WasmError::InvalidBinary(_)));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn real_rust_wasm32_plugin_compiles_and_executes_all_abi_v1_hooks() {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(1);
+    let tmp =
+        std::env::temp_dir().join(format!("karst_wasm32_real_{}_{nanos}", std::process::id()));
+    let plugin_copy = tmp.join("plugin");
+    std::fs::create_dir_all(plugin_copy.join("src")).unwrap();
+
+    let plugin_src_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../examples/plugins/karst_sample_plugin");
+    std::fs::copy(
+        plugin_src_dir.join("Cargo.toml"),
+        plugin_copy.join("Cargo.toml"),
+    )
+    .unwrap();
+    std::fs::copy(
+        plugin_src_dir.join("src/lib.rs"),
+        plugin_copy.join("src/lib.rs"),
+    )
+    .unwrap();
+
+    let target_dir = tmp.join("target");
+    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
+    let output = std::process::Command::new(cargo)
+        .args([
+            "build",
+            "--manifest-path",
+            plugin_copy.join("Cargo.toml").to_str().unwrap(),
+            "--target",
+            "wasm32-unknown-unknown",
+            "--release",
+            "--target-dir",
+            target_dir.to_str().unwrap(),
+        ])
+        .output()
+        .expect("invoke cargo for wasm32-unknown-unknown");
+    assert!(
+        output.status.success(),
+        "wasm32 build failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let built_wasm = target_dir.join("wasm32-unknown-unknown/release/karst_sample_plugin.wasm");
+    let cache = WasmPluginCache::for_project_root(&tmp);
+    let (plugin, _, hit) = cache.load_or_cache_file(&built_wasm).unwrap();
+    assert!(!hit);
+    let sha = plugin.sha256().to_string();
+
+    let manifest = plugin.manifest();
+    assert_eq!(manifest.abi_version, ABI_VERSION);
+    assert_eq!(
+        manifest.hooks,
+        vec!["eval_macro", "generate_models", "lint_plan"]
+    );
+
+    // 1. eval_macro via real wasm32-unknown-unknown guest (includes f64 formatting)
+    let macro_resp = plugin
+        .eval_macro(
+            &MacroRequest {
+                macro_name: "safe_pct".to_string(),
+                args: vec!["revenue".to_string(), "clicks".to_string()],
+                env: "prod".to_string(),
+            },
+            DEFAULT_FUEL,
+        )
+        .expect("real wasm32 eval_macro");
+    assert!(
+        macro_resp.sql_fragment.contains("revenue")
+            && macro_resp.sql_fragment.contains("clicks")
+            && macro_resp.sql_fragment.contains("100.0"),
+        "unexpected sql_fragment: {}",
+        macro_resp.sql_fragment
+    );
+
+    // 2. generate_models + inject_virtual_model + plan
+    let lakehouse = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/lakehouse");
+    let mut project = load_project(&lakehouse).unwrap();
+    let gen_resp = plugin
+        .generate_models(
+            &GenerateRequest {
+                project: project.config.project_name.clone(),
+                env: "prod".to_string(),
+                config_json: "{}".to_string(),
+            },
+            DEFAULT_FUEL,
+        )
+        .expect("real wasm32 generate_models");
+    assert_eq!(gen_resp.models.len(), 1);
+    assert!(gen_resp.models[0].sql.contains("plugin_health_prod"));
+    inject_virtual_model(
+        &mut project,
+        &gen_resp.models[0].virtual_path,
+        &gen_resp.models[0].sql,
+    )
+    .unwrap();
+
+    // 3. lint_plan on ExecutionPlan JSON
+    let ctx = MacroContext::default_for_env("prod", "");
+    let plan = build_dry_run_plan_with_plugins(&project, "prod", &ctx, None).unwrap();
+    assert!(plan
+        .models
+        .iter()
+        .any(|m| m.name == "prod_ml.lakehouse.gold.plugin_health_prod"));
+    let lint_resp = plugin.lint_plan(&plan, DEFAULT_FUEL).unwrap();
+    assert_eq!(lint_resp.diagnostics.len(), 1);
+    assert_eq!(
+        lint_resp.diagnostics[0].model.as_deref(),
+        Some("orders_daily_mv")
+    );
+
+    // 4. Reload from .karst-cache/wasm/<sha256>.wasm
+    assert!(cache.load_by_sha256(&sha).unwrap().is_some());
+
+    let _ = std::fs::remove_dir_all(&tmp);
 }

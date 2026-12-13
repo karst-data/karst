@@ -557,6 +557,16 @@ fn format_insert(ins: &InsertStmt, normalize: bool, out: &mut String) {
 fn format_alter_branch(alt: &AlterTableBranchStmt, normalize: bool, out: &mut String) {
     out.push_str("ALTER TABLE ");
     format_table_ref(&alt.table, normalize, out);
+    if alt.op == BranchOp::FastForward {
+        let escaped_ref = alt.ref_name.value.replace('\'', "''");
+        let target = alt
+            .target_ref
+            .as_ref()
+            .map(|id| id.value.replace('\'', "''"))
+            .unwrap_or_default();
+        let _ = write!(out, " FAST FORWARD '{escaped_ref}' TO '{target}'");
+        return;
+    }
     let op_str = match alt.op {
         BranchOp::CreateBranch => "CREATE BRANCH",
         BranchOp::ReplaceBranch => "CREATE OR REPLACE BRANCH",
@@ -564,6 +574,7 @@ fn format_alter_branch(alt: &AlterTableBranchStmt, normalize: bool, out: &mut St
         BranchOp::CreateTag => "CREATE TAG",
         BranchOp::ReplaceTag => "CREATE OR REPLACE TAG",
         BranchOp::DropTag => "DROP TAG",
+        BranchOp::FastForward => unreachable!(),
     };
     let _ = write!(out, " {op_str}");
     if alt.if_not_exists {

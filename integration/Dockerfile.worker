@@ -1,0 +1,19 @@
+FROM rust:1-bookworm AS rust-builder
+WORKDIR /src
+RUN apt-get update && apt-get install -y --no-install-recommends libsqlite3-dev pkg-config && rm -rf /var/lib/apt/lists/*
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
+RUN cargo build --release --locked -p karst-cli
+
+FROM golang:1.22-bookworm AS go-builder
+WORKDIR /src/temporal/go
+COPY temporal/go/go.mod temporal/go/go.sum ./
+RUN go mod download
+COPY temporal/go ./
+RUN go build -o /out/karst-worker ./cmd/worker
+
+FROM debian:bookworm-slim
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates libsqlite3-0 && rm -rf /var/lib/apt/lists/*
+COPY --from=rust-builder /src/target/release/karst /usr/local/bin/karst
+COPY --from=go-builder /out/karst-worker /usr/local/bin/karst-worker
+ENTRYPOINT ["/usr/local/bin/karst-worker"]

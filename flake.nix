@@ -15,7 +15,7 @@
         packages = {
           default = pkgs.rustPlatform.buildRustPackage {
             pname = "karst";
-            version = "0.2.3";
+            version = "0.3.0";
             src = ./.;
             cargoLock.lockFile = ./Cargo.lock;
             cargoBuildFlags = [ "-p" "karst-cli" ];
@@ -38,6 +38,7 @@
             rustfmt
             clippy
             rust-analyzer
+            lld
             lefthook
             pkg-config
             openssl

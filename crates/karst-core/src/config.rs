@@ -21,6 +21,27 @@ impl Default for EnvConfig {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DorisProfileConfig {
+    pub host: Option<String>,
+    pub port: Option<u16>,
+    pub user: Option<String>,
+    pub database: Option<String>,
+    pub tls_mode: Option<String>,
+    pub ca_cert: Option<String>,
+    pub auth_method: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct GravitinoProfileConfig {
+    pub url: Option<String>,
+    pub tls_mode: Option<String>,
+    pub ca_cert: Option<String>,
+    pub auth_mode: Option<String>,
+    pub oauth_token_url: Option<String>,
+    pub oauth_scope: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProjectConfig {
     pub project_name: String,
@@ -33,6 +54,8 @@ pub struct ProjectConfig {
     pub default_env: String,
     pub environments: BTreeMap<String, EnvConfig>,
     pub vars: BTreeMap<String, String>,
+    pub doris_profiles: BTreeMap<String, DorisProfileConfig>,
+    pub gravitino_profiles: BTreeMap<String, GravitinoProfileConfig>,
 }
 
 impl Default for ProjectConfig {
@@ -50,6 +73,8 @@ impl Default for ProjectConfig {
             default_env: "dev".to_string(),
             environments,
             vars: BTreeMap::new(),
+            doris_profiles: BTreeMap::new(),
+            gravitino_profiles: BTreeMap::new(),
         }
     }
 }
@@ -93,6 +118,14 @@ pub fn parse_karst_toml(source: &str) -> Result<ProjectConfig, String> {
             if let Some(rest) = section.strip_prefix("environments.") {
                 let env_name = rest.strip_suffix(".vars").unwrap_or(rest);
                 cfg.environments.entry(env_name.to_string()).or_default();
+            } else if let Some(profile_name) = section.strip_prefix("profiles.doris.") {
+                cfg.doris_profiles
+                    .entry(profile_name.trim().to_string())
+                    .or_default();
+            } else if let Some(profile_name) = section.strip_prefix("profiles.gravitino.") {
+                cfg.gravitino_profiles
+                    .entry(profile_name.trim().to_string())
+                    .or_default();
             }
             continue;
         }
@@ -139,6 +172,53 @@ pub fn parse_karst_toml(source: &str) -> Result<ProjectConfig, String> {
                     "virtual_strategy" => env_cfg.virtual_strategy = val,
                     "doris_profile" => env_cfg.doris_profile = Some(val),
                     "gravitino_profile" => env_cfg.gravitino_profile = Some(val),
+                    _ => {}
+                }
+            }
+            s if s.starts_with("profiles.doris.") => {
+                let name = s["profiles.doris.".len()..].trim();
+                let prof = cfg.doris_profiles.entry(name.to_string()).or_default();
+                match key {
+                    "password" | "token" | "client_secret" => {
+                        return Err(format!(
+                            "karst.toml line {} (`{key}`): secrets are forbidden in profiles; pass via worker env vars or CLI flags",
+                            line_idx + 1
+                        ));
+                    }
+                    "host" => prof.host = Some(val),
+                    "port" => {
+                        let p = val.parse::<u16>().map_err(|_| {
+                            format!(
+                                "karst.toml line {} (`port`): invalid u16 `{val}`",
+                                line_idx + 1
+                            )
+                        })?;
+                        prof.port = Some(p);
+                    }
+                    "user" => prof.user = Some(val),
+                    "database" => prof.database = Some(val),
+                    "tls_mode" => prof.tls_mode = Some(val),
+                    "ca_cert" => prof.ca_cert = Some(val),
+                    "auth_method" => prof.auth_method = Some(val),
+                    _ => {}
+                }
+            }
+            s if s.starts_with("profiles.gravitino.") => {
+                let name = s["profiles.gravitino.".len()..].trim();
+                let prof = cfg.gravitino_profiles.entry(name.to_string()).or_default();
+                match key {
+                    "password" | "token" | "client_secret" => {
+                        return Err(format!(
+                            "karst.toml line {} (`{key}`): secrets are forbidden in profiles; pass via worker env vars or CLI flags",
+                            line_idx + 1
+                        ));
+                    }
+                    "url" => prof.url = Some(val),
+                    "tls_mode" => prof.tls_mode = Some(val),
+                    "ca_cert" => prof.ca_cert = Some(val),
+                    "auth_mode" => prof.auth_mode = Some(val),
+                    "oauth_token_url" => prof.oauth_token_url = Some(val),
+                    "oauth_scope" => prof.oauth_scope = Some(val),
                     _ => {}
                 }
             }

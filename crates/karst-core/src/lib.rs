@@ -20,7 +20,9 @@ pub use atlas_hcl::{
     sync_catalog_from_atlas_hcl_str, AtlasHclSyncOptions,
 };
 pub use catalog_file::{parse_catalog_toml, render_catalog_toml};
-pub use config::{parse_karst_toml, EnvConfig, ProjectConfig};
+pub use config::{
+    parse_karst_toml, DorisProfileConfig, EnvConfig, GravitinoProfileConfig, ProjectConfig,
+};
 pub use contract_drift::{
     diff_catalog_snapshots, diff_catalog_snapshots_with_ignore, diff_table_against_contract,
     matches_table_pattern, ColumnNullabilityMismatch, ColumnTypeMismatch, ContractDriftReport,

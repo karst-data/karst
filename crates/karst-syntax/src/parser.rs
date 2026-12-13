@@ -187,6 +187,7 @@ impl Parser<'_> {
                             },
                         ));
                     } else {
+                        let _ = self.eat(&TokenKind::Eq);
                         let val = self.parse_expr()?;
                         raw_props.push((key, val));
                     }
@@ -821,6 +822,10 @@ impl Parser<'_> {
                 self.peek_kind_at(idx + 1),
                 Some(TokenKind::Keyword(Keyword::Branch | Keyword::Tag))
             ),
+            Some(TokenKind::Ident(s)) if s.eq_ignore_ascii_case("FAST") => matches!(
+                self.peek_kind_at(idx + 1),
+                Some(TokenKind::Ident(s2)) if s2.eq_ignore_ascii_case("FORWARD")
+            ),
             _ => false,
         }
     }
@@ -1182,6 +1187,7 @@ impl Parser<'_> {
 
         let mut if_not_exists = false;
         let mut if_exists = false;
+        let mut target_ref = None;
         let op = if self.eat_keyword(Keyword::Create) {
             let is_replace = if self.eat_keyword(Keyword::Or) {
                 self.expect_keyword(Keyword::Replace)?;
@@ -1234,13 +1240,26 @@ impl Parser<'_> {
             } else {
                 BranchOp::DropTag
             }
+        } else if self.eat_ident_ci("FAST") {
+            self.expect_ident_ci("FORWARD")?;
+            BranchOp::FastForward
         } else {
             let span = self.current_span();
-            self.error(span, "expected CREATE, REPLACE, or DROP after ALTER TABLE");
+            self.error(
+                span,
+                "expected CREATE, REPLACE, DROP, or FAST FORWARD after ALTER TABLE",
+            );
             return Err(());
         };
 
-        let ref_name = self.parse_attr_ident()?;
+        let ref_name = if op == BranchOp::FastForward {
+            let r = self.parse_branch_ref_ident()?;
+            self.expect_ident_ci("TO")?;
+            target_ref = Some(self.parse_branch_ref_ident()?);
+            r
+        } else {
+            self.parse_attr_ident()?
+        };
         while !matches!(self.peek_kind(), TokenKind::Semicolon | TokenKind::Eof) {
             self.advance();
         }
@@ -1251,6 +1270,7 @@ impl Parser<'_> {
             if_not_exists,
             if_exists,
             ref_name,
+            target_ref,
             span: start.merge(end),
         })
     }
@@ -2381,6 +2401,40 @@ impl Parser<'_> {
                 Err(())
             }
         }
+    }
+
+    fn eat_ident_ci(&mut self, expected: &str) -> bool {
+        if matches!(self.peek_kind(), TokenKind::Ident(s) if s.eq_ignore_ascii_case(expected)) {
+            self.advance();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn expect_ident_ci(&mut self, expected: &str) -> Result<(), ()> {
+        if self.eat_ident_ci(expected) {
+            Ok(())
+        } else {
+            let span = self.current_span();
+            self.error(
+                span,
+                format!(
+                    "expected `{expected}`, found {}",
+                    self.peek_kind().describe()
+                ),
+            );
+            Err(())
+        }
+    }
+
+    fn parse_branch_ref_ident(&mut self) -> Result<Ident, ()> {
+        if let TokenKind::StringLit(v) = self.peek_kind().clone() {
+            let span = self.current_span();
+            self.advance();
+            return Ok(Ident::new(v, false, span));
+        }
+        self.parse_attr_ident()
     }
 
     fn parse_attr_ident(&mut self) -> Result<Ident, ()> {

@@ -2138,3 +2138,160 @@ fn drift_allows_iceberg_and_complex_evolution_nullability_but_flags_tightening_a
     );
     assert_eq!(iceberg_tighten.nullability_mismatches.len(), 1);
 }
+
+#[test]
+fn parse_karst_toml_reads_non_secret_doris_and_gravitino_profiles_and_rejects_secrets() {
+    use karst_core::parse_karst_toml;
+
+    let raw = r#"
+[project]
+name = "lakehouse"
+default_env = "prod"
+
+[environments.prod]
+virtual_strategy = "doris_view"
+doris_profile = "doris_prod"
+gravitino_profile = "grav_prod"
+
+[profiles.doris.doris_prod]
+host = "doris-fe.internal"
+port = 9030
+user = "karst_svc"
+database = "silver"
+tls_mode = "verify-full"
+ca_cert = "/etc/karst/doris-ca.pem"
+auth_method = "sha2"
+
+[profiles.gravitino.grav_prod]
+url = "https://gravitino.internal:8090"
+tls_mode = "verify-full"
+ca_cert = "/etc/karst/grav-ca.pem"
+auth_mode = "oauth2"
+oauth_token_url = "https://idp.internal/oauth/token"
+oauth_scope = "catalog:write"
+"#;
+
+    let cfg = parse_karst_toml(raw).expect("parse profiles");
+    let dp = &cfg.doris_profiles["doris_prod"];
+    assert_eq!(dp.host.as_deref(), Some("doris-fe.internal"));
+    assert_eq!(dp.port, Some(9030));
+    assert_eq!(dp.tls_mode.as_deref(), Some("verify-full"));
+    assert_eq!(dp.auth_method.as_deref(), Some("sha2"));
+
+    let gp = &cfg.gravitino_profiles["grav_prod"];
+    assert_eq!(gp.url.as_deref(), Some("https://gravitino.internal:8090"));
+    assert_eq!(gp.auth_mode.as_deref(), Some("oauth2"));
+    assert_eq!(gp.oauth_scope.as_deref(), Some("catalog:write"));
+
+    let bad = r#"
+[profiles.doris.bad]
+host = "127.0.0.1"
+password = "oops"
+"#;
+    let err = parse_karst_toml(bad).unwrap_err();
+    assert!(err.contains("secrets are forbidden"), "{err}");
+}
+
+#[test]
+fn execution_plan_layers_groups_independent_models_and_enforces_dag_order() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/lakehouse");
+    let loaded = load_project(&root).expect("lakehouse project loads");
+    let ctx = MacroContext::default_for_env("dev", "");
+    let plan = build_dry_run_plan(&loaded, "dev", &ctx).expect("plan succeeds");
+    let layers = plan.execution_layers().expect("acyclic layers");
+
+    assert!(layers.len() >= 3);
+    // Wave 0 must contain steps with zero dependencies (e.g. root table creation)
+    assert!(layers[0].iter().all(|s| s.depends_on().is_empty()));
+    // Final wave must contain PromoteEnvironment (after all audits/executions)
+    let last_wave = layers.last().unwrap();
+    assert!(last_wave
+        .iter()
+        .any(|s| matches!(s, PlanStep::PromoteEnvironment { .. })));
+
+    // Every step's dependencies must strictly appear in an earlier wave
+    let mut wave_by_id = std::collections::BTreeMap::new();
+    for (wave_idx, wave) in layers.iter().enumerate() {
+        for step in wave {
+            wave_by_id.insert(step.step_id(), wave_idx);
+        }
+    }
+    for (wave_idx, wave) in layers.iter().enumerate() {
+        for step in wave {
+            for dep in step.depends_on() {
+                assert!(
+                    wave_by_id[dep.as_str()] < wave_idx,
+                    "dep {dep} must precede {} in wave {wave_idx}",
+                    step.step_id()
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn forward_only_overrides_and_wap_branch_render_isolated_branch_writes() {
+    use karst_core::{render_plan_sql, PhysicalTarget};
+
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/lakehouse");
+    let loaded = load_project(&root).expect("lakehouse project loads");
+    let mut ctx = MacroContext::default_for_env("dev", "");
+    ctx.start_ts = "2026-10-30 00:00:00".to_string();
+    ctx.end_ts = "2026-10-31 00:00:00".to_string();
+
+    let mut opts = PlanOptions {
+        wap_branch: Some("wap_pr_42".to_string()),
+        ..PlanOptions::default()
+    };
+    let model_fqn = "prod_ml.lakehouse.silver.orders".to_string();
+    opts.physical_table_overrides.insert(
+        model_fqn.clone(),
+        vec![PhysicalTarget {
+            tier: "primary".to_string(),
+            storage_kind: "iceberg".to_string(),
+            table_fqn: "lakehouse.mesh__silver.orders__reused".to_string(),
+        }],
+    );
+    opts.change_categories
+        .insert(model_fqn.clone(), "forward_only".to_string());
+    opts.parent_snapshot_ids
+        .insert(model_fqn.clone(), "snap_prev".to_string());
+
+    let plan =
+        build_dry_run_plan_with_options(&loaded, "dev", &ctx, None, &opts).expect("plan succeeds");
+    assert_eq!(plan.wap_branch.as_deref(), Some("wap_pr_42"));
+
+    let orders = plan.models.iter().find(|m| m.name == model_fqn).unwrap();
+    assert_eq!(orders.change_category.as_deref(), Some("forward_only"));
+    assert_eq!(orders.parent_snapshot_id.as_deref(), Some("snap_prev"));
+    assert_eq!(
+        orders.physical_targets[0].table_fqn,
+        "lakehouse.mesh__silver.orders__reused"
+    );
+
+    // Overridden model skips CreatePhysicalTable, emits PrepareWapBranch before writes
+    assert!(!plan.steps.iter().any(|s| matches!(
+        s,
+        PlanStep::CreatePhysicalTable { model, .. } if model == &model_fqn
+    )));
+    assert!(plan.steps.iter().any(|s| matches!(
+        s,
+        PlanStep::PrepareWapBranch { model, branch, .. }
+            if model == &model_fqn && branch == "wap_pr_42"
+    )));
+
+    let rendered = render_plan_sql(&loaded, &plan, "2026-10-31 00:00:00");
+    let orders_sql: Vec<&str> = rendered
+        .iter()
+        .filter(|r| r.model == model_fqn)
+        .map(|r| r.sql.as_str())
+        .collect();
+    assert!(orders_sql.iter().any(|s| {
+        s.contains(
+            "ALTER TABLE lakehouse.mesh__silver.orders__reused CREATE OR REPLACE BRANCH wap_pr_42;",
+        )
+    }));
+    assert!(orders_sql
+        .iter()
+        .any(|s| { s.contains("FOR BRANCH wap_pr_42 WITH LABEL") }));
+}

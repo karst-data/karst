@@ -63,6 +63,8 @@ jobs:
         env:
           KARST_SQLITE_STATIC: "1"
           RUSTFLAGS: "-C target-feature=+crt-static"
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          CC_aarch64_unknown_linux_musl: musl-gcc
         run: |
           set -euo pipefail
           export KARST_SQLITE_LIB_DIR="$PWD/sqlite-build"

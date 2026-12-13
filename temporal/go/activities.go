@@ -1,6 +1,7 @@
 package karsttemporal
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -9,6 +10,8 @@ import (
 	"os/exec"
 	"sort"
 	"strconv"
+	"strings"
+	"sync"
 	"time"
 
 	"go.temporal.io/sdk/activity"
@@ -29,6 +32,20 @@ type ExecStepInput struct {
 type ExecStepResult struct {
 	StepID string `json:"step_id"`
 	Stdout string `json:"stdout"`
+}
+
+// CancelStepInput cancels a live Doris query by connection ID and/or query attribution tag.
+type CancelStepInput struct {
+	ConnectionID uint32 `json:"connection_id,omitempty"`
+	QueryTag     string `json:"query_tag,omitempty"`
+	DryRun       bool   `json:"dry_run"`
+}
+
+type karstConnectedEvent struct {
+	Event        string  `json:"event"`
+	StepID       string  `json:"step_id"`
+	ConnectionID *uint32 `json:"connection_id"`
+	QueryTag     string  `json:"query_tag"`
 }
 
 func appendVarArgs(args []string, vars map[string]string) []string {
@@ -64,14 +81,52 @@ func appendDorisEnvArgs(args []string, dryRun bool) []string {
 		if dorisDB := os.Getenv("KARST_DORIS_DB"); dorisDB != "" {
 			args = append(args, "--doris-db", dorisDB)
 		}
+		if dorisTLS := os.Getenv("KARST_DORIS_TLS"); dorisTLS != "" {
+			args = append(args, "--doris-tls", dorisTLS)
+		}
+		if dorisCA := os.Getenv("KARST_DORIS_CA_CERT"); dorisCA != "" {
+			args = append(args, "--doris-ca-cert", dorisCA)
+		}
+		if dorisAuth := os.Getenv("KARST_DORIS_AUTH"); dorisAuth != "" {
+			args = append(args, "--doris-auth", dorisAuth)
+		}
+		if dorisToken := os.Getenv("KARST_DORIS_TOKEN"); dorisToken != "" {
+			args = append(args, "--doris-token", dorisToken)
+		}
 	}
 	return args
 }
 
+func runCancelStepCLI(ctx context.Context, input CancelStepInput) error {
+	karstBin := os.Getenv("KARST_BIN")
+	if karstBin == "" {
+		karstBin = "karst"
+	}
+
+	args := []string{"cancel-step"}
+	if input.ConnectionID != 0 {
+		args = append(args, "--connection-id", strconv.FormatUint(uint64(input.ConnectionID), 10))
+	} else if strings.TrimSpace(input.QueryTag) != "" {
+		args = append(args, "--query-tag", input.QueryTag)
+	} else {
+		return fmt.Errorf("cancel-step requires ConnectionID or QueryTag")
+	}
+	args = appendDorisEnvArgs(args, input.DryRun)
+
+	cmd := exec.CommandContext(ctx, karstBin, args...)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("karst cancel-step failed (%w): %s", err, stderr.String())
+	}
+	return nil
+}
+
 // ExecStepActivity writes `input.Step` directly to a temporary JSON file and
-// invokes `karst exec-step --payload <tmp.json>`, resolving Doris credentials
-// exclusively from worker environment variables so secrets never enter Temporal
-// workflow history.
+// invokes `karst exec-step --payload <tmp.json> --emit-events`, resolving Doris
+// credentials exclusively from worker environment variables so secrets never enter
+// Temporal workflow history. On activity/workflow cancellation, it invokes
+// `karst cancel-step` (`KILL QUERY`) before terminating the child process.
 func ExecStepActivity(ctx context.Context, input ExecStepInput) (ExecStepResult, error) {
 	tmpFile, err := os.CreateTemp("", "karst-step-*.json")
 	if err != nil {
@@ -98,7 +153,7 @@ func ExecStepActivity(ctx context.Context, input ExecStepInput) (ExecStepResult,
 		karstBin = "karst"
 	}
 
-	args := []string{"exec-step", "--payload", payloadPath}
+	args := []string{"exec-step", "--payload", payloadPath, "--emit-events"}
 	if input.ProjectDir != "" {
 		args = append(args, "--project", input.ProjectDir)
 	}
@@ -111,6 +166,53 @@ func ExecStepActivity(ctx context.Context, input ExecStepInput) (ExecStepResult,
 	}
 	args = appendDorisEnvArgs(args, input.DryRun)
 
+	cmd := exec.Command(karstBin, args...)
+	var stdout bytes.Buffer
+	cmd.Stdout = &stdout
+	stderrPipe, err := cmd.StderrPipe()
+	if err != nil {
+		return ExecStepResult{}, fmt.Errorf("attach stderr pipe: %w", err)
+	}
+	if err := cmd.Start(); err != nil {
+		return ExecStepResult{}, fmt.Errorf("start karst exec-step: %w", err)
+	}
+
+	var mu sync.Mutex
+	hb := StepHeartbeat{
+		StepID:   input.Step.StepID,
+		QueryTag: fmt.Sprintf("plan=%s model=%s step=%s", input.Step.PlanID, input.Step.Model, input.Step.StepID),
+	}
+	var stderrBuf bytes.Buffer
+
+	stderrDone := make(chan struct{})
+	go func() {
+		defer close(stderrDone)
+		scanner := bufio.NewScanner(stderrPipe)
+		for scanner.Scan() {
+			line := scanner.Text()
+			if rawEvt, ok := strings.CutPrefix(line, "KARST_EVENT "); ok {
+				var evt karstConnectedEvent
+				if jsonErr := json.Unmarshal([]byte(rawEvt), &evt); jsonErr == nil && evt.Event == "connected" {
+					mu.Lock()
+					if evt.ConnectionID != nil {
+						hb.ConnectionID = *evt.ConnectionID
+					}
+					if evt.QueryTag != "" {
+						hb.QueryTag = evt.QueryTag
+					}
+					snap := hb
+					mu.Unlock()
+					activity.RecordHeartbeat(ctx, snap)
+					continue
+				}
+			}
+			mu.Lock()
+			stderrBuf.WriteString(line)
+			stderrBuf.WriteByte('\n')
+			mu.Unlock()
+		}
+	}()
+
 	done := make(chan struct{})
 	go func() {
 		ticker := time.NewTicker(15 * time.Second)
@@ -122,46 +224,57 @@ func ExecStepActivity(ctx context.Context, input ExecStepInput) (ExecStepResult,
 			case <-done:
 				return
 			case <-ticker.C:
-				activity.RecordHeartbeat(ctx, input.Step.StepID)
+				mu.Lock()
+				snap := hb
+				mu.Unlock()
+				activity.RecordHeartbeat(ctx, snap)
 			}
 		}
 	}()
 
-	cmd := exec.CommandContext(ctx, karstBin, args...)
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
+	waitCh := make(chan error, 1)
+	go func() {
+		<-stderrDone
+		waitCh <- cmd.Wait()
+	}()
 
-	err = cmd.Run()
-	close(done)
-	if err != nil {
-		return ExecStepResult{}, fmt.Errorf("karst exec-step failed (%w): %s", err, stderr.String())
+	select {
+	case err = <-waitCh:
+		close(done)
+		if err != nil {
+			mu.Lock()
+			errOut := stderrBuf.String()
+			mu.Unlock()
+			return ExecStepResult{}, fmt.Errorf("karst exec-step failed (%w): %s", err, errOut)
+		}
+		return ExecStepResult{
+			StepID: input.Step.StepID,
+			Stdout: stdout.String(),
+		}, nil
+	case <-ctx.Done():
+		close(done)
+		mu.Lock()
+		snap := hb
+		mu.Unlock()
+		cancelCtx, cancelFn := context.WithTimeout(context.Background(), 10*time.Second)
+		_ = runCancelStepCLI(cancelCtx, CancelStepInput{
+			ConnectionID: snap.ConnectionID,
+			QueryTag:     snap.QueryTag,
+			DryRun:       input.DryRun,
+		})
+		cancelFn()
+		if cmd.Process != nil {
+			_ = cmd.Process.Kill()
+		}
+		<-waitCh
+		return ExecStepResult{}, ctx.Err()
 	}
-
-	return ExecStepResult{
-		StepID: input.Step.StepID,
-		Stdout: stdout.String(),
-	}, nil
 }
 
-// CancelStepActivity invokes `karst cancel-step --connection-id <id>` so Temporal
-// workflow cancellation or cleanup can issue `KILL QUERY` against Doris FE.
-func CancelStepActivity(ctx context.Context, connectionID uint32, dryRun bool) error {
-	karstBin := os.Getenv("KARST_BIN")
-	if karstBin == "" {
-		karstBin = "karst"
-	}
-
-	args := []string{"cancel-step", "--connection-id", strconv.FormatUint(uint64(connectionID), 10)}
-	args = appendDorisEnvArgs(args, dryRun)
-
-	cmd := exec.CommandContext(ctx, karstBin, args...)
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("karst cancel-step failed (%w): %s", err, stderr.String())
-	}
-	return nil
+// CancelStepActivity invokes `karst cancel-step` so Temporal workflow cancellation or
+// cleanup can issue `KILL QUERY` against Doris FE by connection ID or query tag.
+func CancelStepActivity(ctx context.Context, input CancelStepInput) error {
+	return runCancelStepCLI(ctx, input)
 }
 
 // ExportStepsInput configures dynamic plan compilation via `karst export-steps` inside a Temporal activity.

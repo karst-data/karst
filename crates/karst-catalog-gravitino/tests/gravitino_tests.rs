@@ -1,9 +1,15 @@
+use std::fs;
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpListener;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use karst_catalog_gravitino::{parse_json, GravitinoClient, HttpAuth, TableUpdate};
+use karst_catalog_gravitino::{
+    parse_json, GravitinoClient, HttpAuth, HttpClient, TableUpdate, TlsConfig, TlsMode,
+};
+use karst_net::tls::{accept_tls_stream, build_server_config_from_pem};
 use karst_semantics::{CanonicalTableRef, DataType, StorageKind, TimestampTz};
 
 struct CapturedRequest {
@@ -53,7 +59,7 @@ fn spawn_mock_http_server(
     (format!("http://{addr}"), captured)
 }
 
-fn read_http_request(stream: &mut TcpStream) -> CapturedRequest {
+fn read_http_request(stream: &mut impl Read) -> CapturedRequest {
     let mut raw = Vec::new();
     let mut buf = [0u8; 4096];
     let head_end;
@@ -109,7 +115,7 @@ fn read_http_request(stream: &mut TcpStream) -> CapturedRequest {
     }
 }
 
-fn write_http_response(stream: &mut TcpStream, status: u16, chunked: bool, body: &str) {
+fn write_http_response(stream: &mut impl Write, status: u16, chunked: bool, body: &str) {
     let reason = if status == 200 { "OK" } else { "Not Found" };
     if chunked {
         let mid = body.len() / 2;
@@ -411,4 +417,213 @@ fn push_promotion_metadata_sends_karst_properties_via_put() {
         Some("karst.env_epoch")
     );
     assert_eq!(updates[1].get("value").and_then(|v| v.as_str()), Some("7"));
+}
+
+const GRAV_TEST_CA_PEM: &str = "\
+-----BEGIN CERTIFICATE-----
+MIIBljCCATugAwIBAgIUENaVgTsIg+giM6/NlyEIO7SsQmcwCgYIKoZIzj0EAwIw
+GDEWMBQGA1UEAwwNS2Fyc3QgVGVzdCBDQTAeFw0yNjEyMTMyMDIyMTlaFw00NjEy
+MDgyMDIyMTlaMBgxFjAUBgNVBAMMDUthcnN0IFRlc3QgQ0EwWTATBgcqhkjOPQIB
+BggqhkjOPQMBBwNCAAShU7IYEfKvTnHefNyPYW2IG0pi1TXnPYylnxWp82sKncjZ
+zqRurtLfPcyQlMvmSyNjB62KdzEWi3Gp4eV88ngEo2MwYTAdBgNVHQ4EFgQUNauy
+YFoWNz3KfoOkZSCD8p19gJwwHwYDVR0jBBgwFoAUNauyYFoWNz3KfoOkZSCD8p19
+gJwwDwYDVR0TAQH/BAUwAwEB/zAOBgNVHQ8BAf8EBAMCAQYwCgYIKoZIzj0EAwID
+SQAwRgIhAJSw1QdT4cdLMK33Q66fvnUV0b/JDAkbJU0EOY0rN2qSAiEAmBWtSGfe
+YFrw0rPBwXYSukl6Jdb/KUU33nchlZi9M5I=
+-----END CERTIFICATE-----
+";
+
+const GRAV_TEST_CERT_PEM: &str = "\
+-----BEGIN CERTIFICATE-----
+MIIBwDCCAWegAwIBAgIUSU0wAekTjL8shFAp2VM+gsLS9/wwCgYIKoZIzj0EAwIw
+GDEWMBQGA1UEAwwNS2Fyc3QgVGVzdCBDQTAeFw0yNjEyMTMyMDIyMTlaFw00NjEy
+MDgyMDIyMTlaMBQxEjAQBgNVBAMMCWxvY2FsaG9zdDBZMBMGByqGSM49AgEGCCqG
+SM49AwEHA0IABErhbBxS/zpmkwv1tQ+vPBqFBeFXUc7q8d5J0NdURvyQRSeFWRqF
+Lw+LImz+5Dodg+NXRHZjFQw0dz2Pgj1xUQujgZIwgY8wDAYDVR0TAQH/BAIwADAO
+BgNVHQ8BAf8EBAMCB4AwEwYDVR0lBAwwCgYIKwYBBQUHAwEwGgYDVR0RBBMwEYIJ
+bG9jYWxob3N0hwR/AAABMB0GA1UdDgQWBBRTXPmt3JjtvxDW9lj0QYAY8+2AEjAf
+BgNVHSMEGDAWgBQ1q7JgWhY3Pcp+g6RlIIPynX2AnDAKBggqhkjOPQQDAgNHADBE
+AiAhfvoyAWNI91Fky1V9zd332YVKf9/0FrbIPZvmtRrBlgIgK9xqVaDOu2WFZeGZ
+jBjhLK6OqRnBPV9EyDGHP7P5Xws=
+-----END CERTIFICATE-----
+";
+
+const GRAV_TEST_KEY_PEM: &str = "\
+-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQg+DIKg1SaoUkmeLoG
+QjCeC2pt0j0mK2iFnUTX24JImCOhRANCAARK4WwcUv86ZpML9bUPrzwahQXhV1HO
+6vHeSdDXVEb8kEUnhVkahS8PiyJs/uQ6HYPjV0R2YxUMNHc9j4I9cVEL
+-----END PRIVATE KEY-----
+";
+
+#[test]
+fn gravitino_https_with_oauth2_client_credentials_caches_token() {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(1);
+    let ca_path = std::env::temp_dir().join(format!("karst_grav_ca_{nanos}.pem"));
+    fs::write(&ca_path, GRAV_TEST_CA_PEM).unwrap();
+    let server_cfg = build_server_config_from_pem(GRAV_TEST_CERT_PEM, GRAV_TEST_KEY_PEM).unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let token_hits = Arc::new(AtomicUsize::new(0));
+    let token_hits_bg = Arc::clone(&token_hits);
+    let captured = Arc::new(Mutex::new(Vec::<CapturedRequest>::new()));
+    let captured_bg = Arc::clone(&captured);
+
+    let srv = thread::spawn(move || {
+        // Expect 1 token POST + 2 GET catalog requests = 3 connections
+        for _ in 0..3 {
+            let (stream, _) = listener.accept().unwrap();
+            let mut tls = accept_tls_stream(Arc::clone(&server_cfg), stream).unwrap();
+            let req = read_http_request(&mut tls);
+            if req.method == "POST" && req.path == "/oauth/token" {
+                token_hits_bg.fetch_add(1, Ordering::SeqCst);
+                assert!(req.body.contains("grant_type=client_credentials"));
+                assert!(req.body.contains("client_id=karst-svc"));
+                assert!(req.body.contains("client_secret=super-secret"));
+                assert!(req.body.contains("scope=catalog%3Aread"));
+                write_http_response(
+                    &mut tls,
+                    200,
+                    false,
+                    r#"{"access_token":"oauth_tok_123","expires_in":3600}"#,
+                );
+            } else {
+                write_http_response(
+                    &mut tls,
+                    200,
+                    false,
+                    r#"{"catalog":{"name":"lakehouse","type":"relational","provider":"lakehouse-iceberg","properties":{}}}"#,
+                );
+            }
+            captured_bg.lock().unwrap().push(req);
+        }
+    });
+
+    let base_url = format!("https://{addr}");
+    let auth = HttpAuth::OAuth2ClientCredentials {
+        token_url: format!("{base_url}/oauth/token"),
+        client_id: "karst-svc".to_string(),
+        client_secret: "super-secret".to_string(),
+        scope: Some("catalog:read".to_string()),
+    };
+    let tls = TlsConfig {
+        mode: TlsMode::VerifyFull,
+        ca_cert_path: Some(ca_path.to_string_lossy().to_string()),
+        ..TlsConfig::default()
+    };
+
+    let client = GravitinoClient::new(&base_url, auth.clone()).with_tls(tls.clone());
+    let cat1 = client.get_catalog("prod", "lakehouse").unwrap();
+    let cat2 = client.get_catalog("prod", "lakehouse").unwrap();
+    assert_eq!(cat1.name, "lakehouse");
+    assert_eq!(cat2.name, "lakehouse");
+    srv.join().unwrap();
+
+    // OAuth2 token endpoint called only once for two API requests!
+    assert_eq!(token_hits.load(Ordering::SeqCst), 1);
+    let log = captured.lock().unwrap();
+    let api_reqs: Vec<&CapturedRequest> = log.iter().filter(|r| r.method == "GET").collect();
+    assert_eq!(api_reqs.len(), 2);
+    assert!(api_reqs
+        .iter()
+        .all(|r| r.auth.as_deref() == Some("Bearer oauth_tok_123")));
+
+    // Verify HttpClient builder works directly too
+    let _hc = HttpClient::new(auth).with_tls(tls);
+    let _ = fs::remove_file(ca_path);
+}
+
+#[test]
+fn fast_forward_iceberg_branch_sends_assert_and_set_snapshot_ref() {
+    let get_body = r#"{
+        "metadata-location": "s3://wh/silver/orders/metadata/00001.metadata.json",
+        "metadata": {
+            "format-version": 2,
+            "current-snapshot-id": 1001,
+            "refs": {
+                "main": {"snapshot-id": 1001, "type": "branch"},
+                "wap_prod": {"snapshot-id": 2002, "type": "branch"}
+            }
+        }
+    }"#
+    .to_string();
+    let post_body = r#"{
+        "metadata-location": "s3://wh/silver/orders/metadata/00002.metadata.json",
+        "metadata": {
+            "format-version": 2,
+            "current-snapshot-id": 2002,
+            "refs": {
+                "main": {"snapshot-id": 2002, "type": "branch"},
+                "wap_prod": {"snapshot-id": 2002, "type": "branch"},
+                "wap_prod_epoch_1": {"snapshot-id": 2002, "type": "tag"}
+            }
+        }
+    }"#
+    .to_string();
+
+    let (base_url, captured) = spawn_mock_http_server(vec![
+        (
+            "GET",
+            "/v1/lakehouse/namespaces/silver/tables/orders",
+            MockRoute {
+                status: 200,
+                chunked: false,
+                body: get_body,
+            },
+        ),
+        (
+            "POST",
+            "/v1/lakehouse/namespaces/silver/tables/orders",
+            MockRoute {
+                status: 200,
+                chunked: false,
+                body: post_body,
+            },
+        ),
+    ]);
+
+    let client = GravitinoClient::new(&base_url, HttpAuth::None);
+    let updated = client
+        .fast_forward_iceberg_branch(
+            &base_url,
+            "lakehouse",
+            "silver",
+            "orders",
+            "main",
+            "wap_prod",
+            Some("wap_prod_epoch_1"),
+        )
+        .unwrap();
+
+    assert_eq!(updated.current_snapshot_id, Some(2002));
+    assert_eq!(
+        updated
+            .refs
+            .get("main")
+            .map(|r| (r.snapshot_id, r.ref_type.as_str())),
+        Some((2002, "branch"))
+    );
+    assert_eq!(
+        updated
+            .refs
+            .get("wap_prod_epoch_1")
+            .map(|r| (r.snapshot_id, r.ref_type.as_str())),
+        Some((2002, "tag"))
+    );
+
+    let log = captured.lock().unwrap();
+    let post = log
+        .iter()
+        .find(|r| r.method == "POST")
+        .expect("POST request");
+    assert!(post.body.contains("assert-ref-snapshot-id"));
+    assert!(post.body.contains("\"snapshot-id\":1001"));
+    assert!(post.body.contains("set-snapshot-ref"));
+    assert!(post.body.contains("\"ref-name\":\"main\""));
+    assert!(post.body.contains("\"snapshot-id\":2002"));
+    assert!(post.body.contains("\"ref-name\":\"wap_prod_epoch_1\""));
 }
