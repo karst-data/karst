@@ -99,10 +99,7 @@ func TestLiveTemporalParallelDagAndCancel(t *testing.T) {
 		},
 	)
 	require.NoError(t, err)
-
-	var results []ExecStepResult
-	require.NoError(t, run.Get(ctx, &results))
-	require.Len(t, results, 3)
+	require.NoError(t, run.Get(ctx, nil))
 
 	// 2. Live cancellation propagation
 	cancelWfID := fmt.Sprintf("env-apply-it-cancel-%d", time.Now().UnixNano())

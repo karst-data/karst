@@ -12,6 +12,8 @@ services:
       - ./integration/.certs:/certs
     ports:
       - "${KARST_PG_PORT:-5432}:5432"
+    networks:
+      karst_it_net:
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${KARST_PG_USER:-karst} -d ${KARST_PG_DB:-karst}"]
       interval: 5s
@@ -21,12 +23,15 @@ services:
   doris-fe:
     image: apache/doris:fe-${KARST_DORIS_VERSION:-4.0.0}
     environment:
-      FE_SERVERS: fe1:doris-fe:9010
+      FE_SERVERS: fe1:172.28.0.10:9010
       FE_ID: "1"
     ports:
       - "${KARST_DORIS_HTTP_PORT:-8030}:8030"
       - "${KARST_DORIS_PORT:-9030}:9030"
       - "9020:9020"
+    networks:
+      karst_it_net:
+        ipv4_address: 172.28.0.10
     healthcheck:
       test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8030/api/bootstrap | grep -q success"]
       interval: 10s
@@ -39,26 +44,46 @@ services:
       doris-fe:
         condition: service_healthy
     environment:
-      FE_SERVERS: fe1:doris-fe:9010
-      BE_ADDR: doris-be:9050
+      FE_SERVERS: fe1:172.28.0.10:9010
+      BE_ADDR: 172.28.0.11:9050
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
     ports:
       - "8040:8040"
       - "9050:9050"
       - "9060:9060"
       - "8060:8060"
+    networks:
+      karst_it_net:
+        ipv4_address: 172.28.0.11
     healthcheck:
-      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8040/api/health | grep -qi online"]
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8040/api/health | grep -qiE 'online|OK'"]
       interval: 10s
       timeout: 5s
       retries: 30
 
   gravitino:
-    image: apache/gravitino:${KARST_GRAVITINO_VERSION:-0.8.0}
+    image: apache/gravitino:${KARST_GRAVITINO_VERSION:-1.0.0}
     ports:
       - "${KARST_GRAVITINO_PORT:-8090}:8090"
-      - "${KARST_ICEBERG_REST_PORT:-9001}:9001"
+    networks:
+      karst_it_net:
     healthcheck:
       test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8090/api/version"]
+      interval: 10s
+      timeout: 5s
+      retries: 20
+
+  gravitino-iceberg-rest:
+    image: apache/gravitino-iceberg-rest:${KARST_GRAVITINO_ICEBERG_VERSION:-1.0.0}
+    ports:
+      - "${KARST_ICEBERG_REST_PORT:-9001}:9001"
+    networks:
+      karst_it_net:
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:9001/metrics >/dev/null 2>&1 || curl -fsS http://127.0.0.1:9001/iceberg/v1/config >/dev/null 2>&1"]
       interval: 10s
       timeout: 5s
       retries: 20
@@ -76,6 +101,8 @@ services:
       POSTGRES_SEEDS: postgres
     ports:
       - "${TEMPORAL_PORT:-7233}:7233"
+    networks:
+      karst_it_net:
 
   karst-temporal-worker:
     build:
@@ -95,3 +122,12 @@ services:
       KARST_DORIS_PASSWORD: ${KARST_DORIS_PASSWORD:-}
       KARST_DORIS_TLS: ${KARST_DORIS_TLS:-disable}
       KARST_DORIS_AUTH: ${KARST_DORIS_AUTH:-auto}
+    networks:
+      karst_it_net:
+
+networks:
+  karst_it_net:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.28.0.0/16

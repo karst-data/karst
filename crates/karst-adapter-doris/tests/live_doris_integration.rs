@@ -285,7 +285,7 @@ fn live_doris_mtmv_creation_and_partition_refresh() {
         .exec
         .execute(&format!(
             "CREATE MATERIALIZED VIEW {mv_tbl}\n\
-             BUILD DEFERRED REFRESH MANUAL\n\
+             BUILD DEFERRED REFRESH COMPLETE ON MANUAL\n\
              PARTITION BY (dt)\n\
              DISTRIBUTED BY HASH(dt) BUCKETS 2\n\
              PROPERTIES (\"replication_allocation\" = \"tag.location.default: 1\")\n\
@@ -362,6 +362,16 @@ fn live_doris_stream_load_100_continue_and_307_redirect() {
         .expect("create stream load target");
 
     let label = format!("karst_it_load_{}", std::process::id());
+    let redirect_host_override = std::env::var("KARST_TEST_DORIS_BE_HOST")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            if cfg!(target_os = "macos") && matches!(cfg.host.as_str(), "127.0.0.1" | "localhost") {
+                Some(cfg.host.clone())
+            } else {
+                None
+            }
+        });
     let sl_cfg = StreamLoadConfig {
         fe_host: cfg.host.clone(),
         fe_port: live_doris_http_port(),
@@ -376,6 +386,7 @@ fn live_doris_stream_load_100_continue_and_307_redirect() {
         format: StreamLoadFormat::Csv,
         timeout_secs: 30,
         tls: cfg.tls.clone(),
+        redirect_host_override,
     };
 
     let resp = stream_load(&sl_cfg, b"1,alice\n2,bob\n3,carol\n").expect("stream_load");
@@ -407,16 +418,28 @@ fn live_doris_kill_query_by_attribution_tag() {
 
     let start = Instant::now();
     let mut killed_id = None;
+    let mut last_plist_debug = String::new();
     let deadline = start + Duration::from_secs(10);
     while Instant::now() < deadline {
         let plist = admin
             .execute("SHOW FULL PROCESSLIST;")
             .expect("SHOW FULL PROCESSLIST");
+        let id_idx = plist
+            .columns
+            .iter()
+            .position(|c| c.eq_ignore_ascii_case("id"))
+            .unwrap_or(0);
+        let info_idx = plist
+            .columns
+            .iter()
+            .position(|c| c.eq_ignore_ascii_case("info"))
+            .unwrap_or_else(|| plist.columns.len().saturating_sub(1));
+        last_plist_debug = format!("cols={:?} rows={:?}", plist.columns, plist.rows);
         for row in &plist.rows {
-            let info = row.get(7).and_then(|c| c.as_deref()).unwrap_or("");
+            let info = row.get(info_idx).and_then(|c| c.as_deref()).unwrap_or("");
             if info.contains(&tag) && !info.contains("SHOW FULL PROCESSLIST") {
-                if let Some(id_str) = row.first().and_then(|c| c.as_deref()) {
-                    if let Ok(id) = id_str.parse::<u32>() {
+                if let Some(id_str) = row.get(id_idx).and_then(|c| c.as_deref()) {
+                    if let Ok(id) = id_str.trim().parse::<u32>() {
                         killed_id = Some(id);
                         break;
                     }
@@ -429,7 +452,9 @@ fn live_doris_kill_query_by_attribution_tag() {
         thread::sleep(Duration::from_millis(100));
     }
 
-    let conn_id = killed_id.expect("expected tagged SLEEP(30) in SHOW FULL PROCESSLIST");
+    let conn_id = killed_id.unwrap_or_else(|| {
+        panic!("expected tagged SLEEP(30) in SHOW FULL PROCESSLIST; last={last_plist_debug}")
+    });
     admin.kill_query(conn_id).expect("KILL QUERY succeeded");
 
     let res = worker.join().expect("worker thread joined");

@@ -1400,6 +1400,7 @@ pub(crate) fn cmd_stream_load(file_path: &Path, flags: &[String]) {
             ca_cert_path: ca_cert,
             ..TlsConfig::default()
         },
+        redirect_host_override: None,
     };
 
     if dry_run {

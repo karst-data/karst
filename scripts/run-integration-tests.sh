@@ -22,7 +22,7 @@ if [ -z "${KARST_TEST_PG_URL:-}" ]; then
 fi
 
 export KARST_TEST_GRAVITINO_URL="${KARST_TEST_GRAVITINO_URL:-http://127.0.0.1:${KARST_GRAVITINO_PORT:-8090}}"
-export KARST_TEST_ICEBERG_REST_URL="${KARST_TEST_ICEBERG_REST_URL:-http://127.0.0.1:${KARST_ICEBERG_REST_PORT:-9001}}"
+export KARST_TEST_ICEBERG_REST_URL="${KARST_TEST_ICEBERG_REST_URL:-http://127.0.0.1:${KARST_ICEBERG_REST_PORT:-9001}/iceberg}"
 export TEMPORAL_ADDRESS="${TEMPORAL_ADDRESS:-127.0.0.1:${TEMPORAL_PORT:-7233}}"
 
 echo "==> Running Rust live integration tests (cargo test --workspace -- --ignored)"

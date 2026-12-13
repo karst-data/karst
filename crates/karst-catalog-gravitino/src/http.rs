@@ -208,7 +208,7 @@ impl HttpClient {
         let mut req_head = String::new();
         let _ = write!(req_head, "{method} {path} HTTP/1.1\r\n");
         let _ = write!(req_head, "Host: {host_header}\r\n");
-        req_head.push_str("Accept: application/json\r\n");
+        req_head.push_str("Accept: application/vnd.gravitino.v1+json, application/json\r\n");
         req_head.push_str("Connection: close\r\n");
 
         let mut has_content_type = false;

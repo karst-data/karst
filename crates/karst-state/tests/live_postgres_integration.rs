@@ -134,19 +134,41 @@ fn live_postgres_scram_sha256_tls_migrations_and_epoch_fencing() {
         }
     ));
 
-    // Hot eviction before cold coverage (d3 > d2) must fail watermark invariant
+    // Hot eviction beyond view_cutoff_ts / cold coverage must fail watermark invariant
     let evict_err = store
         .can_evict_hot_partitions(&env_name, &model_name, d3)
-        .expect_err("evicting beyond cold coverage must fail");
+        .expect_err("evicting beyond view_cutoff_ts/cold coverage must fail");
     assert!(matches!(evict_err, StateError::WatermarkViolation(_)));
 
-    // Once cold covers [d1, d3), eviction at d3 succeeds
+    // Evicting up to current view_cutoff_ts (`d2`) covered by cold `[d1, d2)` succeeds
+    store
+        .can_evict_hot_partitions(&env_name, &model_name, d2)
+        .expect("eviction within view_cutoff_ts and cold coverage succeeds");
+
+    // Promote view_cutoff_ts to `d3` and cover cold `[d1, d3)` -> eviction up to `d3` succeeds
     store
         .record_intervals(&snap_v1, "cold", &[iv_cold_full], &plan1, now_ts)
         .expect("record full cold interval");
+    let epoch2 = store
+        .promote_environment(
+            &env_name,
+            epoch1,
+            &plan1,
+            &[EnvBindingRecord {
+                env_name: env_name.clone(),
+                model_name: model_name.clone(),
+                snapshot_id: snap_v1.clone(),
+                virtual_ref: format!("lakehouse.{env_name}_silver.orders"),
+                view_cutoff_ts: Some(d3),
+            }],
+            None,
+            now_ts + 1,
+        )
+        .expect("promote cutoff d3");
+    assert_eq!(epoch2, 2);
     store
         .can_evict_hot_partitions(&env_name, &model_name, d3)
-        .expect("eviction within cold coverage succeeds");
+        .expect("eviction within updated view_cutoff_ts and cold coverage succeeds");
 
     // Verify snap_v2 carry-forward + v2 metadata
     store

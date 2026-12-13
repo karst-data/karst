@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use karst_adapter_doris::{DorisMysqlConfig, DorisMysqlExecutor, SqlExecutor};
+use karst_adapter_doris::{AlterPollConfig, DorisMysqlConfig, DorisMysqlExecutor, SqlExecutor};
 use karst_core::{
     build_dry_run_plan_with_options, LoadedModel, LoadedProject, MacroContext, MacroRegistry,
     PlanOptions, PlanStep, ProjectConfig,
@@ -152,7 +152,7 @@ fn live_doris_and_postgres_forward_only_and_watermark_eviction() {
              properties ('replication_allocation' = 'tag.location.default: 1')\n\
            )\n\
          );\n\
-         SELECT id, ds FROM {db}.src_events WHERE ds >= @start_ts AND ds < @end_ts;"
+         SELECT CAST(id AS BIGINT) AS id, CAST(ds AS DATETIME) AS ds FROM {db}.src_events WHERE ds >= @start_ts AND ds < @end_ts;"
     );
     let proj_v1 = build_single_model(&sql_v1, "ml", &db);
     let mut ctx_v1 = MacroContext::default_for_env(&env_name, "");
@@ -181,7 +181,10 @@ fn live_doris_and_postgres_forward_only_and_watermark_eviction() {
         expires_at: None,
         temporal_workflow_id: None,
         preserve_unselected_bindings: false,
-        alter_poll: None,
+        alter_poll: Some(AlterPollConfig {
+            max_attempts: 60,
+            poll_interval_ms: 500,
+        }),
     };
     let rep1 = execute_plan_locally(&proj_v1, &plan_v1, cleanup.exec, &state, &cfg)
         .expect("execute v1 locally against live Doris + Postgres");
@@ -197,7 +200,7 @@ fn live_doris_and_postgres_forward_only_and_watermark_eviction() {
              properties ('replication_allocation' = 'tag.location.default: 1')\n\
            )\n\
          );\n\
-         SELECT id, ds, 'v2' AS version_tag FROM {db}.src_events WHERE ds >= @start_ts AND ds < @end_ts;"
+         SELECT CAST(id AS BIGINT) AS id, CAST(ds AS DATETIME) AS ds, 'v2' AS version_tag FROM {db}.src_events WHERE ds >= @start_ts AND ds < @end_ts;"
     );
     let proj_v2 = build_single_model(&sql_v2, "ml", &db);
     let mut ctx_v2 = MacroContext::default_for_env(&env_name, "");

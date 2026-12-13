@@ -742,9 +742,28 @@ pub fn populate_state_plan_options(
                 | ChangeCategory::NoChange
         ) {
             forward_or_non_breaking_models.insert(pm.name.clone());
-            if !opts.physical_table_overrides.contains_key(&pm.name) {
-                let prev_targets = parse_physical_targets(&prev_snap.physical_targets_json);
-                if !prev_targets.is_empty() {
+            let prev_targets = parse_physical_targets(&prev_snap.physical_targets_json);
+            if !prev_targets.is_empty() {
+                if !diff.added_columns.is_empty() && !opts.online_alters.contains_key(&pm.name) {
+                    let target_tbl = &prev_targets[0].table_fqn;
+                    let alter_stmts: Vec<String> = diff
+                        .added_columns
+                        .iter()
+                        .map(|col_name| {
+                            let dtype = pm
+                                .output_columns
+                                .iter()
+                                .find(|c| c.name.eq_ignore_ascii_case(col_name))
+                                .and_then(|c| c.data_type.as_deref())
+                                .unwrap_or("STRING");
+                            format!("ALTER TABLE {target_tbl} ADD COLUMN {col_name} {dtype} NULL;")
+                        })
+                        .collect();
+                    if !alter_stmts.is_empty() {
+                        opts.online_alters.insert(pm.name.clone(), alter_stmts);
+                    }
+                }
+                if !opts.physical_table_overrides.contains_key(&pm.name) {
                     opts.physical_table_overrides
                         .insert(pm.name.clone(), prev_targets);
                 }

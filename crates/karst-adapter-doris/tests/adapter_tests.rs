@@ -214,7 +214,7 @@ fn stream_load_follows_307_redirect_to_be() {
         let mut buf = [0u8; 4096];
         let _ = stream.read(&mut buf).unwrap();
         let redirect = format!(
-            "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://{be_addr}/api/bronze/seed_codes/_stream_load\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://root:@{be_addr}/api/bronze/seed_codes/_stream_load\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
         );
         stream.write_all(redirect.as_bytes()).unwrap();
         stream.flush().unwrap();

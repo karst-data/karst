@@ -31,6 +31,9 @@ pub struct StreamLoadConfig {
     pub format: StreamLoadFormat,
     pub timeout_secs: u64,
     pub tls: TlsConfig,
+    /// Optional host rewrite when following a `307`/`302` FE->BE redirect
+    /// (useful behind port-forwarding or NAT where BE's registered IP is private).
+    pub redirect_host_override: Option<String>,
 }
 
 impl Default for StreamLoadConfig {
@@ -49,6 +52,7 @@ impl Default for StreamLoadConfig {
             format: StreamLoadFormat::Csv,
             timeout_secs: 60,
             tls: TlsConfig::default(),
+            redirect_host_override: None,
         }
     }
 }
@@ -74,8 +78,8 @@ pub fn stream_load(cfg: &StreamLoadConfig, payload: &[u8]) -> Result<StreamLoadR
         cfg.fe_host, cfg.fe_port, cfg.database, cfg.table
     );
 
-    for _ in 0..3 {
-        let resp = send_put_stream_load(cfg, &url, payload)?;
+    for attempt in 0..3 {
+        let resp = send_put_stream_load(cfg, &url, payload, attempt > 0)?;
         if resp.status == 307 || resp.status == 302 {
             let loc = resp.headers.get("location").ok_or_else(|| {
                 format!(
@@ -109,8 +113,18 @@ fn send_put_stream_load(
     cfg: &StreamLoadConfig,
     url: &str,
     payload: &[u8],
+    is_redirect: bool,
 ) -> Result<RawHttpResp, String> {
-    let (is_https, host, port, path) = parse_http_url(url)?;
+    let (is_https, parsed_host, port, path) = parse_http_url(url)?;
+    let host = if is_redirect {
+        cfg.redirect_host_override
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map_or(parsed_host, str::to_string)
+    } else {
+        parsed_host
+    };
     let addr = format!("{host}:{port}");
     let tcp = TcpStream::connect(&addr)
         .map_err(|e| format!("Stream Load connect `{addr}` failed: {e}"))?;
@@ -355,10 +369,13 @@ fn parse_http_url(url: &str) -> Result<(bool, String, u16, String), String> {
             "Stream Load requires http:// or https:// URL, got `{url}`"
         ));
     };
-    let (authority, path) = match rest.find('/') {
+    let (raw_authority, path) = match rest.find('/') {
         Some(idx) => (&rest[..idx], rest[idx..].to_string()),
         None => (rest, "/".to_string()),
     };
+    let authority = raw_authority
+        .rsplit_once('@')
+        .map_or(raw_authority, |(_, host_port)| host_port);
     let (host, port) = if authority.starts_with('[') {
         if let Some(end_bracket) = authority.find(']') {
             let h = &authority[1..end_bracket];
