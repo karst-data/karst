@@ -3104,3 +3104,106 @@ message DualTableRow {
         "Postgres-only option on id must not suppress unannotated scalar label: {col_names:?}"
     );
 }
+
+#[test]
+fn execution_plan_json_serializes_upstream_models_and_external_sources() {
+    use karst_core::{parse_core_json, CoreJsonValue};
+
+    let tmp_dir =
+        std::env::temp_dir().join(format!("karst_plan_json_lineage_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let models_dir = tmp_dir.join("models");
+    std::fs::create_dir_all(&models_dir).unwrap();
+    std::fs::write(
+        tmp_dir.join("karst.toml"),
+        r#"[project]
+name = "part2-test"
+default_env = "prod"
+
+[defaults]
+catalog = "internal"
+schema = "tenant_demo"
+
+[paths]
+models = "models"
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        models_dir.join("stg_part2_patients.sql"),
+        r#"MODEL (name internal.tenant_demo.stg_part2_patients, kind VIEW);
+SELECT p.patient_id
+FROM internal.tenant_demo.patients p
+WHERE NOT EXISTS (
+    SELECT 1
+    FROM internal.tenant_demo.part2_consents c
+    WHERE c.patient_id = p.patient_id
+);
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        models_dir.join("vw_summary.sql"),
+        r#"MODEL (name internal.tenant_demo.vw_summary, kind VIEW);
+SELECT e.encounter_id, p.patient_id
+FROM internal.tenant_demo.encounters e
+JOIN internal.tenant_demo.stg_part2_patients p ON e.patient_id = p.patient_id;
+"#,
+    )
+    .unwrap();
+
+    let project = load_project(&tmp_dir).unwrap();
+    let ctx = MacroContext::default_for_env("prod", "");
+    let plan = build_dry_run_plan(&project, "prod", &ctx).unwrap();
+    let plan_json = plan.to_json();
+    let parsed = parse_core_json(&plan_json).unwrap();
+    let models = parsed
+        .get("models")
+        .and_then(CoreJsonValue::as_array)
+        .expect("models array in ExecutionPlan JSON");
+
+    let stg = models
+        .iter()
+        .find(|m| {
+            m.get("name").and_then(CoreJsonValue::as_str)
+                == Some("internal.tenant_demo.stg_part2_patients")
+        })
+        .expect("stg_part2_patients in plan models");
+    let stg_ext: Vec<&str> = stg
+        .get("external_sources")
+        .and_then(CoreJsonValue::as_array)
+        .expect("external_sources array")
+        .iter()
+        .filter_map(CoreJsonValue::as_str)
+        .collect();
+    assert!(
+        stg_ext.contains(&"internal.tenant_demo.patients")
+            && stg_ext.contains(&"internal.tenant_demo.part2_consents"),
+        "expected patients and subquery part2_consents in external_sources, got: {stg_ext:?}"
+    );
+
+    let vw = models
+        .iter()
+        .find(|m| {
+            m.get("name").and_then(CoreJsonValue::as_str) == Some("internal.tenant_demo.vw_summary")
+        })
+        .expect("vw_summary in plan models");
+    let vw_up: Vec<&str> = vw
+        .get("upstream_models")
+        .and_then(CoreJsonValue::as_array)
+        .expect("upstream_models array")
+        .iter()
+        .filter_map(CoreJsonValue::as_str)
+        .collect();
+    let vw_ext: Vec<&str> = vw
+        .get("external_sources")
+        .and_then(CoreJsonValue::as_array)
+        .expect("external_sources array")
+        .iter()
+        .filter_map(CoreJsonValue::as_str)
+        .collect();
+    assert_eq!(vw_up, vec!["internal.tenant_demo.stg_part2_patients"]);
+    assert_eq!(vw_ext, vec!["internal.tenant_demo.encounters"]);
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

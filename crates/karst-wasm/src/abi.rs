@@ -12,7 +12,7 @@ use crate::error::WasmError;
 use crate::vm::{ExportKind, Val, WasmInstance, WasmModule};
 
 pub const ABI_VERSION: i32 = 1;
-pub const DEFAULT_FUEL: u64 = 1_000_000;
+pub const DEFAULT_FUEL: u64 = 10_000_000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PluginManifest {

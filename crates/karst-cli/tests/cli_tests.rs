@@ -5148,3 +5148,82 @@ WHERE r.id = UUID();
     assert!(rules.contains("K_TENANT_ISOLATION"), "{rules:?}");
     assert!(rules.contains("K_NO_NONDETERMINISTIC_MTMV"), "{rules:?}");
 }
+
+#[test]
+fn cli_ci_check_plugin_lints_external_sources_and_fails_on_error() {
+    let tmp = TempDir::new("karst_cli_ci_check_plugin");
+    let proj_dir = tmp.path().join("views");
+    let models_dir = proj_dir.join("models");
+    fs::create_dir_all(&models_dir).unwrap();
+
+    fs::write(
+        proj_dir.join("karst.toml"),
+        r#"[project]
+name = "plugin-policy-test"
+default_env = "prod"
+
+[defaults]
+catalog = "internal"
+schema = "tenant_demo"
+
+[paths]
+models = "models"
+"#,
+    )
+    .unwrap();
+    fs::write(
+        models_dir.join("vw_raw.sql"),
+        r#"MODEL (name internal.tenant_demo.vw_raw, kind VIEW);
+SELECT p.patient_id
+FROM internal.tenant_demo.patients p
+JOIN internal.tenant_demo.part2_consents c ON c.patient_id = p.patient_id;
+"#,
+    )
+    .unwrap();
+
+    let err_wasm = tmp.path().join("flag_external.wasm");
+    let err_bytes = karst_wasm::build_substr_lint_plugin(
+        "\"external_sources\": [\"internal.tenant_demo.part2_consents\"",
+        r#"{"diagnostics":[{"severity":"error","model":"vw_raw","message":"policy error triggered by external_sources"}]}"#,
+        r#"{"diagnostics":[]}"#,
+    );
+    fs::write(&err_wasm, err_bytes).unwrap();
+
+    let fail_out = run_karst(&[
+        "ci-check",
+        proj_dir.to_str().unwrap(),
+        "--plugin",
+        err_wasm.to_str().unwrap(),
+    ]);
+    assert!(
+        !fail_out.status.success(),
+        "expected ci-check --plugin error diagnostic to exit non-zero, stdout:\n{}\nstderr:\n{}",
+        stdout_str(&fail_out),
+        stderr_str(&fail_out)
+    );
+    let combined = format!("{}\n{}", stdout_str(&fail_out), stderr_str(&fail_out));
+    assert!(
+        combined.contains("[plugin:ERROR]") && combined.contains("external_sources"),
+        "expected plugin error message in output:\n{combined}"
+    );
+
+    let pass_wasm = tmp.path().join("clean.wasm");
+    let pass_bytes = karst_wasm::build_substr_lint_plugin(
+        "nonexistent_table_xyz",
+        r#"{"diagnostics":[{"severity":"error","model":"vw_raw","message":"should not fire"}]}"#,
+        r#"{"diagnostics":[]}"#,
+    );
+    fs::write(&pass_wasm, pass_bytes).unwrap();
+    let pass_out = run_karst(&[
+        "ci-check",
+        proj_dir.to_str().unwrap(),
+        "--plugin",
+        pass_wasm.to_str().unwrap(),
+    ]);
+    assert!(
+        pass_out.status.success(),
+        "expected clean plugin to pass ci-check, stdout:\n{}\nstderr:\n{}",
+        stdout_str(&pass_out),
+        stderr_str(&pass_out)
+    );
+}
