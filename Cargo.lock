@@ -92,7 +92,7 @@ dependencies = [
 
 [[package]]
 name = "karst-adapter-doris"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "karst-core",
  "karst-net",
@@ -102,7 +102,7 @@ dependencies = [
 
 [[package]]
 name = "karst-catalog-gravitino"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "karst-net",
  "karst-semantics",
@@ -110,7 +110,7 @@ dependencies = [
 
 [[package]]
 name = "karst-cli"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "karst-adapter-doris",
  "karst-catalog-gravitino",
@@ -126,7 +126,7 @@ dependencies = [
 
 [[package]]
 name = "karst-core"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "karst-semantics",
  "karst-syntax",
@@ -134,14 +134,14 @@ dependencies = [
 
 [[package]]
 name = "karst-dialects"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "karst-syntax",
 ]
 
 [[package]]
 name = "karst-exec"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "karst-adapter-doris",
  "karst-catalog-gravitino",
@@ -153,7 +153,7 @@ dependencies = [
 
 [[package]]
 name = "karst-lsp"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "karst-catalog-gravitino",
  "karst-core",
@@ -163,7 +163,7 @@ dependencies = [
 
 [[package]]
 name = "karst-net"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "rustls",
  "rustls-pemfile",
@@ -173,14 +173,14 @@ dependencies = [
 
 [[package]]
 name = "karst-semantics"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "karst-syntax",
 ]
 
 [[package]]
 name = "karst-state"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "karst-core",
  "karst-net",
@@ -190,11 +190,11 @@ dependencies = [
 
 [[package]]
 name = "karst-syntax"
-version = "0.4.2"
+version = "0.4.3"
 
 [[package]]
 name = "karst-wasm"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "karst-catalog-gravitino",
  "karst-core",

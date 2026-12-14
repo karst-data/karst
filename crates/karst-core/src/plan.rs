@@ -1372,6 +1372,16 @@ fn write_planned_model_json(m: &PlannedModel, out: &mut String) {
         );
     }
     out.push_str("],\n");
+    let _ = writeln!(
+        out,
+        "      \"upstream_models\": {},",
+        json_str_array(&m.upstream_models)
+    );
+    let _ = writeln!(
+        out,
+        "      \"external_sources\": {},",
+        json_str_array(&m.external_sources)
+    );
     out.push_str("      \"output_columns\": [");
     for (i, col) in m.output_columns.iter().enumerate() {
         if i > 0 {
