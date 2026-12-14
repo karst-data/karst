@@ -700,3 +700,87 @@ FROM events;"
     assert!(fmt2.diagnostics.is_empty(), "{:?}", fmt2.diagnostics);
     assert_eq!(fmt1.value, fmt2.value, "FILTER format must be idempotent");
 }
+
+#[test]
+fn formats_operator_precedence_and_parentheses_faithfully() {
+    let sql = "\
+SELECT
+  a AND (b OR c) AS c1,
+  (a OR b) AND c AS c2,
+  a AND ((b AND c) OR d LIKE 'Z85%') AS c3,
+  NOT (a AND b) AS c4,
+  NOT (a OR b) AS c5,
+  (a - b) * 100.0 / c AS c6,
+  a - (b - c) AS c7,
+  a - (b + c) AS c8,
+  a / (b * c) AS c9,
+  (a + b) * (c + d) AS c10,
+  -(-x) AS c11,
+  -(a + b) AS c12,
+  +(a - b) AS c13,
+  (a OR b) IS NULL AS c14,
+  (a = b) = TRUE AS c15,
+  (a + b) IN (1, 2) AS c16,
+  (a OR b) IN (TRUE, FALSE) AS c17,
+  (a AND b) BETWEEN (x OR y) AND (z AND w) AS c18,
+  a AND b AND c AS c19,
+  a OR b OR c AS c20
+FROM t;";
+
+    let parsed = parse_file(sql);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+
+    let fmt1 = format_sql(sql);
+    assert!(fmt1.diagnostics.is_empty(), "{:?}", fmt1.diagnostics);
+
+    let norm1 = normalize_sql(sql);
+    assert!(norm1.diagnostics.is_empty(), "{:?}", norm1.diagnostics);
+
+    for expected in [
+        "a AND (b OR c) AS c1",
+        "(a OR b) AND c AS c2",
+        "a AND (b AND c OR d LIKE 'Z85%') AS c3",
+        "NOT (a AND b) AS c4",
+        "NOT (a OR b) AS c5",
+        "(a - b) * 100.0 / c AS c6",
+        "a - (b - c) AS c7",
+        "a - (b + c) AS c8",
+        "a / (b * c) AS c9",
+        "(a + b) * (c + d) AS c10",
+        "-(-x) AS c11",
+        "-(a + b) AS c12",
+        "+(a - b) AS c13",
+        "(a OR b) IS NULL AS c14",
+        "(a = b) = TRUE AS c15",
+        "a + b IN (1, 2) AS c16",
+        "(a OR b) IN (TRUE, FALSE) AS c17",
+        "(a AND b) BETWEEN (x OR y) AND (z AND w) AS c18",
+        "a AND b AND c AS c19",
+        "a OR b OR c AS c20",
+    ] {
+        assert!(
+            fmt1.value.contains(expected),
+            "expected formatted output to contain `{expected}`, got:\n{}",
+            fmt1.value
+        );
+    }
+
+    // Re-parse formatted SQL and verify structural equivalence, distinctness from
+    // unparenthesized grouping, and idempotence.
+    let reparsed = parse_file(&fmt1.value);
+    assert!(
+        reparsed.diagnostics.is_empty(),
+        "{:?}",
+        reparsed.diagnostics
+    );
+
+    let fmt2 = format_sql(&fmt1.value);
+    assert_eq!(fmt1.value, fmt2.value);
+
+    let norm2 = normalize_sql(&fmt1.value);
+    assert_eq!(norm1.value, norm2.value);
+
+    let ungrouped_norm = normalize_sql("SELECT a AND b OR c FROM t;");
+    let grouped_norm = normalize_sql("SELECT a AND (b OR c) FROM t;");
+    assert_ne!(ungrouped_norm.value, grouped_norm.value);
+}
