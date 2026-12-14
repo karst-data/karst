@@ -1437,3 +1437,124 @@ fn stream_load_https_100_continue_redirect_and_bearer_auth() {
 
     let _ = fs::remove_file(ca_path);
 }
+
+#[test]
+fn phase7_sync_migrations_root_tracks_unrendered_template_vars_and_column_provenance() {
+    use karst_adapter_doris::{sync_migrations_root, DdlCatalogSyncOptions};
+    use karst_semantics::{CanonicalTableRef, DataType};
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(1);
+    let root = std::env::temp_dir().join(format!("karst_p7_mig_root_{nanos}"));
+    let chain_a = root.join("hl7-ingest-worker/migrations");
+    let chain_b = root.join("ehr-connections-service/migrations");
+    fs::create_dir_all(&chain_a).unwrap();
+    fs::create_dir_all(&chain_b).unwrap();
+
+    fs::write(chain_a.join("00000000000000_tenant.sql"), "").unwrap();
+    fs::write(
+        chain_a.join("20261027000000_baseline.sql"),
+        r#"
+CREATE TABLE IF NOT EXISTS internal.tenant_${TENANT_SLUG}.patients (
+    patient_id VARCHAR(64) NOT NULL,
+    legacy_col VARCHAR(32) NULL
+)
+UNIQUE KEY(patient_id)
+DISTRIBUTED BY HASH(patient_id) BUCKETS ${TENANT_BUCKETS};
+"#,
+    )
+    .unwrap();
+    fs::write(
+        chain_a.join("20261210020000_add_secondary.sql"),
+        r#"
+ALTER TABLE internal.tenant_${TENANT_SLUG}.patients ADD COLUMN secondary_id VARCHAR(64);
+ALTER TABLE internal.tenant_${TENANT_SLUG}.patients RENAME COLUMN legacy_col TO external_mrn;
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        chain_b.join("20261209000000_baseline.sql"),
+        r#"
+CREATE TABLE IF NOT EXISTS internal.tenant_${TENANT_SLUG}.ehr_configs (
+    config_id VARCHAR(64) NOT NULL
+)
+UNIQUE KEY(config_id)
+DISTRIBUTED BY HASH(config_id) BUCKETS ${TENANT_BUCKETS};
+"#,
+    )
+    .unwrap();
+    fs::write(
+        chain_b.join("20261211010000_recreate_ehr_configs.sql"),
+        r#"
+DROP TABLE IF EXISTS internal.tenant_${TENANT_SLUG}.ehr_configs;
+CREATE TABLE IF NOT EXISTS internal.tenant_${TENANT_SLUG}.ehr_configs (
+    config_id VARCHAR(64) NOT NULL,
+    timezone VARCHAR(64) NULL
+)
+UNIQUE KEY(config_id)
+DISTRIBUTED BY HASH(config_id) BUCKETS ${TENANT_BUCKETS};
+"#,
+    )
+    .unwrap();
+
+    let opts = DdlCatalogSyncOptions {
+        default_metalake: None,
+        default_catalog: Some("internal".to_string()),
+        default_schema: None,
+        iceberg_catalogs: BTreeSet::from(["azra_lake".to_string()]),
+    };
+
+    let (snap, prov) =
+        sync_migrations_root(&root, &BTreeMap::new(), &opts).expect("migrations root replays");
+
+    let patients_ref = CanonicalTableRef {
+        metalake: None,
+        catalog: Some("internal".to_string()),
+        schema: Some("tenant_${TENANT_SLUG}".to_string()),
+        table: "patients".to_string(),
+    };
+    let patients_meta = snap.tables.get(&patients_ref).expect("patients table");
+    assert_eq!(patients_meta.columns.len(), 3);
+    assert_eq!(patients_meta.columns[1].name, "external_mrn");
+    assert_eq!(patients_meta.columns[2].name, "secondary_id");
+    assert_eq!(patients_meta.columns[2].data_type, DataType::VarChar(64));
+
+    let p_prov = prov.lookup(&patients_ref).expect("patients provenance");
+    assert_eq!(p_prov.chain, "hl7-ingest-worker");
+    assert_eq!(p_prov.table_version, "20261027000000");
+    assert_eq!(
+        p_prov.column_versions.get("patient_id").map(String::as_str),
+        Some("20261027000000")
+    );
+    assert_eq!(
+        p_prov
+            .column_versions
+            .get("secondary_id")
+            .map(String::as_str),
+        Some("20261210020000")
+    );
+    assert_eq!(
+        p_prov
+            .column_versions
+            .get("external_mrn")
+            .map(String::as_str),
+        Some("20261210020000")
+    );
+    assert!(!p_prov.column_versions.contains_key("legacy_col"));
+
+    let configs_ref = CanonicalTableRef {
+        metalake: None,
+        catalog: Some("internal".to_string()),
+        schema: Some("tenant_${TENANT_SLUG}".to_string()),
+        table: "ehr_configs".to_string(),
+    };
+    let c_prov = prov.lookup(&configs_ref).expect("ehr_configs provenance");
+    assert_eq!(c_prov.chain, "ehr-connections-service");
+    assert_eq!(c_prov.table_version, "20261211010000");
+
+    let _ = fs::remove_dir_all(root);
+}

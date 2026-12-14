@@ -77,7 +77,10 @@ karst inspect examples/lakehouse [--model <name>] [--env <env>] [--var KEY=VAL] 
 karst validate examples/lakehouse [--env prod] [--var KEY=VAL] [--plugin /path/to/plugin.wasm] [--json]
 karst ci-check examples/lakehouse [--env prod] [--var KEY=VAL] [--plugin /path/to/plugin.wasm] [--check-fmt] [--json]
 karst impact examples/lakehouse --changed macros/math.sql [--env prod] [--var KEY=VAL] [--json]
-karst lint examples/lakehouse [--doris-policy] [--forbid-types jsonb,variant] [--env <env>] [--var KEY=VAL] [--strict] [--json]
+karst lint examples/lakehouse [--doris-policy] [--forbid-types jsonb,variant] [--tenant-schema-pattern 'tenant_${TENANT_SLUG}'] [--allowed-global-schemas internal.terminology] [--env <env>] [--var KEY=VAL] [--strict] [--json]
+karst compile examples/multi_tenant --bundle --preserve-vars TENANT_SLUG,TENANT_BUCKETS [--migrations-root doris/tenant/] [--ddl-dir ddls/] [--iceberg-catalog azra_lake] [--retired retired.toml] --out dist/bundle/
+karst contract snapshot examples/multi_tenant [--preserve-vars TENANT_SLUG,TENANT_BUCKETS] [--migrations-root doris/tenant/] --out output_schema.lock.json
+karst contract check examples/multi_tenant --baseline output_schema.lock.json [--tier app] [--strict] [--json]
 karst stats examples/lakehouse [--env prod] [--var KEY=VAL] [--json]
 karst plan examples/lakehouse [--state karst.db] [--env <env>] [--var KEY=VAL] [--select silver.orders+] [--live-ddl-dir ddls/] [--restate] [--forward-only] [--effective-from <ts>] [--dev-preview-intervals <n>] [--strategy <doris_view|iceberg_wap>]
 karst explain examples/lakehouse [--select <sel>] [--state karst.db] [--env <env>] [--var KEY=VAL] [--json]
@@ -138,4 +141,4 @@ docker compose -f docker-compose.integration.yml up -d postgres doris-fe doris-b
 docker compose -f docker-compose.integration.yml down -v
 ```
 
-See [docs/INTEGRATION_TESTING.md](docs/INTEGRATION_TESTING.md) and [docs/PHASE6_RFC.md](docs/PHASE6_RFC.md) for environment variables, covered test cases, and the Phase 6 production-readiness architecture.
+See [docs/INTEGRATION_TESTING.md](docs/INTEGRATION_TESTING.md), [docs/PHASE6_RFC.md](docs/PHASE6_RFC.md), and [docs/PHASE7_RFC.md](docs/PHASE7_RFC.md) for environment variables, covered test cases, Phase 6 production-readiness, and Phase 7 multi-tenant bundle/contract governance.

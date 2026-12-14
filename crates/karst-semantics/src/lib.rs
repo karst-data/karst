@@ -10,8 +10,8 @@ pub mod types;
 
 pub use binder::{bind_query, BindContext, BoundColumn, BoundQuery, ColumnOrigin, TransformKind};
 pub use catalog::{
-    CanonicalTableRef, CatalogProvider, CatalogSnapshot, ColumnMeta, InMemoryCatalog, StorageKind,
-    TableMeta,
+    lowercase_preserving_template_vars, CanonicalTableRef, CatalogProvider, CatalogSnapshot,
+    ColumnMeta, InMemoryCatalog, StorageKind, TableMeta,
 };
 pub use deps::{extract_file_dependencies, extract_query_dependencies};
 pub use diff::{
@@ -20,6 +20,6 @@ pub use diff::{
 };
 pub use hint::{classify_hint, HintClass};
 pub use types::{
-    parse_data_type, types_equivalent_for_target, validate_type_for_storage, DataType,
-    StorageTarget, TimestampTz,
+    is_safe_type_widening, parse_data_type, types_equivalent_for_target, validate_type_for_storage,
+    DataType, StorageTarget, TimestampTz,
 };

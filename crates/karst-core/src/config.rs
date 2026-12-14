@@ -42,6 +42,21 @@ pub struct GravitinoProfileConfig {
     pub oauth_scope: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct BundleConfig {
+    pub name: Option<String>,
+    pub tier: Option<String>,
+    pub plane: Option<String>,
+    pub api_version: Option<String>,
+    pub preserve_vars: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct LintConfig {
+    pub tenant_schema_pattern: Option<String>,
+    pub allowed_global_schemas: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProjectConfig {
     pub project_name: String,
@@ -56,6 +71,8 @@ pub struct ProjectConfig {
     pub vars: BTreeMap<String, String>,
     pub doris_profiles: BTreeMap<String, DorisProfileConfig>,
     pub gravitino_profiles: BTreeMap<String, GravitinoProfileConfig>,
+    pub bundle: BundleConfig,
+    pub lint: LintConfig,
 }
 
 impl Default for ProjectConfig {
@@ -75,6 +92,8 @@ impl Default for ProjectConfig {
             vars: BTreeMap::new(),
             doris_profiles: BTreeMap::new(),
             gravitino_profiles: BTreeMap::new(),
+            bundle: BundleConfig::default(),
+            lint: LintConfig::default(),
         }
     }
 }
@@ -222,6 +241,23 @@ pub fn parse_karst_toml(source: &str) -> Result<ProjectConfig, String> {
                     _ => {}
                 }
             }
+            "bundle" => match key {
+                "name" => cfg.bundle.name = Some(val),
+                "tier" => cfg.bundle.tier = Some(val),
+                "plane" => cfg.bundle.plane = Some(val),
+                "api_version" => cfg.bundle.api_version = Some(val),
+                "preserve_vars" => {
+                    cfg.bundle.preserve_vars = parse_csv_list(&val);
+                }
+                _ => {}
+            },
+            "lint" => match key {
+                "tenant_schema_pattern" => cfg.lint.tenant_schema_pattern = Some(val),
+                "allowed_global_schemas" => {
+                    cfg.lint.allowed_global_schemas = parse_csv_list(&val);
+                }
+                _ => {}
+            },
             _ => {}
         }
     }
@@ -232,6 +268,25 @@ pub fn parse_karst_toml(source: &str) -> Result<ProjectConfig, String> {
     }
 
     Ok(cfg)
+}
+
+fn parse_csv_list(raw: &str) -> Vec<String> {
+    let inner = raw.trim().trim_start_matches('[').trim_end_matches(']');
+    inner
+        .split(',')
+        .map(|s| {
+            let trimmed = s.trim();
+            if trimmed.len() >= 2
+                && ((trimmed.starts_with('"') && trimmed.ends_with('"'))
+                    || (trimmed.starts_with('\'') && trimmed.ends_with('\'')))
+            {
+                trimmed[1..trimmed.len() - 1].trim().to_string()
+            } else {
+                trimmed.to_string()
+            }
+        })
+        .filter(|s| !s.is_empty())
+        .collect()
 }
 
 fn strip_toml_comment(line: &str) -> &str {

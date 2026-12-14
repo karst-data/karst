@@ -6,6 +6,7 @@ use std::process;
 mod cmd;
 mod common;
 
+use crate::cmd::bundle::{cmd_compile, cmd_contract};
 use crate::cmd::dialects::{cmd_migrate, cmd_plugin, cmd_transpile};
 use crate::cmd::ops::{
     cmd_cancel_step, cmd_catalog_sync, cmd_drift, cmd_exec_step, cmd_export_steps, cmd_gc,
@@ -85,6 +86,10 @@ fn main() {
         cmd_plugin(&args[1..]);
         return;
     }
+    if subcmd == "contract" {
+        cmd_contract(&args[1..]);
+        return;
+    }
     if subcmd == "lsp" {
         cmd_lsp();
         return;
@@ -127,6 +132,10 @@ fn main() {
         }
         "stats" => {
             cmd_stats(Path::new(path), &args[2..]);
+            return;
+        }
+        "compile" => {
+            cmd_compile(Path::new(path), &args[2..]);
             return;
         }
         "migrate" => {
@@ -228,7 +237,9 @@ USAGE:\n  \
   karst validate <project_dir> [--env <env>] [--var KEY=VAL] [--plugin <file.wasm>] [--json]\n  \
   karst ci-check <project_dir> [--env <env>] [--var KEY=VAL] [--plugin <file.wasm>] [--check-fmt] [--json]\n  \
   karst impact   <project_dir> --changed <path_or_model> [--changed <...>] [--env <env>] [--var KEY=VAL] [--json]\n  \
-  karst lint     <project_dir|dir|file> [--doris-policy] [--forbid-types <csv>] [--env <env>] [--var KEY=VAL] [--strict] [--json]\n  \
+  karst lint     <project_dir|dir|file> [--doris-policy] [--forbid-types <csv>] [--tenant-schema-pattern <pat>] [--allowed-global-schemas <csv>] [--env <env>] [--var KEY=VAL] [--strict] [--json]\n  \
+  karst compile  <project_dir> --bundle [--preserve-vars <csv>] [--migrations-root <dir>]... [--ddl-dir <dir>]... [--iceberg-catalog <name>]... [--retired <file.toml>] [--bundle-name <name>] [--tier <tier>] [--plane <plane>] [--select <sel>] [--env <env>] [--var KEY=VAL] [--out <dir>] [--json]\n  \
+  karst contract <check|snapshot> <project_dir|manifest.json> [--baseline <lock.json>] [--out <lock.json>] [--preserve-vars <csv>] [--migrations-root <dir>]... [--ddl-dir <dir>]... [--iceberg-catalog <name>]... [--tier <tier>] [--strict] [--env <env>] [--var KEY=VAL] [--json]\n  \
   karst stats    <project_dir> [--env <env>] [--var KEY=VAL] [--json]\n  \
   karst migrate  <input_dir> --from <spark|hive|postgres|trino|snowflake|bigquery|clickhouse|duckdb|mysql|redshift|tsql|oracle|databricks|sqlite|starrocks|doris> [--out <dir> | --dry-run] [--json]\n  \
   karst plan    <project_dir> [--env <env>] [--var KEY=VAL] [--state <db|postgres://...>] [--select <sel>] [--live-ddl-dir <dir>] [--start <ts>] [--end <ts>] [--cutoff <ts>] [--evict-hot-before <ts>] [--restate] [--forward-only] [--effective-from <ts>] [--dev-preview-intervals <n>] [--strategy <doris_view|iceberg_wap>] [--plugin <file.wasm>] [--json]\n  \

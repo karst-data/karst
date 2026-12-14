@@ -2,12 +2,16 @@
 //! topological DAG & safety validators, 3-way SHA-256 fingerprinting, and dry-run `ExecutionPlan`.
 
 pub mod atlas_hcl;
+pub mod bundle;
 pub mod catalog_file;
 pub mod config;
+pub mod contract;
 pub mod contract_drift;
 pub mod dag;
 pub mod fingerprint;
+pub mod json;
 pub mod lineage;
+pub mod lint;
 pub mod loader;
 pub mod macros;
 pub mod plan;
@@ -19,9 +23,21 @@ pub use atlas_hcl::{
     sync_catalog_from_atlas_hcl_dir, sync_catalog_from_atlas_hcl_dirs,
     sync_catalog_from_atlas_hcl_str, AtlasHclSyncOptions,
 };
+pub use bundle::{
+    compare_migration_versions, compile_bundle, parse_retired_toml, write_bundle_to_dir,
+    BundleColumn, BundleCompileOptions, BundleManifest, BundleObject, CompiledBundle,
+    CompiledSqlFile, MigrationProvenance, MtmvProperties, QueryRewriterFn, RetiredObject,
+    TableMigrationProvenance, BUNDLE_API_VERSION_V1,
+};
 pub use catalog_file::{parse_catalog_toml, render_catalog_toml};
 pub use config::{
-    parse_karst_toml, DorisProfileConfig, EnvConfig, GravitinoProfileConfig, ProjectConfig,
+    parse_karst_toml, BundleConfig, DorisProfileConfig, EnvConfig, GravitinoProfileConfig,
+    LintConfig, ProjectConfig,
+};
+pub use contract::{
+    check_contract, parse_contract_lock_json, ContractCheckReport, ContractColumn, ContractFinding,
+    ContractLock, ContractNotice, ContractObject, ContractViolationKind,
+    CONTRACT_LOCK_API_VERSION_V1,
 };
 pub use contract_drift::{
     diff_catalog_snapshots, diff_catalog_snapshots_with_ignore, diff_table_against_contract,
@@ -33,12 +49,18 @@ pub use fingerprint::{
     compute_fingerprints, compute_fingerprints_with_plugins, sha256_hex,
     strip_execution_only_hints, ModelFingerprints,
 };
+pub use json::{parse_json as parse_core_json, JsonValue as CoreJsonValue};
 pub use lineage::{
     build_project_lineage, trace_column_lineage, trace_downstream_column_lineage,
     validate_bound_output_types, LineageHop, ModelLineage, ProjectLineage,
 };
+pub use lint::{
+    auto_detect_tenant_schema_pattern, lint_file_doris_policy, lint_model_doris_policy,
+    DorisPolicyConfig, PolicyDiagnostic,
+};
 pub use loader::{
-    inject_virtual_model, load_project, load_project_with_vars, LoadedModel, LoadedProject,
+    inject_virtual_model, load_project, load_project_with_options, load_project_with_vars,
+    LoadedModel, LoadedProject,
 };
 pub use macros::{
     expand_query, expand_query_with_plugins, ExternalMacroEvaluator, MacroContext, MacroRegistry,

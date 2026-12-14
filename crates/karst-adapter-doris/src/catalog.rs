@@ -5,9 +5,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use karst_core::{MigrationProvenance, TableMigrationProvenance};
 use karst_semantics::{
-    parse_data_type, CanonicalTableRef, CatalogSnapshot, ColumnMeta, DataType, StorageKind,
-    TableMeta,
+    lowercase_preserving_template_vars, parse_data_type, CanonicalTableRef, CatalogSnapshot,
+    ColumnMeta, DataType, StorageKind, TableMeta,
 };
 use karst_syntax::ast::{
     ColumnDef, CreateTableStmt, FileItem, Ident, Statement, StorageSpec, TableRef,
@@ -224,10 +225,30 @@ fn parse_sql_ident(s: &str) -> Option<(String, &str)> {
         return None;
     }
 
-    let end = s
-        .char_indices()
-        .find(|(_, ch)| !(ch.is_ascii_alphanumeric() || matches!(ch, '_' | '$')))
-        .map_or(s.len(), |(idx, _)| idx);
+    let bytes = s.as_bytes();
+    let mut end = 0usize;
+    while end < bytes.len() {
+        if bytes[end] == b'$' && bytes.get(end + 1) == Some(&b'{') {
+            if let Some(first) = bytes.get(end + 2).copied() {
+                if first.is_ascii_alphabetic() || first == b'_' {
+                    let mut j = end + 3;
+                    while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_')
+                    {
+                        j += 1;
+                    }
+                    if bytes.get(j) == Some(&b'}') {
+                        end = j + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        if bytes[end].is_ascii_alphanumeric() || matches!(bytes[end], b'_' | b'$') {
+            end += 1;
+        } else {
+            break;
+        }
+    }
     if end == 0 {
         return None;
     }
@@ -389,6 +410,23 @@ fn split_top_level_tokens(s: &str) -> Vec<(usize, usize, &str, bool)> {
         let mut angle_depth = 0usize;
         let mut bare_word = true;
         while i < bytes.len() {
+            if bytes[i] == b'$' && bytes.get(i + 1) == Some(&b'{') {
+                if let Some(first) = bytes.get(i + 2).copied() {
+                    if first.is_ascii_alphabetic() || first == b'_' {
+                        let mut j = i + 3;
+                        while j < bytes.len()
+                            && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_')
+                        {
+                            j += 1;
+                        }
+                        if bytes.get(j) == Some(&b'}') {
+                            bare_word = false;
+                            i = j + 1;
+                            continue;
+                        }
+                    }
+                }
+            }
             if let Some(next_i) = advance_quoted_or_comment(bytes, i) {
                 bare_word = false;
                 i = next_i;
@@ -541,7 +579,18 @@ fn strip_optional_if_exists(s: &str) -> &str {
         .unwrap_or_else(|| strip_leading_sql_comments_and_ws(s))
 }
 
-fn apply_alter_action(table: &mut TableMeta, action: &str) {
+struct MigrationTracker<'a> {
+    chain: &'a str,
+    version: &'a str,
+    provenance: &'a mut MigrationProvenance,
+}
+
+fn apply_alter_action(
+    table: &mut TableMeta,
+    canonical: &CanonicalTableRef,
+    action: &str,
+    mut tracker: Option<&mut MigrationTracker<'_>>,
+) {
     if let Some(after_add) = starts_with_keyword_ci(action, "ADD") {
         if let Some(after_cols) = starts_with_keyword_ci(after_add, "COLUMNS") {
             let body_src = strip_optional_if_not_exists(after_cols);
@@ -552,6 +601,12 @@ fn apply_alter_action(table: &mut TableMeta, action: &str) {
                         .iter()
                         .any(|c| c.name.eq_ignore_ascii_case(&col.name))
                     {
+                        if let Some(t) = tracker.as_deref_mut() {
+                            if let Some(prov) = t.provenance.tables.get_mut(canonical) {
+                                prov.column_versions
+                                    .insert(col.name.to_ascii_lowercase(), t.version.to_string());
+                            }
+                        }
                         table.columns.push(col);
                     }
                 }
@@ -567,6 +622,12 @@ fn apply_alter_action(table: &mut TableMeta, action: &str) {
                     .iter()
                     .any(|c| c.name.eq_ignore_ascii_case(&col.name))
                 {
+                    if let Some(t) = tracker.as_deref_mut() {
+                        if let Some(prov) = t.provenance.tables.get_mut(canonical) {
+                            prov.column_versions
+                                .insert(col.name.to_ascii_lowercase(), t.version.to_string());
+                        }
+                    }
                     insert_column_at(&mut table.columns, col, &pos);
                 }
             }
@@ -582,6 +643,11 @@ fn apply_alter_action(table: &mut TableMeta, action: &str) {
                 table
                     .columns
                     .retain(|c| !c.name.eq_ignore_ascii_case(&col_name));
+                if let Some(t) = tracker {
+                    if let Some(prov) = t.provenance.tables.get_mut(canonical) {
+                        prov.column_versions.remove(&col_name.to_ascii_lowercase());
+                    }
+                }
             }
         }
         return;
@@ -596,6 +662,12 @@ fn apply_alter_action(table: &mut TableMeta, action: &str) {
                     .iter()
                     .position(|c| c.name.eq_ignore_ascii_case(&updated.name))
                 {
+                    if let Some(t) = tracker.as_deref_mut() {
+                        if let Some(prov) = t.provenance.tables.get_mut(canonical) {
+                            prov.column_versions
+                                .insert(updated.name.to_ascii_lowercase(), t.version.to_string());
+                        }
+                    }
                     let mut existing = table.columns.remove(idx);
                     existing.data_type = updated.data_type;
                     existing.nullable = updated.nullable;
@@ -626,6 +698,13 @@ fn apply_alter_action(table: &mut TableMeta, action: &str) {
                 .iter_mut()
                 .find(|c| c.name.eq_ignore_ascii_case(&old_name))
             {
+                if let Some(t) = tracker {
+                    if let Some(prov) = t.provenance.tables.get_mut(canonical) {
+                        prov.column_versions.remove(&old_name.to_ascii_lowercase());
+                        prov.column_versions
+                            .insert(new_name.to_ascii_lowercase(), t.version.to_string());
+                    }
+                }
                 col.name = new_name;
             }
         }
@@ -636,6 +715,7 @@ fn apply_admin_ddl_into(
     raw_sql: &str,
     scope: &TableResolveScope<'_>,
     tables: &mut BTreeMap<CanonicalTableRef, TableMeta>,
+    mut tracker: Option<&mut MigrationTracker<'_>>,
 ) {
     let trimmed = strip_leading_sql_comments_and_ws(raw_sql)
         .trim_end()
@@ -650,6 +730,9 @@ fn apply_admin_ddl_into(
             let target = strip_optional_if_exists(after_table);
             if let Some((canonical, _)) = parse_qualified_table_name(target, scope) {
                 tables.remove(&canonical);
+                if let Some(t) = tracker.as_deref_mut() {
+                    t.provenance.tables.remove(&canonical);
+                }
             }
         }
         return;
@@ -665,7 +748,7 @@ fn apply_admin_ddl_into(
                 return;
             };
             for action in split_alter_actions(actions_sql) {
-                apply_alter_action(table, action);
+                apply_alter_action(table, &canonical, action, tracker.as_deref_mut());
             }
         }
     }
@@ -676,6 +759,7 @@ fn apply_ddl_str_into(
     vars: &BTreeMap<String, String>,
     options: &DdlCatalogSyncOptions,
     tables: &mut BTreeMap<CanonicalTableRef, TableMeta>,
+    mut tracker: Option<&mut MigrationTracker<'_>>,
 ) -> Result<(), Vec<String>> {
     let rendered = interpolate_template_vars(ddl_sql, vars);
     let parsed = parse_file(&rendered);
@@ -692,15 +776,15 @@ fn apply_ddl_str_into(
     let ml = options
         .default_metalake
         .as_deref()
-        .map(str::to_ascii_lowercase);
+        .map(lowercase_preserving_template_vars);
     let cat = options
         .default_catalog
         .as_deref()
-        .map(str::to_ascii_lowercase);
+        .map(lowercase_preserving_template_vars);
     let sch = options
         .default_schema
         .as_deref()
-        .map(str::to_ascii_lowercase);
+        .map(lowercase_preserving_template_vars);
     let scope = TableResolveScope {
         metalake: ml.as_deref(),
         catalog: cat.as_deref(),
@@ -724,10 +808,24 @@ fn apply_ddl_str_into(
                     continue;
                 };
                 let meta = create_table_to_table_meta(canonical.clone(), *ct, &iceberg_cats);
+                if let Some(t) = tracker.as_deref_mut() {
+                    let mut col_vers = BTreeMap::new();
+                    for col in &meta.columns {
+                        col_vers.insert(col.name.to_ascii_lowercase(), t.version.to_string());
+                    }
+                    t.provenance.tables.insert(
+                        canonical.clone(),
+                        TableMigrationProvenance {
+                            chain: t.chain.to_string(),
+                            table_version: t.version.to_string(),
+                            column_versions: col_vers,
+                        },
+                    );
+                }
                 tables.insert(canonical, meta);
             }
             FileItem::Statement(Statement::AdminDdl { sql, .. }) => {
-                apply_admin_ddl_into(&sql, &scope, tables);
+                apply_admin_ddl_into(&sql, &scope, tables, tracker.as_deref_mut());
             }
             _ => {}
         }
@@ -744,7 +842,7 @@ pub fn sync_catalog_from_ddl_str_with_options(
     options: &DdlCatalogSyncOptions,
 ) -> Result<CatalogSnapshot, Vec<String>> {
     let mut tables = BTreeMap::new();
-    apply_ddl_str_into(ddl_sql, vars, options, &mut tables)?;
+    apply_ddl_str_into(ddl_sql, vars, options, &mut tables, None)?;
     Ok(CatalogSnapshot { tables })
 }
 
@@ -812,7 +910,7 @@ fn apply_ddl_dir_into(
                 continue;
             }
         };
-        if let Err(errs) = apply_ddl_str_into(&src, vars, options, tables) {
+        if let Err(errs) = apply_ddl_str_into(&src, vars, options, tables, None) {
             for e in errs {
                 errors.push(format!("{}: {e}", file.display()));
             }
@@ -824,6 +922,110 @@ fn apply_ddl_dir_into(
     }
 
     Ok(())
+}
+
+/// Replay all `<chain>/` (or `<chain>/migrations/`) SQL migration directories under `root`
+/// in lexical order, returning both the folded `CatalogSnapshot` and per-table/per-column
+/// `MigrationProvenance` for automatic `requires_chains` emission.
+pub fn sync_migrations_root(
+    root: &Path,
+    vars: &BTreeMap<String, String>,
+    options: &DdlCatalogSyncOptions,
+) -> Result<(CatalogSnapshot, MigrationProvenance), Vec<String>> {
+    if !root.is_dir() {
+        return Err(vec![format!(
+            "migrations root `{}` is not a directory",
+            root.display()
+        )]);
+    }
+
+    let mut chain_dirs: Vec<PathBuf> = Vec::new();
+    let entries = fs::read_dir(root)
+        .map_err(|e| vec![format!("failed to read `{}`: {e}", root.display())])?;
+    for entry in entries {
+        let entry =
+            entry.map_err(|e| vec![format!("failed to inspect `{}`: {e}", root.display())])?;
+        let p = entry.path();
+        if p.is_dir() {
+            let name = p.file_name().and_then(|s| s.to_str()).unwrap_or_default();
+            if !name.starts_with('.') {
+                chain_dirs.push(p);
+            }
+        }
+    }
+    chain_dirs.sort();
+
+    let mut tables = BTreeMap::new();
+    let mut provenance = MigrationProvenance::default();
+    let mut errors = Vec::new();
+
+    for chain_dir in chain_dirs {
+        let chain_name = chain_dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default()
+            .to_string();
+        let migrations_sub = chain_dir.join("migrations");
+        let scan_dir = if migrations_sub.is_dir() {
+            migrations_sub
+        } else {
+            chain_dir.clone()
+        };
+
+        let mut sql_files = Vec::new();
+        if let Err(e) = collect_sql_files_sorted(&scan_dir, &mut sql_files) {
+            errors.push(e);
+            continue;
+        }
+        sql_files.sort();
+
+        for file in sql_files {
+            let stem = file
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or_default();
+            let version = extract_migration_version(stem);
+            let src = match fs::read_to_string(&file) {
+                Ok(s) => s,
+                Err(e) => {
+                    errors.push(format!("failed to read `{}`: {e}", file.display()));
+                    continue;
+                }
+            };
+            let mut tracker = MigrationTracker {
+                chain: &chain_name,
+                version: &version,
+                provenance: &mut provenance,
+            };
+            if let Err(errs) =
+                apply_ddl_str_into(&src, vars, options, &mut tables, Some(&mut tracker))
+            {
+                for e in errs {
+                    errors.push(format!("{}: {e}", file.display()));
+                }
+            }
+        }
+    }
+
+    if !errors.is_empty() {
+        return Err(errors);
+    }
+
+    Ok((CatalogSnapshot { tables }, provenance))
+}
+
+fn extract_migration_version(stem: &str) -> String {
+    let prefix = stem.split('_').next().unwrap_or(stem);
+    if !prefix.is_empty() && prefix.chars().all(|c| c.is_ascii_digit()) {
+        prefix.to_string()
+    } else {
+        let digits: String = stem.chars().take_while(char::is_ascii_digit).collect();
+        if !digits.is_empty() {
+            digits
+        } else {
+            stem.to_string()
+        }
+    }
 }
 
 /// Ingest an offline directory (or single `.sql` file) with configurable Iceberg catalog overrides,
