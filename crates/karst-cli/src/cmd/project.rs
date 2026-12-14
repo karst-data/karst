@@ -2489,9 +2489,14 @@ fn lint_expr_forbidden_types(
                 lint_expr_forbidden_types(el, forbid_types, file, model, out);
             }
         }
-        Expr::Function { args, over, .. } => {
+        Expr::Function {
+            args, filter, over, ..
+        } => {
             for a in args {
                 lint_expr_forbidden_types(a, forbid_types, file, model, out);
+            }
+            if let Some(pred) = filter {
+                lint_expr_forbidden_types(pred, forbid_types, file, model, out);
             }
             if let Some(w) = over {
                 for p in &w.partition_by {

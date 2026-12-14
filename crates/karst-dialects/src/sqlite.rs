@@ -40,6 +40,7 @@ impl RewritePass for SqlitePass {
                         },
                         distinct: false,
                         args: concat_args,
+                        filter: None,
                         over: None,
                     };
                     notes.push(RewriteNote {
@@ -81,6 +82,7 @@ impl RewritePass for SqlitePass {
                         },
                         distinct: false,
                         args: vec![inner],
+                        filter: None,
                         over: None,
                     };
                     name.parts[0] = Ident::new("COALESCE", false, Span::default());

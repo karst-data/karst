@@ -185,6 +185,11 @@ pub(crate) fn cmd_check(path: &str, source: &str) {
         }
     }
 
+    if check_failed {
+        eprintln!("failed: {path}");
+        process::exit(1);
+    }
+
     let normalized = normalize_file(&parsed.value);
     let digest = fnv1a_64_hex(normalized.as_bytes());
     let deps = extract_file_dependencies(&parsed.value);
@@ -192,10 +197,6 @@ pub(crate) fn cmd_check(path: &str, source: &str) {
     println!("ok: {path}");
     println!("  normalized_hash_preview (fnv1a64): {digest}");
     println!("  dependencies: {}", deps.len());
-
-    if check_failed {
-        process::exit(1);
-    }
 }
 
 fn check_model(model: &ModelDef, check_failed: &mut bool) {
@@ -293,7 +294,15 @@ fn collect_expr_casts(expr: &Expr, out: &mut Vec<String>) {
             collect_expr_casts(left, out);
             collect_expr_casts(right, out);
         }
-        Expr::Function { args, .. } | Expr::MacroCall { args, .. } => {
+        Expr::Function { args, filter, .. } => {
+            for a in args {
+                collect_expr_casts(a, out);
+            }
+            if let Some(pred) = filter {
+                collect_expr_casts(pred, out);
+            }
+        }
+        Expr::MacroCall { args, .. } => {
             for a in args {
                 collect_expr_casts(a, out);
             }

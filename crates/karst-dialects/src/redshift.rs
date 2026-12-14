@@ -48,6 +48,7 @@ impl RewritePass for RedshiftPass {
                         },
                         distinct: false,
                         args: concat_args,
+                        filter: None,
                         over: None,
                     };
                     notes.push(RewriteNote {

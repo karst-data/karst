@@ -539,6 +539,7 @@ impl Expander<'_> {
                 name,
                 distinct,
                 args,
+                filter,
                 over,
             } => Expr::Function {
                 name: name.clone(),
@@ -547,6 +548,9 @@ impl Expander<'_> {
                     .iter()
                     .map(|a| self.expand_expr(a, bindings, depth))
                     .collect(),
+                filter: filter
+                    .as_ref()
+                    .map(|pred| Box::new(self.expand_expr(pred, bindings, depth))),
                 over: over.as_ref().map(|w| WindowSpec {
                     partition_by: w
                         .partition_by

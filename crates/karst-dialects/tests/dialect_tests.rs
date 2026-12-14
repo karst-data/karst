@@ -880,3 +880,34 @@ FROM sr_events;
 
     assert_clean_doris_parse(&res.sql);
 }
+
+#[test]
+fn rewrites_ansi_filter_clause_to_doris_case_when() {
+    let duckdb_sql = r#"
+SELECT
+  COUNT(*) FILTER (WHERE status = 'active') AS active_cnt,
+  MAX(payor_reference || ':' || kind) FILTER (WHERE DATE_DIFF('day', created_at, CURRENT_DATE) <= 30) AS recent_payor,
+  COUNT(DISTINCT patient_id) FILTER (WHERE claim_use = 'preauthorization') AS pa_patients
+FROM claims;
+"#;
+    let duck = transpile_sql(duckdb_sql, SourceDialect::DuckDb).expect("duckdb filter transpile");
+    assert!(!duck.sql.contains("FILTER"), "{}", duck.sql);
+    assert!(duck
+        .sql
+        .contains("COUNT(CASE WHEN status = 'active' THEN 1 END)"));
+    assert!(duck
+        .sql
+        .contains("MAX(CASE WHEN DATEDIFF(CURRENT_DATE, created_at) <= 30 THEN CONCAT(payor_reference, ':', kind) END)"));
+    assert!(duck
+        .sql
+        .contains("COUNT(DISTINCT CASE WHEN claim_use = 'preauthorization' THEN patient_id END)"));
+    assert_clean_doris_parse(&duck.sql);
+
+    let pg_sql = "SELECT STRING_AGG(code, ',') FILTER (WHERE active = TRUE) AS codes FROM diag;";
+    let pg = transpile_sql(pg_sql, SourceDialect::Postgres).expect("pg filter transpile");
+    assert!(!pg.sql.contains("FILTER"), "{}", pg.sql);
+    assert!(pg
+        .sql
+        .contains("GROUP_CONCAT(CASE WHEN active = TRUE THEN code END, ',')"));
+    assert_clean_doris_parse(&pg.sql);
+}

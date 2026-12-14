@@ -420,9 +420,16 @@ pub(crate) fn first_physical_table_fqn(raw: &str) -> Option<String> {
 
 pub(crate) fn render_audit_expr(expr: &Expr) -> String {
     match expr {
-        Expr::Function { name, args, .. } => {
+        Expr::Function {
+            name, args, filter, ..
+        } => {
             let rendered_args: Vec<String> = args.iter().map(render_audit_expr).collect();
-            format!("{}({})", name.display_name(), rendered_args.join(", "))
+            let base = format!("{}({})", name.display_name(), rendered_args.join(", "));
+            if let Some(pred) = filter {
+                format!("{base} FILTER (WHERE {})", render_audit_expr(pred))
+            } else {
+                base
+            }
         }
         Expr::Ident(id) => id.value.clone(),
         Expr::CompoundIdent(parts) => parts

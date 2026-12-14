@@ -887,7 +887,29 @@ fn rewrite_expr_refs(
                 );
             }
         }
-        Expr::Function { args, .. } | Expr::MacroCall { args, .. } | Expr::ArrayLit(args) => {
+        Expr::Function { args, filter, .. } => {
+            for a in args {
+                rewrite_expr_refs(
+                    a,
+                    replacements,
+                    user_ctes,
+                    default_metalake,
+                    default_catalog,
+                    default_schema,
+                );
+            }
+            if let Some(pred) = filter {
+                rewrite_expr_refs(
+                    pred,
+                    replacements,
+                    user_ctes,
+                    default_metalake,
+                    default_catalog,
+                    default_schema,
+                );
+            }
+        }
+        Expr::MacroCall { args, .. } | Expr::ArrayLit(args) => {
             for a in args {
                 rewrite_expr_refs(
                     a,
