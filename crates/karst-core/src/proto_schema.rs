@@ -321,6 +321,7 @@ struct ColumnMetaSpec {
     iceberg_type: Option<String>,
     column_name: Option<String>,
     nullable: Option<bool>,
+    doris_nullable: Option<bool>,
     inline_nested: bool,
     is_partition_key: bool,
     is_unique_key: bool,
@@ -542,10 +543,23 @@ impl ProtoParser {
                         }
                         "nullable" => {
                             if let Some(v) = self.read_textproto_strings()?.into_iter().next() {
-                                if v.eq_ignore_ascii_case("true") {
+                                if v.eq_ignore_ascii_case("true")
+                                    || v.eq_ignore_ascii_case("OPTIONAL_BOOL_TRUE")
+                                {
                                     spec.nullable = Some(true);
-                                } else if v.eq_ignore_ascii_case("false") {
+                                } else if v.eq_ignore_ascii_case("false")
+                                    || v.eq_ignore_ascii_case("OPTIONAL_BOOL_FALSE")
+                                {
                                     spec.nullable = Some(false);
+                                }
+                            }
+                        }
+                        "doris_nullable" => {
+                            if let Some(v) = self.read_textproto_strings()?.into_iter().next() {
+                                if v.eq_ignore_ascii_case("true") {
+                                    spec.doris_nullable = Some(true);
+                                } else if v.eq_ignore_ascii_case("false") {
+                                    spec.doris_nullable = Some(false);
                                 }
                             }
                         }
@@ -573,6 +587,54 @@ impl ProtoParser {
         }
         self.eat(&ProtoTok::RBrace);
         Ok(spec)
+    }
+
+    fn parse_proto2type_message_block(&mut self) -> Result<Option<TableMetaSpec>, String> {
+        if !self.eat(&ProtoTok::LBrace) {
+            return Err("expected `{` for `proto2type.message`".to_string());
+        }
+        let mut table_meta = None;
+        while !matches!(self.peek(), Some(ProtoTok::RBrace) | None) {
+            match self.next() {
+                Some(ProtoTok::Comma) | Some(ProtoTok::Semi) => {}
+                Some(ProtoTok::Ident(key)) => {
+                    let _ = self.eat(&ProtoTok::Colon);
+                    if key == "table" && matches!(self.peek(), Some(ProtoTok::LBrace)) {
+                        table_meta = Some(self.parse_table_meta_block()?);
+                    } else {
+                        self.skip_textproto_value()?;
+                    }
+                }
+                Some(_) => {}
+                None => return Err("unexpected EOF in `proto2type.message`".to_string()),
+            }
+        }
+        self.eat(&ProtoTok::RBrace);
+        Ok(table_meta)
+    }
+
+    fn parse_proto2type_field_block(&mut self) -> Result<Option<ColumnMetaSpec>, String> {
+        if !self.eat(&ProtoTok::LBrace) {
+            return Err("expected `{` for `proto2type.field`".to_string());
+        }
+        let mut column_meta = None;
+        while !matches!(self.peek(), Some(ProtoTok::RBrace) | None) {
+            match self.next() {
+                Some(ProtoTok::Comma) | Some(ProtoTok::Semi) => {}
+                Some(ProtoTok::Ident(key)) => {
+                    let _ = self.eat(&ProtoTok::Colon);
+                    if key == "column" && matches!(self.peek(), Some(ProtoTok::LBrace)) {
+                        column_meta = Some(self.parse_column_meta_block()?);
+                    } else {
+                        self.skip_textproto_value()?;
+                    }
+                }
+                Some(_) => {}
+                None => return Err("unexpected EOF in `proto2type.field`".to_string()),
+            }
+        }
+        self.eat(&ProtoTok::RBrace);
+        Ok(column_meta)
     }
 
     fn parse_option_name(&mut self) -> String {
@@ -690,13 +752,22 @@ impl ProtoParser {
             }
             let opt_name = self.parse_option_name();
             if self.eat(&ProtoTok::Eq) {
-                let is_col_meta = opt_name == "column_meta" || opt_name.ends_with(".column_meta");
+                let is_col_meta = opt_name == "column_meta"
+                    || opt_name.ends_with(".column_meta")
+                    || opt_name == "proto2type.field.column"
+                    || opt_name.ends_with(".field.column");
+                let is_proto2type_field =
+                    opt_name == "proto2type.field" || opt_name.ends_with(".proto2type.field");
                 let is_validate_block =
                     opt_name == "buf.validate.field" || opt_name.ends_with(".buf.validate.field");
                 let is_validate_required = opt_name == "buf.validate.field.required"
                     || opt_name.ends_with(".buf.validate.field.required");
                 if is_col_meta && matches!(self.peek(), Some(ProtoTok::LBrace)) {
                     found = Some(self.parse_column_meta_block()?);
+                } else if is_proto2type_field && matches!(self.peek(), Some(ProtoTok::LBrace)) {
+                    if let Some(col) = self.parse_proto2type_field_block()? {
+                        found = Some(col);
+                    }
                 } else if is_validate_block && matches!(self.peek(), Some(ProtoTok::LBrace)) {
                     if self.parse_buf_validate_required_block()? {
                         is_buf_required = true;
@@ -752,9 +823,19 @@ impl ProtoParser {
                     self.next();
                     let opt_name = self.parse_option_name();
                     let _ = self.eat(&ProtoTok::Eq);
-                    let is_tbl_meta = opt_name == "table_meta" || opt_name.ends_with(".table_meta");
+                    let is_tbl_meta = opt_name == "table_meta"
+                        || opt_name.ends_with(".table_meta")
+                        || opt_name == "proto2type.message.table"
+                        || opt_name.ends_with(".message.table");
+                    let is_proto2type_msg = opt_name == "proto2type.message"
+                        || opt_name.ends_with(".proto2type.message");
                     if is_tbl_meta && matches!(self.peek(), Some(ProtoTok::LBrace)) {
                         table_meta = Some(self.parse_table_meta_block()?);
+                        let _ = self.eat(&ProtoTok::Semi);
+                    } else if is_proto2type_msg && matches!(self.peek(), Some(ProtoTok::LBrace)) {
+                        if let Some(tbl) = self.parse_proto2type_message_block()? {
+                            table_meta = Some(tbl);
+                        }
                         let _ = self.eat(&ProtoTok::Semi);
                     } else {
                         self.skip_stmt();
@@ -1033,7 +1114,7 @@ fn collect_resolved_columns(
         let nullable = field
             .column_meta
             .as_ref()
-            .and_then(|c| c.nullable)
+            .and_then(|c| c.doris_nullable.or(c.nullable))
             .unwrap_or(inferred_nullable);
 
         let preferred_str = field.column_meta.as_ref().and_then(|c| {
@@ -1075,9 +1156,14 @@ fn target_catalogs_for_scope(
     vars: &BTreeMap<String, String>,
     options: &ProtoCatalogSyncOptions,
 ) -> Vec<(Option<String>, Option<String>, StorageKind)> {
-    let internal_only = sync_tier == "LAKEHOUSE_SYNC_TIER_INTERNAL_ONLY";
-    match scope {
-        "LAKEHOUSE_DATABASE_SCOPE_TENANT" => {
+    let scope_norm = scope.trim().to_ascii_uppercase();
+    let tier_norm = sync_tier.trim().to_ascii_uppercase();
+    let internal_only = matches!(
+        tier_norm.as_str(),
+        "LAKEHOUSE_SYNC_TIER_INTERNAL_ONLY" | "INTERNAL_ONLY" | "DORIS_INTERNAL_ONLY"
+    );
+    match scope_norm.as_str() {
+        "LAKEHOUSE_DATABASE_SCOPE_TENANT" | "TENANT" => {
             let schema = vars
                 .get("TENANT_SLUG")
                 .filter(|s| !s.trim().is_empty())
@@ -1103,7 +1189,7 @@ fn target_catalogs_for_scope(
             }
             targets
         }
-        "LAKEHOUSE_DATABASE_SCOPE_GLOBAL_TERMINOLOGY" => {
+        "LAKEHOUSE_DATABASE_SCOPE_GLOBAL_TERMINOLOGY" | "GLOBAL_TERMINOLOGY" => {
             let schema = Some("terminology".to_string());
             if internal_only {
                 vec![(
@@ -1119,12 +1205,12 @@ fn target_catalogs_for_scope(
                 )]
             }
         }
-        "LAKEHOUSE_DATABASE_SCOPE_GLOBAL_TERMINOLOGY_RAG" => vec![(
+        "LAKEHOUSE_DATABASE_SCOPE_GLOBAL_TERMINOLOGY_RAG" | "GLOBAL_TERMINOLOGY_RAG" => vec![(
             Some(options.doris_catalog.to_ascii_lowercase()),
             Some("terminology_rag".to_string()),
             StorageKind::DorisInternal,
         )],
-        "LAKEHOUSE_DATABASE_SCOPE_GLOBAL_TELEMETRY" => vec![(
+        "LAKEHOUSE_DATABASE_SCOPE_GLOBAL_TELEMETRY" | "GLOBAL_TELEMETRY" => vec![(
             Some(options.iceberg_catalog.to_ascii_lowercase()),
             Some("telemetry".to_string()),
             StorageKind::Iceberg,

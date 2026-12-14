@@ -183,6 +183,7 @@ impl Parser<'_> {
                                 },
                                 distinct: false,
                                 args: exprs,
+                                filter: None,
                                 over: None,
                             },
                         ));
@@ -2252,6 +2253,18 @@ impl Parser<'_> {
             } else {
                 self.parse_comma_exprs_until_rparen()?
             };
+            let filter = if self.is_ident_named("FILTER")
+                && matches!(self.peek_kind_at(1), Some(TokenKind::LParen))
+            {
+                self.advance();
+                self.expect(&TokenKind::LParen)?;
+                self.expect_keyword(Keyword::Where)?;
+                let pred = self.parse_expr()?;
+                self.expect(&TokenKind::RParen)?;
+                Some(Box::new(pred))
+            } else {
+                None
+            };
             let over = if self.eat_keyword(Keyword::Over) {
                 Some(self.parse_window_spec()?)
             } else {
@@ -2266,6 +2279,7 @@ impl Parser<'_> {
                 name: TableRef { parts, span },
                 distinct,
                 args,
+                filter,
                 over,
             })
         } else if parts.len() == 1 {

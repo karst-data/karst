@@ -316,7 +316,15 @@ fn rewrite_audit_expr(expr: &mut Expr, target_ref: &TableRef, arg_exprs: &[(Stri
         Expr::Cast { expr: inner, .. } | Expr::Extract { expr: inner, .. } => {
             rewrite_audit_expr(inner, target_ref, arg_exprs);
         }
-        Expr::Function { args, .. } | Expr::MacroCall { args, .. } | Expr::ArrayLit(args) => {
+        Expr::Function { args, filter, .. } => {
+            for a in args {
+                rewrite_audit_expr(a, target_ref, arg_exprs);
+            }
+            if let Some(pred) = filter {
+                rewrite_audit_expr(pred, target_ref, arg_exprs);
+            }
+        }
+        Expr::MacroCall { args, .. } | Expr::ArrayLit(args) => {
             for a in args {
                 rewrite_audit_expr(a, target_ref, arg_exprs);
             }

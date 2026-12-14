@@ -587,3 +587,86 @@ fn classify_model_diff_with_mode_handles_forward_only_and_rejects_immutable_phys
         .unwrap_err();
     assert!(err.contains("immutable physical change"), "{err}");
 }
+
+#[test]
+fn binder_and_deps_trace_columns_inside_filter_clause() {
+    let mut catalog = InMemoryCatalog::default();
+    let tbl = CanonicalTableRef {
+        metalake: None,
+        catalog: Some("lh".into()),
+        schema: Some("silver".into()),
+        table: "claims".into(),
+    };
+    catalog.insert(TableMeta {
+        table: tbl.clone(),
+        storage: StorageKind::DorisInternal,
+        columns: vec![
+            ColumnMeta {
+                name: "tenant_id".into(),
+                data_type: DataType::String,
+                nullable: false,
+                comment: None,
+                field_id: None,
+            },
+            ColumnMeta {
+                name: "amount".into(),
+                data_type: DataType::Double,
+                nullable: true,
+                comment: None,
+                field_id: None,
+            },
+            ColumnMeta {
+                name: "status".into(),
+                data_type: DataType::String,
+                nullable: true,
+                comment: None,
+                field_id: None,
+            },
+        ],
+        partition_keys: vec![],
+        tags: BTreeSet::new(),
+        properties: BTreeMap::new(),
+        upstream_version: None,
+    });
+
+    let sql = "SELECT tenant_id, SUM(amount) FILTER (WHERE status = 'active') AS active_amt FROM claims GROUP BY tenant_id";
+    let items = parse_file(sql);
+    assert!(items.diagnostics.is_empty(), "{:?}", items.diagnostics);
+    let q = parse_query(sql).value.expect("query parses");
+
+    let ctx = BindContext {
+        default_metalake: None,
+        default_catalog: Some("lh".into()),
+        default_schema: Some("silver".into()),
+    };
+    let bound = bind_query(&q, &catalog, &ctx);
+    assert!(bound.warnings.is_empty(), "{:?}", bound.warnings);
+    let active_amt = bound
+        .columns
+        .iter()
+        .find(|c| c.name == "active_amt")
+        .expect("active_amt output");
+    assert!(active_amt.origins.contains(&ColumnOrigin {
+        table: tbl.clone(),
+        column: "amount".into(),
+    }));
+    assert!(active_amt.origins.contains(&ColumnOrigin {
+        table: tbl,
+        column: "status".into(),
+    }));
+
+    let subq_sql =
+        "SELECT COUNT(*) FILTER (WHERE EXISTS (SELECT 1 FROM silver.flags)) FROM bronze.events";
+    let subq_items = parse_file(subq_sql);
+    assert!(
+        subq_items.diagnostics.is_empty(),
+        "{:?}",
+        subq_items.diagnostics
+    );
+    let deps: Vec<String> = extract_file_dependencies(&subq_items.value)
+        .into_iter()
+        .map(|r| r.display_name())
+        .collect();
+    assert!(deps.contains(&"silver.flags".to_string()), "{deps:?}");
+    assert!(deps.contains(&"bronze.events".to_string()), "{deps:?}");
+}

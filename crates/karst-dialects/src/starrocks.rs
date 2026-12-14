@@ -40,6 +40,7 @@ impl RewritePass for StarRocksPass {
                         },
                         distinct: false,
                         args: concat_args,
+                        filter: None,
                         over: None,
                     };
                     notes.push(RewriteNote {

@@ -1123,6 +1123,7 @@ fn format_expr(expr: &Expr, normalize: bool, out: &mut String) {
             name,
             distinct,
             args,
+            filter,
             over,
         } => {
             format_table_ref(name, normalize, out);
@@ -1137,6 +1138,11 @@ fn format_expr(expr: &Expr, normalize: bool, out: &mut String) {
                 format_expr(a, normalize, out);
             }
             out.push(')');
+            if let Some(pred) = filter {
+                out.push_str(" FILTER (WHERE ");
+                format_expr(pred, normalize, out);
+                out.push(')');
+            }
             if let Some(w) = over {
                 out.push_str(" OVER ");
                 format_window_spec(w, normalize, out);

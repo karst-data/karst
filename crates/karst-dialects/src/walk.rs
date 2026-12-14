@@ -142,9 +142,14 @@ where
                 visit_expr_mut(el, f);
             }
         }
-        Expr::Function { args, over, .. } => {
+        Expr::Function {
+            args, filter, over, ..
+        } => {
             for a in args {
                 visit_expr_mut(a, f);
+            }
+            if let Some(pred) = filter {
+                visit_expr_mut(pred, f);
             }
             if let Some(w) = over {
                 for p in &mut w.partition_by {

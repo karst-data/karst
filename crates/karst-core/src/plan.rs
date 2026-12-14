@@ -1193,9 +1193,16 @@ const fn model_kind_label(kind: &ModelKind) -> &'static str {
 
 fn format_expr_inline(expr: &Expr) -> String {
     match expr {
-        Expr::Function { name, args, .. } => {
+        Expr::Function {
+            name, args, filter, ..
+        } => {
             let rendered_args: Vec<String> = args.iter().map(format_expr_inline).collect();
-            format!("{}({})", name.display_name(), rendered_args.join(", "))
+            let base = format!("{}({})", name.display_name(), rendered_args.join(", "));
+            if let Some(pred) = filter {
+                format!("{base} FILTER (WHERE {})", format_expr_inline(pred))
+            } else {
+                base
+            }
         }
         Expr::Ident(id) => id.value.clone(),
         Expr::CompoundIdent(parts) => parts

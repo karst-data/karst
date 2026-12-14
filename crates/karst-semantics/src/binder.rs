@@ -609,7 +609,11 @@ impl Binder<'_> {
                 }
             }
             Expr::Function {
-                name, args, over, ..
+                name,
+                args,
+                filter,
+                over,
+                ..
             } => {
                 let mut all_origins = Vec::new();
                 let mut arg_types = Vec::new();
@@ -617,6 +621,9 @@ impl Binder<'_> {
                     let info = self.infer_expr(a, scopes, ctes);
                     all_origins.extend(info.origins);
                     arg_types.push(info.data_type);
+                }
+                if let Some(pred) = filter {
+                    all_origins.extend(self.infer_expr(pred, scopes, ctes).origins);
                 }
                 if let Some(w) = over {
                     for p in &w.partition_by {

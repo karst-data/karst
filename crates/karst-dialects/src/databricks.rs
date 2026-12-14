@@ -48,6 +48,7 @@ impl RewritePass for DatabricksPass {
                         },
                         distinct: false,
                         args: concat_args,
+                        filter: None,
                         over: None,
                     };
                     notes.push(RewriteNote {
@@ -136,6 +137,7 @@ impl RewritePass for DatabricksPass {
                         },
                         distinct: false,
                         args: vec![args[0].clone(), args[1].clone()],
+                        filter: None,
                         over: None,
                     };
                     *expr = Expr::BinaryOp {

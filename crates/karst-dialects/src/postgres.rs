@@ -39,6 +39,7 @@ impl RewritePass for PostgresPass {
                         },
                         distinct: false,
                         args: concat_args,
+                        filter: None,
                         over: None,
                     };
                     notes.push(RewriteNote {
@@ -141,6 +142,7 @@ pub fn push_concat_arg(out: &mut Vec<Expr>, expr: Expr) {
         name,
         distinct: false,
         args,
+        filter: None,
         over: None,
     } = &expr
     {

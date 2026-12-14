@@ -8,6 +8,7 @@ use crate::clickhouse::ClickHousePass;
 use crate::databricks::DatabricksPass;
 use crate::dialect::{RewriteNote, RewritePass, SourceDialect, TranspileResult};
 use crate::duckdb::DuckDbPass;
+use crate::filter::FilterClausePass;
 use crate::mysql::MySqlPass;
 use crate::oracle::OraclePass;
 use crate::postgres::PostgresPass;
@@ -87,6 +88,9 @@ impl TranspilePipeline {
                 passes.push(Box::new(StarRocksPass));
                 passes.push(Box::new(TypeMappingPass { source }));
             }
+        }
+        if source != SourceDialect::Doris {
+            passes.push(Box::new(FilterClausePass));
         }
         Self { source, passes }
     }

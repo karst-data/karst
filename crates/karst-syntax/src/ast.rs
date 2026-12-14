@@ -546,6 +546,7 @@ pub enum Expr {
         name: TableRef,
         distinct: bool,
         args: Vec<Expr>,
+        filter: Option<Box<Expr>>,
         over: Option<WindowSpec>,
     },
     Lambda {

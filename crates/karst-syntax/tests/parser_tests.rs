@@ -666,3 +666,37 @@ fn parses_and_formats_alter_table_fast_forward() {
         "ALTER TABLE lakehouse.silver.orders FAST FORWARD 'main' TO 'wap_prod';"
     );
 }
+
+#[test]
+fn parses_and_formats_aggregate_filter_clause_and_contextual_filter_ident() {
+    let sql = "\
+SELECT
+  COUNT(*) FILTER (WHERE status = 'active') AS active_cnt,
+  MAX(amount) FILTER (WHERE amount > 0) AS max_pos,
+  COUNT(DISTINCT user_id) FILTER (WHERE kind = 'paid') OVER (PARTITION BY org_id) AS paid_users,
+  filter AS raw_filter_col
+FROM events;"
+        .trim();
+
+    let parsed = parse_file(sql);
+    assert!(
+        parsed.diagnostics.is_empty(),
+        "unexpected FILTER diagnostics: {:?}",
+        parsed.diagnostics
+    );
+
+    let fmt1 = format_sql(sql);
+    assert!(fmt1.diagnostics.is_empty(), "{:?}", fmt1.diagnostics);
+    assert!(fmt1
+        .value
+        .contains("COUNT(*) FILTER (WHERE status = 'active')"));
+    assert!(fmt1.value.contains("MAX(amount) FILTER (WHERE amount > 0)"));
+    assert!(fmt1.value.contains(
+        "COUNT(DISTINCT user_id) FILTER (WHERE kind = 'paid') OVER (PARTITION BY org_id)"
+    ));
+    assert!(fmt1.value.contains("filter AS raw_filter_col"));
+
+    let fmt2 = format_sql(&fmt1.value);
+    assert!(fmt2.diagnostics.is_empty(), "{:?}", fmt2.diagnostics);
+    assert_eq!(fmt1.value, fmt2.value, "FILTER format must be idempotent");
+}

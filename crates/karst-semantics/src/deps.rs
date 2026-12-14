@@ -202,9 +202,14 @@ impl DepCollector {
                     self.visit_expr(el, ctes);
                 }
             }
-            Expr::Function { args, over, .. } => {
+            Expr::Function {
+                args, filter, over, ..
+            } => {
                 for a in args {
                     self.visit_expr(a, ctes);
+                }
+                if let Some(pred) = filter {
+                    self.visit_expr(pred, ctes);
                 }
                 if let Some(w) = over {
                     for p in &w.partition_by {

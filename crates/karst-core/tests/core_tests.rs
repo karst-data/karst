@@ -2295,3 +2295,119 @@ fn forward_only_overrides_and_wap_branch_render_isolated_branch_writes() {
         .iter()
         .any(|s| { s.contains("FOR BRANCH wap_pr_42 WITH LABEL") }));
 }
+
+#[test]
+fn proto2type_options_short_scopes_doris_nullable_and_inline_nested_sync() {
+    use karst_core::{sync_catalog_from_proto_sources, ProtoCatalogSyncOptions};
+    use karst_semantics::{DataType, StorageKind, TimestampTz};
+
+    let proto = r#"
+syntax = "proto3";
+package flint.doris.v1;
+
+message PatientEnvelope {
+  string patient_id = 1 [(proto2type.field).column = {
+    doris_type: "VARCHAR(64)"
+    iceberg_type: "STRING"
+    is_unique_key: true
+  }];
+  google.protobuf.Timestamp last_updated = 2 [(proto2type.field).column = {
+    doris_type: "DATETIMEV2(6)"
+    iceberg_type: "TIMESTAMPTZ"
+    doris_nullable: false
+  }];
+}
+
+message FhirPatientRow {
+  option (proto2type.message).table = {
+    table_name: "fhir_patient"
+    database_scope: "TENANT"
+    sync_tier: "WHOLE_TABLE"
+    unique_key_columns: ["patient_id"]
+  };
+  PatientEnvelope env = 1 [(proto2type.field).column = {inline_nested: true}];
+  optional string gender = 2 [(proto2type.field) = {
+    column: {
+      doris_type: "VARCHAR(32)"
+      nullable: OPTIONAL_BOOL_FALSE
+    }
+  }];
+}
+
+message InternalLedgerRow {
+  option (proto2type.message) = {
+    table: {
+      table_name: "fhir_internal_ledger"
+      database_scope: "TENANT"
+      sync_tier: "INTERNAL_ONLY"
+      unique_key_columns: ["id"]
+    }
+  };
+  string id = 1 [(proto2type.field).column = {
+    doris_type: "VARCHAR(64)"
+    is_unique_key: true
+  }];
+}
+"#;
+
+    let mut vars = BTreeMap::new();
+    vars.insert("TENANT_SLUG".to_string(), "acme".to_string());
+    let snap =
+        sync_catalog_from_proto_sources(&[proto], &vars, &ProtoCatalogSyncOptions::default())
+            .expect("proto2type proto syncs cleanly");
+
+    let doris_patient = snap
+        .tables
+        .get(&CanonicalTableRef {
+            metalake: None,
+            catalog: Some("internal".to_string()),
+            schema: Some("tenant_acme".to_string()),
+            table: "fhir_patient".to_string(),
+        })
+        .expect("doris fhir_patient present");
+    let iceberg_patient = snap
+        .tables
+        .get(&CanonicalTableRef {
+            metalake: None,
+            catalog: Some("azra_lake".to_string()),
+            schema: Some("tenant_acme".to_string()),
+            table: "fhir_patient".to_string(),
+        })
+        .expect("iceberg fhir_patient present");
+    assert_eq!(doris_patient.storage, StorageKind::DorisInternal);
+    assert_eq!(iceberg_patient.storage, StorageKind::Iceberg);
+
+    let last_updated = doris_patient
+        .columns
+        .iter()
+        .find(|c| c.name == "last_updated")
+        .expect("inlined last_updated column");
+    assert_eq!(
+        last_updated.data_type,
+        DataType::Timestamp {
+            precision: 6,
+            tz: TimestampTz::Ntz
+        }
+    );
+    assert!(!last_updated.nullable, "doris_nullable: false must hold");
+
+    let gender = doris_patient
+        .columns
+        .iter()
+        .find(|c| c.name == "gender")
+        .expect("gender column");
+    assert!(!gender.nullable, "OPTIONAL_BOOL_FALSE must set non-null");
+
+    assert!(snap.tables.contains_key(&CanonicalTableRef {
+        metalake: None,
+        catalog: Some("internal".to_string()),
+        schema: Some("tenant_acme".to_string()),
+        table: "fhir_internal_ledger".to_string(),
+    }));
+    assert!(!snap.tables.contains_key(&CanonicalTableRef {
+        metalake: None,
+        catalog: Some("azra_lake".to_string()),
+        schema: Some("tenant_acme".to_string()),
+        table: "fhir_internal_ledger".to_string(),
+    }));
+}

@@ -4907,3 +4907,30 @@ fn cli_wasm_plugin_populates_project_cache_dir() {
     );
     assert_eq!(fs::read(&cached).unwrap(), wasm_bytes);
 }
+
+#[test]
+fn cli_check_fails_without_printing_ok_on_errors() {
+    let tmp = TempDir::new("karst_cli_check_fail");
+    let bad_sql = tmp.path().join("bad_iceberg.sql");
+    fs::write(
+        &bad_sql,
+        "CREATE TABLE lh.silver.events (\n  id BIGINT NOT NULL,\n  occurred_at DATETIME NOT NULL\n)\nPARTITION BY (day(occurred_at))\nPROPERTIES (\n  'format-version' = '2'\n);\n",
+    )
+    .unwrap();
+
+    let out = run_karst(&["check", bad_sql.to_str().unwrap()]);
+    assert!(
+        !out.status.success(),
+        "expected non-zero exit for invalid Iceberg timestamp precision"
+    );
+    let stdout = stdout_str(&out);
+    let stderr = stderr_str(&out);
+    assert!(
+        !stdout.contains("ok:"),
+        "failing `karst check` must not print `ok:` on stdout, got:\n{stdout}"
+    );
+    assert!(
+        stderr.contains("failed:") && stderr.contains("Iceberg v2 requires microsecond"),
+        "expected error details on stderr, got:\n{stderr}"
+    );
+}

@@ -3047,9 +3047,12 @@ fn collect_cte_refs_in_expr(
                 collect_cte_refs_in_expr(el, cte_names, out);
             }
         }
-        Expr::Function { args, .. } => {
+        Expr::Function { args, filter, .. } => {
             for a in args {
                 collect_cte_refs_in_expr(a, cte_names, out);
+            }
+            if let Some(pred) = filter {
+                collect_cte_refs_in_expr(pred, cte_names, out);
             }
         }
         Expr::Lambda { body, .. } => collect_cte_refs_in_expr(body, cte_names, out),
