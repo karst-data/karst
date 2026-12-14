@@ -369,3 +369,58 @@ const fn is_iceberg_string_equiv(ty: &DataType) -> bool {
         DataType::String | DataType::VarChar(_) | DataType::Char(_)
     )
 }
+
+/// Return `true` when changing a column from `old` to `new` is a lossless widening
+/// (equal types, wider integer/float/string/decimal/timestamp precision, or recursive complex widening).
+#[must_use]
+pub fn is_safe_type_widening(old: &DataType, new: &DataType) -> bool {
+    if old == new {
+        return true;
+    }
+
+    match (old, new) {
+        (
+            DataType::TinyInt,
+            DataType::SmallInt | DataType::Int | DataType::BigInt | DataType::LargeInt,
+        )
+        | (DataType::SmallInt, DataType::Int | DataType::BigInt | DataType::LargeInt)
+        | (DataType::Int, DataType::BigInt | DataType::LargeInt)
+        | (DataType::BigInt, DataType::LargeInt)
+        | (DataType::Float, DataType::Double) => true,
+        (DataType::Char(a), DataType::Char(b) | DataType::VarChar(b)) => b >= a,
+        (DataType::Char(_) | DataType::VarChar(_), DataType::String) => true,
+        (DataType::VarChar(a), DataType::VarChar(b)) => b >= a,
+        (
+            DataType::Decimal {
+                precision: p1,
+                scale: s1,
+            },
+            DataType::Decimal {
+                precision: p2,
+                scale: s2,
+            },
+        ) => *s2 >= *s1 && p2.saturating_sub(*s2) >= p1.saturating_sub(*s1),
+        (
+            DataType::Timestamp {
+                precision: p1,
+                tz: tz1,
+            },
+            DataType::Timestamp {
+                precision: p2,
+                tz: tz2,
+            },
+        ) => tz1 == tz2 && p2 >= p1,
+        (DataType::Array(a), DataType::Array(b)) => is_safe_type_widening(a, b),
+        (DataType::Map(ak, av), DataType::Map(bk, bv)) => {
+            is_safe_type_widening(ak, bk) && is_safe_type_widening(av, bv)
+        }
+        (DataType::Struct(af), DataType::Struct(bf)) => {
+            af.len() == bf.len()
+                && af
+                    .iter()
+                    .zip(bf.iter())
+                    .all(|((an, at), (bn, bt))| an == bn && is_safe_type_widening(at, bt))
+        }
+        _ => false,
+    }
+}

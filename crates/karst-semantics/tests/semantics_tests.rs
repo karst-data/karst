@@ -670,3 +670,90 @@ fn binder_and_deps_trace_columns_inside_filter_clause() {
     assert!(deps.contains(&"silver.flags".to_string()), "{deps:?}");
     assert!(deps.contains(&"bronze.events".to_string()), "{deps:?}");
 }
+
+#[test]
+fn lowercase_preserving_template_vars_and_safe_type_widenings() {
+    use karst_semantics::{is_safe_type_widening, lowercase_preserving_template_vars};
+    use karst_syntax::ast::{Ident, TableRef};
+
+    assert_eq!(
+        lowercase_preserving_template_vars("TENANT_${TENANT_SLUG}_PROD_${ENV_NAME}"),
+        "tenant_${TENANT_SLUG}_prod_${ENV_NAME}"
+    );
+    assert_eq!(
+        lowercase_preserving_template_vars("${PREFIX}_TABLE"),
+        "${PREFIX}_table"
+    );
+
+    let sp = Span::default();
+    let unquoted = TableRef {
+        parts: vec![
+            Ident::new("INTERNAL", false, sp),
+            Ident::new("tenant_${TENANT_SLUG}", false, sp),
+            Ident::new("PATIENTS", false, sp),
+        ],
+        span: sp,
+    };
+    let quoted = TableRef {
+        parts: vec![
+            Ident::new("internal", true, sp),
+            Ident::new("tenant_${TENANT_SLUG}", true, sp),
+            Ident::new("patients", true, sp),
+        ],
+        span: sp,
+    };
+    assert_eq!(
+        CanonicalTableRef::resolve(&unquoted, None, None, None),
+        CanonicalTableRef::resolve(&quoted, None, None, None)
+    );
+
+    assert!(is_safe_type_widening(&DataType::TinyInt, &DataType::BigInt));
+    assert!(is_safe_type_widening(&DataType::Float, &DataType::Double));
+    assert!(is_safe_type_widening(
+        &DataType::VarChar(64),
+        &DataType::VarChar(128)
+    ));
+    assert!(is_safe_type_widening(
+        &DataType::VarChar(64),
+        &DataType::String
+    ));
+    assert!(!is_safe_type_widening(
+        &DataType::VarChar(128),
+        &DataType::VarChar(64)
+    ));
+    assert!(!is_safe_type_widening(
+        &DataType::String,
+        &DataType::VarChar(64)
+    ));
+    assert!(is_safe_type_widening(
+        &DataType::Decimal {
+            precision: 10,
+            scale: 2
+        },
+        &DataType::Decimal {
+            precision: 14,
+            scale: 4
+        }
+    ));
+    assert!(!is_safe_type_widening(
+        &DataType::Decimal {
+            precision: 12,
+            scale: 4
+        },
+        &DataType::Decimal {
+            precision: 12,
+            scale: 2
+        }
+    ));
+    assert!(is_safe_type_widening(
+        &DataType::Timestamp {
+            precision: 0,
+            tz: karst_semantics::TimestampTz::Ntz
+        },
+        &DataType::Timestamp {
+            precision: 6,
+            tz: karst_semantics::TimestampTz::Ntz
+        }
+    ));
+    assert!(!is_safe_type_widening(&DataType::BigInt, &DataType::Int));
+}

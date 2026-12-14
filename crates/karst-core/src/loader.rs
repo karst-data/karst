@@ -43,6 +43,17 @@ pub fn load_project_with_vars(
     env_override: Option<&str>,
     cli_vars: &BTreeMap<String, String>,
 ) -> Result<LoadedProject, Vec<String>> {
+    load_project_with_options(root, env_override, cli_vars, &BTreeSet::new())
+}
+
+/// Load a `karst` project directory while optionally withholding `preserve_vars` keys from
+/// `${VAR}` template substitution (for stateless multi-tenant bundle compilation).
+pub fn load_project_with_options(
+    root: &Path,
+    env_override: Option<&str>,
+    cli_vars: &BTreeMap<String, String>,
+    preserve_vars: &BTreeSet<String>,
+) -> Result<LoadedProject, Vec<String>> {
     let mut errors = Vec::new();
 
     let toml_path = root.join("karst.toml");
@@ -65,7 +76,13 @@ pub fn load_project_with_vars(
     };
 
     let env_name = env_override.unwrap_or(&config.default_env).to_string();
-    let effective_vars = config.effective_vars(&env_name, cli_vars);
+    let mut effective_vars = config.effective_vars(&env_name, cli_vars);
+    for key in preserve_vars {
+        effective_vars.remove(key);
+    }
+    for key in &config.bundle.preserve_vars {
+        effective_vars.remove(key);
+    }
     if !effective_vars.is_empty() {
         config.default_metalake = config
             .default_metalake
@@ -112,7 +129,14 @@ pub fn load_project_with_vars(
     let mut seen_models = BTreeSet::new();
 
     let macro_files = collect_sql_files(&root.join(&config.macros_dir), &mut errors);
-    let model_files = collect_sql_files(&root.join(&config.models_dir), &mut errors);
+    let models_subdir = root.join(&config.models_dir);
+    let model_files = if models_subdir.exists() {
+        collect_sql_files(&models_subdir, &mut errors)
+    } else if !toml_path.exists() {
+        collect_sql_files(root, &mut errors)
+    } else {
+        Vec::new()
+    };
     let audit_files = collect_sql_files(&root.join(&config.audits_dir), &mut errors);
 
     for path in macro_files

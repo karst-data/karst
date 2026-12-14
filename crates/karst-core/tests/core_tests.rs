@@ -2411,3 +2411,464 @@ message InternalLedgerRow {
         table: "fhir_internal_ledger".to_string(),
     }));
 }
+
+#[test]
+fn phase7_bundle_compile_preserves_vars_topo_sorts_splits_mtmv_hashes_and_computes_requires_chains()
+{
+    use std::collections::BTreeSet;
+    use std::fs;
+
+    use karst_core::{
+        compile_bundle, load_project_with_options, parse_core_json, parse_retired_toml,
+        BundleCompileOptions, MigrationProvenance, TableMigrationProvenance,
+    };
+    use karst_semantics::{ColumnMeta, DataType, StorageKind, TableMeta};
+
+    let tmp_dir = std::env::temp_dir().join(format!("karst_phase7_bundle_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp_dir);
+    fs::create_dir_all(tmp_dir.join("models")).unwrap();
+    fs::write(
+        tmp_dir.join("karst.toml"),
+        r#"[project]
+name = "app_views"
+default_env = "dev"
+
+[defaults]
+catalog = "internal"
+schema = "tenant_${TENANT_SLUG}"
+
+[vars]
+TENANT_SLUG = "demo"
+TENANT_BUCKETS = "8"
+
+[bundle]
+name = "app-views"
+tier = "app"
+plane = "product"
+preserve_vars = "TENANT_SLUG,TENANT_BUCKETS"
+"#,
+    )
+    .unwrap();
+    fs::write(
+        tmp_dir.join("models/01_mv_summary.sql"),
+        r#"-- @karst.owner: clinical-service
+-- @karst.refresh_schedule: hourly
+MODEL (
+  name internal.tenant_${TENANT_SLUG}.mv_patient_counts,
+  kind MATERIALIZED_VIEW (refresh MANUAL),
+  storage DORIS (
+    distributed_by HASH(patient_id) BUCKETS ${TENANT_BUCKETS},
+    colocate_with 'azra_patient_group',
+    properties ('grace_period' = '300')
+  )
+);
+
+SELECT
+  p.patient_id,
+  COUNT(*) AS obs_count
+FROM internal.tenant_${TENANT_SLUG}.patients AS p
+JOIN internal.tenant_${TENANT_SLUG}.observations AS o
+  ON o.patient_id = p.patient_id
+WHERE o.secondary_flag = 'Y'
+GROUP BY p.patient_id;
+"#,
+    )
+    .unwrap();
+    fs::write(
+        tmp_dir.join("models/02_vw_summary.sql"),
+        r#"-- @karst.owner: clinical-service
+MODEL (
+  name internal.tenant_${TENANT_SLUG}.vw_patient_counts,
+  kind VIEW
+);
+
+SELECT
+  m.patient_id,
+  m.obs_count
+FROM internal.tenant_${TENANT_SLUG}.mv_patient_counts AS m;
+"#,
+    )
+    .unwrap();
+
+    let mut preserve = BTreeSet::new();
+    preserve.insert("TENANT_SLUG".to_string());
+    preserve.insert("TENANT_BUCKETS".to_string());
+
+    let project = load_project_with_options(&tmp_dir, None, &BTreeMap::new(), &preserve)
+        .expect("project loads preserving vars");
+    assert!(
+        !project.effective_vars.contains_key("TENANT_SLUG"),
+        "preserved vars must not be interpolated"
+    );
+
+    let mut extra_cat = CatalogSnapshot::default();
+    let patients_ref = CanonicalTableRef {
+        metalake: None,
+        catalog: Some("internal".to_string()),
+        schema: Some("tenant_${TENANT_SLUG}".to_string()),
+        table: "patients".to_string(),
+    };
+    let obs_ref = CanonicalTableRef {
+        metalake: None,
+        catalog: Some("internal".to_string()),
+        schema: Some("tenant_${TENANT_SLUG}".to_string()),
+        table: "observations".to_string(),
+    };
+    extra_cat.tables.insert(
+        patients_ref.clone(),
+        TableMeta {
+            table: patients_ref.clone(),
+            storage: StorageKind::DorisInternal,
+            columns: vec![ColumnMeta {
+                name: "patient_id".to_string(),
+                data_type: DataType::VarChar(64),
+                nullable: false,
+                comment: None,
+                field_id: None,
+            }],
+            partition_keys: Vec::new(),
+            properties: BTreeMap::new(),
+            tags: BTreeSet::new(),
+            upstream_version: None,
+        },
+    );
+    extra_cat.tables.insert(
+        obs_ref.clone(),
+        TableMeta {
+            table: obs_ref.clone(),
+            storage: StorageKind::DorisInternal,
+            columns: vec![
+                ColumnMeta {
+                    name: "patient_id".to_string(),
+                    data_type: DataType::VarChar(64),
+                    nullable: false,
+                    comment: None,
+                    field_id: None,
+                },
+                ColumnMeta {
+                    name: "secondary_flag".to_string(),
+                    data_type: DataType::VarChar(8),
+                    nullable: true,
+                    comment: None,
+                    field_id: None,
+                },
+            ],
+            partition_keys: Vec::new(),
+            properties: BTreeMap::new(),
+            tags: BTreeSet::new(),
+            upstream_version: None,
+        },
+    );
+
+    let mut prov = MigrationProvenance::default();
+    prov.tables.insert(
+        patients_ref,
+        TableMigrationProvenance {
+            chain: "hl7-ingest-worker".to_string(),
+            table_version: "20261027000000".to_string(),
+            column_versions: BTreeMap::from([(
+                "patient_id".to_string(),
+                "20261027000000".to_string(),
+            )]),
+        },
+    );
+    prov.tables.insert(
+        obs_ref,
+        TableMigrationProvenance {
+            chain: "hl7-ingest-worker".to_string(),
+            table_version: "20261027000000".to_string(),
+            column_versions: BTreeMap::from([
+                ("patient_id".to_string(), "20261027000000".to_string()),
+                ("secondary_flag".to_string(), "20261210020000".to_string()),
+                (
+                    "unrelated_new_col".to_string(),
+                    "20261299999999".to_string(),
+                ),
+            ]),
+        },
+    );
+
+    let retired = parse_retired_toml(
+        "[[retired]]\nname = \"vw_old\"\nkind = \"view\"\ncatalog = \"internal\"\nretired_after = \"2026-12-01\"\n",
+    )
+    .unwrap();
+    let opts = BundleCompileOptions {
+        preserve_vars: preserve.clone(),
+        retired,
+        ..BundleCompileOptions::default()
+    };
+
+    let compiled = compile_bundle(&project, Some(&extra_cat), Some(&prov), &opts)
+        .expect("bundle compiles cleanly");
+    assert_eq!(compiled.manifest.objects.len(), 2);
+    assert_eq!(
+        compiled.manifest.objects[0].sql_file,
+        "001_mv_patient_counts.sql"
+    );
+    assert_eq!(
+        compiled.manifest.objects[1].sql_file,
+        "002_vw_patient_counts.sql"
+    );
+    assert_eq!(
+        compiled.manifest.objects[1].depends_on_objects,
+        vec!["internal.tenant_${TENANT_SLUG}.mv_patient_counts".to_string()]
+    );
+    assert_eq!(
+        compiled
+            .manifest
+            .requires_chains
+            .get("hl7-ingest-worker")
+            .map(String::as_str),
+        Some("20261210020000"),
+        "WHERE-clause column must advance requires_chains while unreferenced newer column must not"
+    );
+    assert!(compiled.files[0].content.contains("tenant_${TENANT_SLUG}"));
+    assert!(compiled.files[0]
+        .content
+        .contains("BUCKETS ${TENANT_BUCKETS}"));
+    assert!(compiled.files[0].content.contains("REFRESH AUTO ON MANUAL"));
+    assert_eq!(compiled.manifest.objects[1].output_columns.len(), 2);
+    assert_eq!(
+        compiled.manifest.objects[1].output_columns[0]
+            .data_type
+            .as_deref(),
+        Some("VARCHAR(64)")
+    );
+    assert_eq!(
+        compiled.manifest.objects[1].output_columns[1]
+            .data_type
+            .as_deref(),
+        Some("BIGINT")
+    );
+
+    let mv_qsha_1 = compiled.manifest.objects[0].query_sha256.clone().unwrap();
+    let mv_psha_1 = compiled.manifest.objects[0]
+        .properties_sha256
+        .clone()
+        .unwrap();
+
+    // Changing only alterable MTMV property must change properties_sha256, not query_sha256
+    let altered_mv_sql = fs::read_to_string(tmp_dir.join("models/01_mv_summary.sql"))
+        .unwrap()
+        .replace("'300'", "'600'");
+    fs::write(tmp_dir.join("models/01_mv_summary.sql"), altered_mv_sql).unwrap();
+    let project_p2 =
+        load_project_with_options(&tmp_dir, None, &BTreeMap::new(), &preserve).unwrap();
+    let compiled_p2 = compile_bundle(&project_p2, Some(&extra_cat), Some(&prov), &opts).unwrap();
+    assert_eq!(
+        compiled_p2.manifest.objects[0].query_sha256.as_deref(),
+        Some(mv_qsha_1.as_str())
+    );
+    assert_ne!(
+        compiled_p2.manifest.objects[0].properties_sha256.as_deref(),
+        Some(mv_psha_1.as_str())
+    );
+
+    let json_text = compiled.manifest.to_pretty_json();
+    let parsed_json = parse_core_json(&json_text).expect("manifest.json must parse");
+    assert_eq!(
+        parsed_json.get("api_version").and_then(|v| v.as_str()),
+        Some("karst.dev/bundle/v1")
+    );
+    assert_eq!(
+        parsed_json
+            .get("preserved_vars")
+            .and_then(|v| v.as_array())
+            .map(|a| a.len()),
+        Some(2)
+    );
+    let _ = fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn phase7_contract_check_allows_safe_widening_and_blocks_breaking_changes() {
+    use karst_core::{
+        check_contract, parse_contract_lock_json, ContractColumn, ContractLock, ContractObject,
+        ContractViolationKind,
+    };
+
+    let baseline = ContractLock {
+        api_version: "karst.dev/contract-lock/v1".to_string(),
+        objects: vec![
+            ContractObject {
+                name: "vw_app".to_string(),
+                fqn: "internal.tenant_${TENANT_SLUG}.vw_app".to_string(),
+                kind: "view".to_string(),
+                tier: "app".to_string(),
+                lifecycle: "active".to_string(),
+                contract: "strict".to_string(),
+                output_columns: vec![
+                    ContractColumn {
+                        name: "id".to_string(),
+                        data_type: Some("INT".to_string()),
+                        nullable: false,
+                    },
+                    ContractColumn {
+                        name: "label".to_string(),
+                        data_type: Some("VARCHAR(64)".to_string()),
+                        nullable: true,
+                    },
+                    ContractColumn {
+                        name: "amount".to_string(),
+                        data_type: Some("DECIMAL(10, 2)".to_string()),
+                        nullable: false,
+                    },
+                ],
+            },
+            ContractObject {
+                name: "vw_old".to_string(),
+                fqn: "internal.tenant_${TENANT_SLUG}.vw_old".to_string(),
+                kind: "view".to_string(),
+                tier: "app".to_string(),
+                lifecycle: "deprecated".to_string(),
+                contract: "strict".to_string(),
+                output_columns: vec![],
+            },
+        ],
+    };
+
+    // Round-trip baseline JSON
+    let base_roundtrip = parse_contract_lock_json(&baseline.to_pretty_json()).unwrap();
+    assert_eq!(base_roundtrip, baseline);
+
+    // Non-breaking evolution: widen INT -> BIGINT, VARCHAR(64) -> VARCHAR(128), DECIMAL(10,2) -> DECIMAL(14,4), add nullable col, remove deprecated vw_old
+    let safe_next = ContractLock {
+        api_version: "karst.dev/contract-lock/v1".to_string(),
+        objects: vec![ContractObject {
+            name: "vw_app".to_string(),
+            fqn: "internal.tenant_${TENANT_SLUG}.vw_app".to_string(),
+            kind: "view".to_string(),
+            tier: "app".to_string(),
+            lifecycle: "active".to_string(),
+            contract: "strict".to_string(),
+            output_columns: vec![
+                ContractColumn {
+                    name: "id".to_string(),
+                    data_type: Some("BIGINT".to_string()),
+                    nullable: false,
+                },
+                ContractColumn {
+                    name: "label".to_string(),
+                    data_type: Some("VARCHAR(128)".to_string()),
+                    nullable: false,
+                },
+                ContractColumn {
+                    name: "amount".to_string(),
+                    data_type: Some("DECIMAL(14, 4)".to_string()),
+                    nullable: false,
+                },
+                ContractColumn {
+                    name: "extra_note".to_string(),
+                    data_type: Some("STRING".to_string()),
+                    nullable: true,
+                },
+            ],
+        }],
+    };
+    let ok_report = check_contract(&baseline, &safe_next, None, false);
+    assert!(
+        ok_report.passed,
+        "unexpected violations: {:?}",
+        ok_report.violations
+    );
+
+    // Breaking evolution: remove `amount`, narrow `label`, widen nullability of `id`
+    let bad_next = ContractLock {
+        api_version: "karst.dev/contract-lock/v1".to_string(),
+        objects: vec![ContractObject {
+            name: "vw_app".to_string(),
+            fqn: "internal.tenant_${TENANT_SLUG}.vw_app".to_string(),
+            kind: "view".to_string(),
+            tier: "app".to_string(),
+            lifecycle: "active".to_string(),
+            contract: "strict".to_string(),
+            output_columns: vec![
+                ContractColumn {
+                    name: "id".to_string(),
+                    data_type: Some("INT".to_string()),
+                    nullable: true,
+                },
+                ContractColumn {
+                    name: "label".to_string(),
+                    data_type: Some("VARCHAR(32)".to_string()),
+                    nullable: true,
+                },
+            ],
+        }],
+    };
+    let bad_report = check_contract(&baseline, &bad_next, None, false);
+    assert!(!bad_report.passed);
+    let kinds: Vec<ContractViolationKind> = bad_report
+        .violations
+        .iter()
+        .map(|v| v.kind.clone())
+        .collect();
+    assert!(kinds.contains(&ContractViolationKind::RemovedColumn));
+    assert!(kinds.contains(&ContractViolationKind::IncompatibleType));
+    assert!(kinds.contains(&ContractViolationKind::NullabilityWidened));
+}
+
+#[test]
+fn phase7_doris_policy_lint_enforces_four_generic_multitenant_rules() {
+    use std::collections::BTreeSet;
+
+    use karst_core::{lint_file_doris_policy, DorisPolicyConfig};
+    use karst_syntax::parse_file;
+
+    let policy = DorisPolicyConfig {
+        enabled: true,
+        forbid_types: BTreeSet::from(["jsonb".to_string(), "variant".to_string()]),
+        tenant_schema_pattern: Some("tenant_${TENANT_SLUG}".to_string()),
+        interpolated_tenant_schema: None,
+        allowed_global_schemas: BTreeSet::from(["internal.terminology".to_string()]),
+    };
+
+    let bad_sql = r#"
+CREATE MATERIALIZED VIEW IF NOT EXISTS internal.tenant_${TENANT_SLUG}.mv_bad
+BUILD IMMEDIATE
+REFRESH AUTO ON SCHEDULE EVERY 5 MINUTE
+DISTRIBUTED BY HASH(id) BUCKETS 4
+AS
+SELECT *
+FROM internal.tenant_${TENANT_SLUG}.patients p
+JOIN other_tenant.records r ON p.id = r.id
+JOIN internal.tenant_mayo_clinic.patients leaked ON p.id = leaked.id
+JOIN raw_unqualified u ON p.id = u.id
+WHERE p.updated_at >= NOW();
+"#;
+    let parsed_bad = parse_file(bad_sql);
+    assert!(
+        parsed_bad.diagnostics.is_empty(),
+        "{:?}",
+        parsed_bad.diagnostics
+    );
+    let diags = lint_file_doris_policy(&parsed_bad.value, "bad.sql", None, None, &policy);
+    let rules: BTreeSet<&str> = diags.iter().map(|d| d.rule).collect();
+    assert!(rules.contains("K_NO_SCHEDULED_MTMV"), "{diags:?}");
+    assert!(rules.contains("K_NO_SELECT_STAR"), "{diags:?}");
+    assert!(rules.contains("K_TENANT_ISOLATION"), "{diags:?}");
+    assert!(rules.contains("K_NO_NONDETERMINISTIC_MTMV"), "{diags:?}");
+    assert!(
+        diags
+            .iter()
+            .any(|d| d.rule == "K_TENANT_ISOLATION" && d.message.contains("tenant_mayo_clinic")),
+        "hardcoded cross-tenant schema `tenant_mayo_clinic` must be rejected by K_TENANT_ISOLATION: {diags:?}"
+    );
+
+    let good_sql = r#"
+CREATE MATERIALIZED VIEW IF NOT EXISTS internal.tenant_${TENANT_SLUG}.mv_good
+BUILD DEFERRED
+REFRESH AUTO ON MANUAL
+DISTRIBUTED BY HASH(id) BUCKETS ${TENANT_BUCKETS}
+AS
+SELECT p.id, t.term_name
+FROM internal.tenant_${TENANT_SLUG}.patients p
+LEFT JOIN internal.terminology.snomed_rollup t ON p.code = t.code;
+"#;
+    let parsed_good = parse_file(good_sql);
+    let ok_diags = lint_file_doris_policy(&parsed_good.value, "good.sql", None, None, &policy);
+    assert!(
+        ok_diags.is_empty(),
+        "expected 0 diagnostics, got {ok_diags:?}"
+    );
+}

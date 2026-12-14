@@ -14,6 +14,36 @@ pub struct CanonicalTableRef {
     pub table: String,
 }
 
+/// Lowercase SQL identifiers while preserving exact variable casing inside `${VAR}` placeholders.
+#[must_use]
+pub fn lowercase_preserving_template_vars(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'$' && bytes.get(i + 1) == Some(&b'{') {
+            if let Some(first) = bytes.get(i + 2).copied() {
+                if first.is_ascii_alphabetic() || first == b'_' {
+                    let mut j = i + 3;
+                    while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_')
+                    {
+                        j += 1;
+                    }
+                    if bytes.get(j) == Some(&b'}') {
+                        out.push_str(&s[i..=j]);
+                        i = j + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        let ch = s[i..].chars().next().unwrap_or('\0');
+        out.push(ch.to_ascii_lowercase());
+        i += ch.len_utf8();
+    }
+    out
+}
+
 impl CanonicalTableRef {
     /// Resolve a 1..=4 part AST `TableRef` using optional environment defaults.
     #[must_use]
@@ -27,7 +57,7 @@ impl CanonicalTableRef {
             if quoted {
                 s.to_string()
             } else {
-                s.to_ascii_lowercase()
+                lowercase_preserving_template_vars(s)
             }
         };
 

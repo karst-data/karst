@@ -4934,3 +4934,217 @@ fn cli_check_fails_without_printing_ok_on_errors() {
         "expected error details on stderr, got:\n{stderr}"
     );
 }
+
+#[test]
+fn cli_phase7_compile_bundle_migrations_root_contract_check_and_doris_policy() {
+    let tmp = TempDir::new("karst_cli_phase7");
+    let mig_root = tmp.path().join("migrations");
+    let chain_dir = mig_root.join("svc-a/migrations");
+    let proj_dir = tmp.path().join("views");
+    let bundle_dir = tmp.path().join("bundle_out");
+    fs::create_dir_all(&chain_dir).unwrap();
+    fs::create_dir_all(proj_dir.join("models")).unwrap();
+
+    fs::write(
+        chain_dir.join("20261001000000_init.sql"),
+        r#"
+CREATE TABLE IF NOT EXISTS internal.tenant_${TENANT_SLUG}.records (
+  id VARCHAR(64) NOT NULL,
+  status VARCHAR(32) NOT NULL
+)
+UNIQUE KEY(id)
+DISTRIBUTED BY HASH(id) BUCKETS ${TENANT_BUCKETS};
+"#,
+    )
+    .unwrap();
+    fs::write(
+        chain_dir.join("20261205000000_add_note.sql"),
+        "ALTER TABLE internal.tenant_${TENANT_SLUG}.records ADD COLUMN note VARCHAR(128);\n",
+    )
+    .unwrap();
+
+    fs::write(
+        proj_dir.join("karst.toml"),
+        r#"[project]
+name = "app_bundle"
+default_env = "dev"
+
+[defaults]
+catalog = "internal"
+schema = "tenant_${TENANT_SLUG}"
+
+[vars]
+TENANT_SLUG = "demo"
+TENANT_BUCKETS = "8"
+
+[lint]
+tenant_schema_pattern = "tenant_${TENANT_SLUG}"
+allowed_global_schemas = "internal.terminology"
+"#,
+    )
+    .unwrap();
+    fs::write(
+        proj_dir.join("models/vw_records.sql"),
+        r#"-- @karst.owner: svc-a
+MODEL (
+  name internal.tenant_${TENANT_SLUG}.vw_records,
+  kind VIEW
+);
+
+SELECT
+  r.id,
+  COUNT(*) FILTER (WHERE r.status = 'ACTIVE') AS active_cnt,
+  MAX(r.note) AS latest_note
+FROM internal.tenant_${TENANT_SLUG}.records AS r
+GROUP BY r.id;
+"#,
+    )
+    .unwrap();
+
+    let comp = run_karst(&[
+        "compile",
+        proj_dir.to_str().unwrap(),
+        "--bundle",
+        "--preserve-vars",
+        "TENANT_SLUG,TENANT_BUCKETS",
+        "--migrations-root",
+        mig_root.to_str().unwrap(),
+        "--out",
+        bundle_dir.to_str().unwrap(),
+        "--json",
+    ]);
+    assert!(
+        comp.status.success(),
+        "compile --bundle failed: stdout={} stderr={}",
+        stdout_str(&comp),
+        stderr_str(&comp)
+    );
+    let manifest_raw = fs::read_to_string(bundle_dir.join("manifest.json")).unwrap();
+    let manifest = parse_json(&manifest_raw).unwrap();
+    assert_eq!(
+        manifest.get("api_version").and_then(JsonValue::as_str),
+        Some("karst.dev/bundle/v1")
+    );
+    assert_eq!(
+        manifest
+            .get("requires_chains")
+            .and_then(|r| r.get("svc-a"))
+            .and_then(JsonValue::as_str),
+        Some("20261205000000")
+    );
+    let sql_out = fs::read_to_string(bundle_dir.join("001_vw_records.sql")).unwrap();
+    assert!(sql_out.contains("tenant_${TENANT_SLUG}"));
+    assert!(
+        sql_out.contains("CASE") && !sql_out.contains("FILTER"),
+        "expected FILTER (WHERE ...) rewrite in compiled bundle SQL:\n{sql_out}"
+    );
+
+    // Contract snapshot + pass check
+    let lock_path = tmp.path().join("output_schema.lock.json");
+    let snap_out = run_karst(&[
+        "contract",
+        "snapshot",
+        proj_dir.to_str().unwrap(),
+        "--preserve-vars",
+        "TENANT_SLUG,TENANT_BUCKETS",
+        "--migrations-root",
+        mig_root.to_str().unwrap(),
+        "--out",
+        lock_path.to_str().unwrap(),
+    ]);
+    assert!(snap_out.status.success(), "{}", stderr_str(&snap_out));
+
+    let chk_ok = run_karst(&[
+        "contract",
+        "check",
+        proj_dir.to_str().unwrap(),
+        "--baseline",
+        lock_path.to_str().unwrap(),
+        "--preserve-vars",
+        "TENANT_SLUG,TENANT_BUCKETS",
+        "--migrations-root",
+        mig_root.to_str().unwrap(),
+        "--json",
+    ]);
+    assert!(chk_ok.status.success(), "{}", stdout_str(&chk_ok));
+
+    // Drop a column -> contract check must fail with exit 1
+    fs::write(
+        proj_dir.join("models/vw_records.sql"),
+        r#"-- @karst.owner: svc-a
+MODEL (
+  name internal.tenant_${TENANT_SLUG}.vw_records,
+  kind VIEW
+);
+
+SELECT r.id FROM internal.tenant_${TENANT_SLUG}.records AS r;
+"#,
+    )
+    .unwrap();
+    let chk_fail = run_karst(&[
+        "contract",
+        "check",
+        proj_dir.to_str().unwrap(),
+        "--baseline",
+        lock_path.to_str().unwrap(),
+        "--preserve-vars",
+        "TENANT_SLUG,TENANT_BUCKETS",
+        "--migrations-root",
+        mig_root.to_str().unwrap(),
+        "--json",
+    ]);
+    assert!(!chk_fail.status.success());
+    let fail_json = parse_json(&stdout_str(&chk_fail)).unwrap();
+    assert_eq!(
+        fail_json.get("passed").and_then(JsonValue::as_bool),
+        Some(false)
+    );
+
+    // Policy lint passes on clean project
+    let lint_ok = run_karst(&[
+        "lint",
+        proj_dir.to_str().unwrap(),
+        "--doris-policy",
+        "--json",
+    ]);
+    assert!(
+        lint_ok.status.success(),
+        "expected clean project to pass --doris-policy: {}",
+        stdout_str(&lint_ok)
+    );
+
+    // Policy lint flags all 4 rules on bad file
+    let bad_mv = tmp.path().join("bad_mv.sql");
+    fs::write(
+        &bad_mv,
+        r#"
+CREATE MATERIALIZED VIEW internal.tenant_${TENANT_SLUG}.mv_bad
+BUILD IMMEDIATE
+REFRESH AUTO ON SCHEDULE EVERY 1 MINUTE
+DISTRIBUTED BY HASH(id) BUCKETS 4
+AS
+SELECT * FROM internal.tenant_${TENANT_SLUG}.records r
+JOIN other_schema.leaked l ON r.id = l.id
+WHERE r.id = UUID();
+"#,
+    )
+    .unwrap();
+    let lint_bad = run_karst(&["lint", bad_mv.to_str().unwrap(), "--doris-policy", "--json"]);
+    assert!(!lint_bad.status.success());
+    let lint_bad_json = parse_json(&stdout_str(&lint_bad)).unwrap();
+    let rules: std::collections::BTreeSet<String> = lint_bad_json
+        .get("diagnostics")
+        .and_then(JsonValue::as_array)
+        .unwrap()
+        .iter()
+        .filter_map(|d| {
+            d.get("rule")
+                .and_then(JsonValue::as_str)
+                .map(str::to_string)
+        })
+        .collect();
+    assert!(rules.contains("K_NO_SCHEDULED_MTMV"), "{rules:?}");
+    assert!(rules.contains("K_NO_SELECT_STAR"), "{rules:?}");
+    assert!(rules.contains("K_TENANT_ISOLATION"), "{rules:?}");
+    assert!(rules.contains("K_NO_NONDETERMINISTIC_MTMV"), "{rules:?}");
+}

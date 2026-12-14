@@ -6,10 +6,13 @@ use std::process;
 
 use karst_catalog_gravitino::JsonValue;
 use karst_core::{
-    build_dag, build_dry_run_plan, build_dry_run_plan_with_options, build_project_lineage,
-    expand_query, expand_query_with_plugins, load_project_with_vars, trace_column_lineage,
+    auto_detect_tenant_schema_pattern, build_dag, build_dry_run_plan,
+    build_dry_run_plan_with_options, build_project_lineage, expand_query,
+    expand_query_with_plugins, lint_file_doris_policy, lint_model_doris_policy,
+    load_project_with_vars, parse_karst_toml, trace_column_lineage,
     trace_downstream_column_lineage, validate_bound_output_types, validate_project,
-    ExternalMacroEvaluator, LineageHop, MacroContext, PlanOptions, PlanStep, PlannedModel,
+    DorisPolicyConfig, ExternalMacroEvaluator, LineageHop, MacroContext, PlanOptions, PlanStep,
+    PlannedModel,
 };
 use karst_exec::{compile_audit_sql, load_project_tests_with_vars, render_model_test_sql};
 use karst_semantics::{CanonicalTableRef, CatalogProvider};
@@ -2337,8 +2340,15 @@ fn set_expr_has_wildcard(body: &SetExpr) -> bool {
     }
 }
 
-fn lint_model_def(m: &ModelDef, rel_file: &str, model_label: &str, out: &mut Vec<LintDiagnostic>) {
-    if !matches!(m.header.kind, ModelKind::Seed | ModelKind::External)
+fn lint_model_def(
+    m: &ModelDef,
+    rel_file: &str,
+    model_label: &str,
+    emit_k001: bool,
+    out: &mut Vec<LintDiagnostic>,
+) {
+    if emit_k001
+        && !matches!(m.header.kind, ModelKind::Seed | ModelKind::External)
         && m.query
             .as_ref()
             .is_some_and(|q| set_expr_has_wildcard(&q.body))
@@ -2635,8 +2645,14 @@ fn lint_sql_file_contents(
     file_label: &str,
     forbid_types: &BTreeSet<String>,
     vars: &BTreeMap<String, String>,
+    policy: &DorisPolicyConfig,
     diags: &mut Vec<LintDiagnostic>,
 ) {
+    let raw_parsed = if policy.enabled {
+        Some(parse_file(src))
+    } else {
+        None
+    };
     let rendered = interpolate_template_vars(src, vars);
     let parsed = parse_file(&rendered);
     for d in &parsed.diagnostics {
@@ -2654,7 +2670,7 @@ fn lint_sql_file_contents(
         match item {
             FileItem::Model(m) => {
                 let name = m.header.name.display_name();
-                lint_model_def(m, file_label, &name, diags);
+                lint_model_def(m, file_label, &name, !policy.enabled, diags);
                 if !forbid_types.is_empty() {
                     if let Some(q) = &m.query {
                         lint_query_forbidden_types(q, forbid_types, file_label, Some(&name), diags);
@@ -2683,7 +2699,7 @@ fn lint_sql_file_contents(
                 }
             }
             FileItem::Statement(Statement::Query(q)) => {
-                if set_expr_has_wildcard(&q.body) {
+                if !policy.enabled && set_expr_has_wildcard(&q.body) {
                     diags.push(LintDiagnostic {
                         rule: "K001",
                         severity: "warning",
@@ -2699,13 +2715,27 @@ fn lint_sql_file_contents(
             _ => {}
         }
     }
+    if let Some(raw) = raw_parsed {
+        for pdiag in lint_file_doris_policy(&raw.value, file_label, None, None, policy) {
+            diags.push(LintDiagnostic {
+                rule: pdiag.rule,
+                severity: pdiag.severity,
+                file: pdiag.file,
+                model: pdiag.model,
+                message: pdiag.message,
+            });
+        }
+    }
 }
 
 #[allow(clippy::too_many_lines)]
 pub(crate) fn cmd_lint(target: &Path, flags: &[String]) {
     let mut strict = false;
     let mut json_output = false;
+    let mut doris_policy = false;
     let mut forbid_types: BTreeSet<String> = BTreeSet::new();
+    let mut tenant_schema_pattern: Option<String> = None;
+    let mut allowed_global_schemas: BTreeSet<String> = BTreeSet::new();
     let mut env_override: Option<String> = None;
     let mut vars: BTreeMap<String, String> = BTreeMap::new();
 
@@ -2721,6 +2751,7 @@ pub(crate) fn cmd_lint(target: &Path, flags: &[String]) {
                 i += 1;
             }
             "--doris-policy" => {
+                doris_policy = true;
                 forbid_types.insert("jsonb".to_string());
                 forbid_types.insert("variant".to_string());
                 i += 1;
@@ -2734,6 +2765,27 @@ pub(crate) fn cmd_lint(target: &Path, flags: &[String]) {
                     let trimmed = part.trim().to_ascii_lowercase();
                     if !trimmed.is_empty() {
                         forbid_types.insert(trimmed);
+                    }
+                }
+                i += 2;
+            }
+            "--tenant-schema-pattern" => {
+                let Some(pat) = flags.get(i + 1) else {
+                    eprintln!("error: `--tenant-schema-pattern` requires a pattern");
+                    process::exit(2);
+                };
+                tenant_schema_pattern = Some(pat.clone());
+                i += 2;
+            }
+            "--allowed-global-schemas" => {
+                let Some(csv) = flags.get(i + 1) else {
+                    eprintln!("error: `--allowed-global-schemas` requires a comma-separated list");
+                    process::exit(2);
+                };
+                for part in csv.split(',') {
+                    let trimmed = part.trim().to_ascii_lowercase();
+                    if !trimmed.is_empty() {
+                        allowed_global_schemas.insert(trimmed);
                     }
                 }
                 i += 2;
@@ -2762,6 +2814,16 @@ pub(crate) fn cmd_lint(target: &Path, flags: &[String]) {
         }
     }
 
+    let policy_cfg = DorisPolicyConfig {
+        enabled: doris_policy,
+        forbid_types: forbid_types.clone(),
+        tenant_schema_pattern: tenant_schema_pattern.clone(),
+        interpolated_tenant_schema: tenant_schema_pattern
+            .as_deref()
+            .map(|p| interpolate_template_vars(p, &vars)),
+        allowed_global_schemas: allowed_global_schemas.clone(),
+    };
+
     let mut diags: Vec<LintDiagnostic> = Vec::new();
     let target_label = target.display().to_string();
 
@@ -2773,7 +2835,14 @@ pub(crate) fn cmd_lint(target: &Path, flags: &[String]) {
                 process::exit(1);
             }
         };
-        lint_sql_file_contents(&src, &target_label, &forbid_types, &vars, &mut diags);
+        lint_sql_file_contents(
+            &src,
+            &target_label,
+            &forbid_types,
+            &vars,
+            &policy_cfg,
+            &mut diags,
+        );
     } else if target.is_dir() && !target.join("karst.toml").exists() {
         let mut sql_files = Vec::new();
         collect_sql_files_recursive(target, &mut sql_files);
@@ -2781,7 +2850,14 @@ pub(crate) fn cmd_lint(target: &Path, flags: &[String]) {
         for f in sql_files {
             let rel = f.strip_prefix(target).unwrap_or(&f).display().to_string();
             match fs::read_to_string(&f) {
-                Ok(src) => lint_sql_file_contents(&src, &rel, &forbid_types, &vars, &mut diags),
+                Ok(src) => lint_sql_file_contents(
+                    &src,
+                    &rel,
+                    &forbid_types,
+                    &vars,
+                    &policy_cfg,
+                    &mut diags,
+                ),
                 Err(e) => {
                     diags.push(LintDiagnostic {
                         rule: "E000",
@@ -2794,8 +2870,47 @@ pub(crate) fn cmd_lint(target: &Path, flags: &[String]) {
             }
         }
     } else if target.is_dir() {
+        let raw_default_schema = fs::read_to_string(target.join("karst.toml"))
+            .ok()
+            .and_then(|s| parse_karst_toml(&s).ok())
+            .and_then(|c| c.default_schema);
         match load_project_with_vars(target, env_override.as_deref(), &vars) {
             Ok(project) => {
+                let mut merged_allowed = allowed_global_schemas.clone();
+                for s in &project.config.lint.allowed_global_schemas {
+                    merged_allowed.insert(s.to_ascii_lowercase());
+                }
+                let mut project_pattern = tenant_schema_pattern
+                    .clone()
+                    .or_else(|| project.config.lint.tenant_schema_pattern.clone())
+                    .or_else(|| {
+                        raw_default_schema
+                            .as_deref()
+                            .filter(|s| s.contains("${"))
+                            .map(str::to_string)
+                    });
+                if doris_policy && project_pattern.is_none() {
+                    for m in &project.models {
+                        if let Ok(raw_src) = fs::read_to_string(&m.path) {
+                            let raw_parsed = parse_file(&raw_src);
+                            if let Some(pat) = auto_detect_tenant_schema_pattern(
+                                &raw_parsed.value,
+                                raw_default_schema.as_deref(),
+                            ) {
+                                project_pattern = Some(pat);
+                                break;
+                            }
+                        }
+                    }
+                }
+                let project_models: BTreeSet<String> = project
+                    .models
+                    .iter()
+                    .map(|m| m.canonical_name.display_fqn())
+                    .collect();
+                let interpolated_tenant_schema = project_pattern
+                    .as_deref()
+                    .map(|p| interpolate_template_vars(p, &project.effective_vars));
                 let mut used_macros: BTreeSet<String> = BTreeSet::new();
                 for m in &project.models {
                     let rel = m
@@ -2805,7 +2920,7 @@ pub(crate) fn cmd_lint(target: &Path, flags: &[String]) {
                         .display()
                         .to_string();
                     let fqn = m.canonical_name.display_fqn();
-                    lint_model_def(&m.def, &rel, &fqn, &mut diags);
+                    lint_model_def(&m.def, &rel, &fqn, !doris_policy, &mut diags);
                     if !forbid_types.is_empty() {
                         if let Some(q) = &m.def.query {
                             lint_query_forbidden_types(
@@ -2815,6 +2930,27 @@ pub(crate) fn cmd_lint(target: &Path, flags: &[String]) {
                                 Some(&fqn),
                                 &mut diags,
                             );
+                        }
+                    }
+                    if doris_policy {
+                        for pdiag in lint_model_doris_policy(
+                            &m.def,
+                            &rel,
+                            &fqn,
+                            project.config.default_catalog.as_deref(),
+                            project.config.default_schema.as_deref(),
+                            project_pattern.as_deref(),
+                            interpolated_tenant_schema.as_deref(),
+                            &merged_allowed,
+                            &project_models,
+                        ) {
+                            diags.push(LintDiagnostic {
+                                rule: pdiag.rule,
+                                severity: pdiag.severity,
+                                file: pdiag.file,
+                                model: pdiag.model,
+                                message: pdiag.message,
+                            });
                         }
                     }
                     for tok in tokenize(&m.source).tokens {

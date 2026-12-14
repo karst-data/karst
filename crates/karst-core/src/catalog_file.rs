@@ -3,7 +3,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use karst_semantics::{
-    parse_data_type, CanonicalTableRef, CatalogSnapshot, ColumnMeta, StorageKind, TableMeta,
+    lowercase_preserving_template_vars, parse_data_type, CanonicalTableRef, CatalogSnapshot,
+    ColumnMeta, StorageKind, TableMeta,
 };
 
 #[derive(Default)]
@@ -164,7 +165,7 @@ pub fn render_catalog_toml(snapshot: &CatalogSnapshot) -> String {
 fn parse_canonical_name(raw: &str) -> Result<CanonicalTableRef, String> {
     let parts: Vec<String> = raw
         .split('.')
-        .map(|p| p.trim().to_ascii_lowercase())
+        .map(|p| lowercase_preserving_template_vars(p.trim()))
         .collect();
     match parts.as_slice() {
         [t] => Ok(CanonicalTableRef {
