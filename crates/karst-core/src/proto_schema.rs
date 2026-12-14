@@ -304,15 +304,56 @@ fn infer_documented_storage_meta(doc_lines: &[String]) -> Option<ColumnMetaSpec>
     }
 }
 
+fn normalize_database_scope(scope: &str) -> String {
+    let trimmed = scope.trim().to_ascii_uppercase();
+    let stripped = trimmed
+        .strip_prefix("LAKEHOUSE_DATABASE_SCOPE_")
+        .unwrap_or(&trimmed);
+    if stripped == "UNSPECIFIED" {
+        String::new()
+    } else {
+        stripped.to_string()
+    }
+}
+
+fn normalize_sync_tier(tier: &str) -> String {
+    let trimmed = tier.trim().to_ascii_uppercase();
+    let stripped = trimmed
+        .strip_prefix("LAKEHOUSE_SYNC_TIER_")
+        .unwrap_or(&trimmed);
+    if stripped == "UNSPECIFIED" {
+        String::new()
+    } else {
+        stripped.to_string()
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 struct TableMetaSpec {
     table_name: String,
     database_scope: String,
     sync_tier: String,
+    database_name: String,
+    iceberg_catalog: String,
     unique_key_columns: Vec<String>,
     partition_by_columns: Vec<String>,
     writer_service: String,
     reader_services: Vec<String>,
+    from_legacy_doris_ext: bool,
+    has_doris_table_option: bool,
+}
+
+impl TableMetaSpec {
+    fn has_doris_specific_fields(&self) -> bool {
+        self.from_legacy_doris_ext
+            || !normalize_database_scope(&self.database_scope).is_empty()
+            || !normalize_sync_tier(&self.sync_tier).is_empty()
+            || !self.unique_key_columns.is_empty()
+            || !self.partition_by_columns.is_empty()
+            || !self.database_name.trim().is_empty()
+            || !self.iceberg_catalog.trim().is_empty()
+            || self.has_doris_table_option
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -325,6 +366,38 @@ struct ColumnMetaSpec {
     inline_nested: bool,
     is_partition_key: bool,
     is_unique_key: bool,
+    from_legacy_doris_ext: bool,
+    has_doris_col_option: bool,
+    has_postgres_only_option: bool,
+}
+
+impl ColumnMetaSpec {
+    fn has_doris_specific_fields(&self) -> bool {
+        self.doris_type
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+            || self
+                .iceberg_type
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+            || self.is_unique_key
+            || self.is_partition_key
+            || self.inline_nested
+            || self.doris_nullable.is_some()
+            || self.has_doris_col_option
+    }
+
+    fn is_doris_effective(&self) -> bool {
+        if self.from_legacy_doris_ext || self.has_doris_specific_fields() {
+            return true;
+        }
+        if self.has_postgres_only_option || self.nullable.is_some() {
+            return false;
+        }
+        self.column_name
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -468,11 +541,17 @@ impl ProtoParser {
         }
     }
 
-    fn parse_table_meta_block(&mut self) -> Result<TableMetaSpec, String> {
+    fn parse_table_meta_block(
+        &mut self,
+        from_legacy_doris_ext: bool,
+    ) -> Result<TableMetaSpec, String> {
         if !self.eat(&ProtoTok::LBrace) {
             return Err("expected `{` for `table_meta`".to_string());
         }
-        let mut spec = TableMetaSpec::default();
+        let mut spec = TableMetaSpec {
+            from_legacy_doris_ext,
+            ..Default::default()
+        };
         while !matches!(self.peek(), Some(ProtoTok::RBrace) | None) {
             match self.next() {
                 Some(ProtoTok::Comma) | Some(ProtoTok::Semi) => {}
@@ -494,6 +573,16 @@ impl ProtoParser {
                                 spec.sync_tier = s;
                             }
                         }
+                        "database_name" => {
+                            if let Some(s) = self.read_textproto_strings()?.into_iter().next() {
+                                spec.database_name = s;
+                            }
+                        }
+                        "iceberg_catalog" => {
+                            if let Some(s) = self.read_textproto_strings()?.into_iter().next() {
+                                spec.iceberg_catalog = s;
+                            }
+                        }
                         "writer_service" => {
                             if let Some(s) = self.read_textproto_strings()?.into_iter().next() {
                                 spec.writer_service = s;
@@ -510,6 +599,30 @@ impl ProtoParser {
                         "reader_services" => {
                             spec.reader_services.extend(self.read_textproto_strings()?);
                         }
+                        "colocate_group"
+                        | "sequence_col"
+                        | "inverted_index_columns"
+                        | "ngram_bf_columns"
+                        | "bloom_filter_columns"
+                        | "distributed_by_column"
+                        | "duplicate_key_columns"
+                        | "file_cache_ttl_seconds"
+                        | "storage_vault_name"
+                        | "embedding_dimension"
+                        | "buckets"
+                        | "dynamic_partition_time_unit"
+                        | "dynamic_partition_start"
+                        | "dynamic_partition_end"
+                        | "dynamic_partition_prefix" => {
+                            if matches!(self.peek(), Some(ProtoTok::LBrace)) {
+                                self.skip_textproto_value()?;
+                            } else if self.read_textproto_strings()?.into_iter().any(|v| {
+                                let t = v.trim();
+                                !t.is_empty() && t != "0" && !t.eq_ignore_ascii_case("false")
+                            }) {
+                                spec.has_doris_table_option = true;
+                            }
+                        }
                         _ => self.skip_textproto_value()?,
                     }
                 }
@@ -521,11 +634,17 @@ impl ProtoParser {
         Ok(spec)
     }
 
-    fn parse_column_meta_block(&mut self) -> Result<ColumnMetaSpec, String> {
+    fn parse_column_meta_block(
+        &mut self,
+        from_legacy_doris_ext: bool,
+    ) -> Result<ColumnMetaSpec, String> {
         if !self.eat(&ProtoTok::LBrace) {
             return Err("expected `{` for `column_meta`".to_string());
         }
-        let mut spec = ColumnMetaSpec::default();
+        let mut spec = ColumnMetaSpec {
+            from_legacy_doris_ext,
+            ..Default::default()
+        };
         while !matches!(self.peek(), Some(ProtoTok::RBrace) | None) {
             match self.next() {
                 Some(ProtoTok::Comma) | Some(ProtoTok::Semi) => {}
@@ -578,6 +697,18 @@ impl ProtoParser {
                                 spec.is_unique_key = v.eq_ignore_ascii_case("true");
                             }
                         }
+                        "inverted_index" | "is_sequence_col" | "strip_enum_prefix" => {
+                            if let Some(v) = self.read_textproto_strings()?.into_iter().next() {
+                                if v.eq_ignore_ascii_case("true") {
+                                    spec.has_doris_col_option = true;
+                                }
+                            }
+                        }
+                        "sql_type" | "postgres_type" | "jsonb" | "length" | "primary_key"
+                        | "index" | "unique" | "foreign_key" | "identity" => {
+                            spec.has_postgres_only_option = true;
+                            self.skip_textproto_value()?;
+                        }
                         _ => self.skip_textproto_value()?,
                     }
                 }
@@ -600,7 +731,7 @@ impl ProtoParser {
                 Some(ProtoTok::Ident(key)) => {
                     let _ = self.eat(&ProtoTok::Colon);
                     if key == "table" && matches!(self.peek(), Some(ProtoTok::LBrace)) {
-                        table_meta = Some(self.parse_table_meta_block()?);
+                        table_meta = Some(self.parse_table_meta_block(false)?);
                     } else {
                         self.skip_textproto_value()?;
                     }
@@ -624,7 +755,7 @@ impl ProtoParser {
                 Some(ProtoTok::Ident(key)) => {
                     let _ = self.eat(&ProtoTok::Colon);
                     if key == "column" && matches!(self.peek(), Some(ProtoTok::LBrace)) {
-                        column_meta = Some(self.parse_column_meta_block()?);
+                        column_meta = Some(self.parse_column_meta_block(false)?);
                     } else {
                         self.skip_textproto_value()?;
                     }
@@ -752,18 +883,20 @@ impl ProtoParser {
             }
             let opt_name = self.parse_option_name();
             if self.eat(&ProtoTok::Eq) {
-                let is_col_meta = opt_name == "column_meta"
-                    || opt_name.ends_with(".column_meta")
-                    || opt_name == "proto2type.field.column"
-                    || opt_name.ends_with(".field.column");
+                let is_legacy_col_meta =
+                    opt_name == "column_meta" || opt_name.ends_with(".column_meta");
+                let is_proto2type_col_meta =
+                    opt_name == "proto2type.field.column" || opt_name.ends_with(".field.column");
                 let is_proto2type_field =
                     opt_name == "proto2type.field" || opt_name.ends_with(".proto2type.field");
                 let is_validate_block =
                     opt_name == "buf.validate.field" || opt_name.ends_with(".buf.validate.field");
                 let is_validate_required = opt_name == "buf.validate.field.required"
                     || opt_name.ends_with(".buf.validate.field.required");
-                if is_col_meta && matches!(self.peek(), Some(ProtoTok::LBrace)) {
-                    found = Some(self.parse_column_meta_block()?);
+                if is_legacy_col_meta && matches!(self.peek(), Some(ProtoTok::LBrace)) {
+                    found = Some(self.parse_column_meta_block(true)?);
+                } else if is_proto2type_col_meta && matches!(self.peek(), Some(ProtoTok::LBrace)) {
+                    found = Some(self.parse_column_meta_block(false)?);
                 } else if is_proto2type_field && matches!(self.peek(), Some(ProtoTok::LBrace)) {
                     if let Some(col) = self.parse_proto2type_field_block()? {
                         found = Some(col);
@@ -823,14 +956,19 @@ impl ProtoParser {
                     self.next();
                     let opt_name = self.parse_option_name();
                     let _ = self.eat(&ProtoTok::Eq);
-                    let is_tbl_meta = opt_name == "table_meta"
-                        || opt_name.ends_with(".table_meta")
-                        || opt_name == "proto2type.message.table"
+                    let is_legacy_tbl_meta =
+                        opt_name == "table_meta" || opt_name.ends_with(".table_meta");
+                    let is_proto2type_tbl_meta = opt_name == "proto2type.message.table"
                         || opt_name.ends_with(".message.table");
                     let is_proto2type_msg = opt_name == "proto2type.message"
                         || opt_name.ends_with(".proto2type.message");
-                    if is_tbl_meta && matches!(self.peek(), Some(ProtoTok::LBrace)) {
-                        table_meta = Some(self.parse_table_meta_block()?);
+                    if is_legacy_tbl_meta && matches!(self.peek(), Some(ProtoTok::LBrace)) {
+                        table_meta = Some(self.parse_table_meta_block(true)?);
+                        let _ = self.eat(&ProtoTok::Semi);
+                    } else if is_proto2type_tbl_meta
+                        && matches!(self.peek(), Some(ProtoTok::LBrace))
+                    {
+                        table_meta = Some(self.parse_table_meta_block(false)?);
                         let _ = self.eat(&ProtoTok::Semi);
                     } else if is_proto2type_msg && matches!(self.peek(), Some(ProtoTok::LBrace)) {
                         if let Some(tbl) = self.parse_proto2type_message_block()? {
@@ -1058,6 +1196,32 @@ fn resolve_message_ref<'a>(
     }
 }
 
+fn message_has_doris_column_options(
+    msg: &ParsedMessage,
+    messages: &BTreeMap<String, ParsedMessage>,
+    visited: &mut BTreeSet<String>,
+) -> bool {
+    if !visited.insert(msg.fqn.clone()) {
+        return false;
+    }
+    let found = msg.fields.iter().any(|field| {
+        let Some(cm) = &field.column_meta else {
+            return false;
+        };
+        if cm.from_legacy_doris_ext || cm.has_doris_specific_fields() {
+            return true;
+        }
+        if cm.inline_nested {
+            if let Some(nested) = resolve_message_ref(messages, msg, &field.field_type) {
+                return message_has_doris_column_options(nested, messages, visited);
+            }
+        }
+        false
+    });
+    visited.remove(&msg.fqn);
+    found
+}
+
 struct ColumnCollectCtx<'a> {
     messages: &'a BTreeMap<String, ParsedMessage>,
     for_iceberg: bool,
@@ -1080,10 +1244,16 @@ fn collect_resolved_columns(
         if let Some(cm) = &field.column_meta {
             if cm.inline_nested {
                 if let Some(nested) = resolve_message_ref(ctx.messages, msg, &field.field_type) {
-                    let include_nested_unannotated =
-                        !nested.fields.iter().any(|f| f.column_meta.is_some());
+                    let include_nested_unannotated = !nested.fields.iter().any(|f| {
+                        f.column_meta
+                            .as_ref()
+                            .is_some_and(ColumnMetaSpec::is_doris_effective)
+                    });
                     collect_resolved_columns(nested, include_nested_unannotated, ctx);
                 }
+                continue;
+            }
+            if !include_unannotated_scalars && !cm.is_doris_effective() {
                 continue;
             }
         } else if !include_unannotated_scalars {
@@ -1151,19 +1321,21 @@ fn collect_resolved_columns(
 }
 
 fn target_catalogs_for_scope(
-    scope: &str,
-    sync_tier: &str,
+    tmeta: &TableMetaSpec,
     vars: &BTreeMap<String, String>,
     options: &ProtoCatalogSyncOptions,
 ) -> Vec<(Option<String>, Option<String>, StorageKind)> {
-    let scope_norm = scope.trim().to_ascii_uppercase();
-    let tier_norm = sync_tier.trim().to_ascii_uppercase();
-    let internal_only = matches!(
-        tier_norm.as_str(),
-        "LAKEHOUSE_SYNC_TIER_INTERNAL_ONLY" | "INTERNAL_ONLY" | "DORIS_INTERNAL_ONLY"
-    );
+    let scope_norm = normalize_database_scope(&tmeta.database_scope);
+    let tier_norm = normalize_sync_tier(&tmeta.sync_tier);
+    let iceberg_catalog = if !tmeta.iceberg_catalog.trim().is_empty() {
+        tmeta.iceberg_catalog.trim().to_ascii_lowercase()
+    } else {
+        options.iceberg_catalog.to_ascii_lowercase()
+    };
+    let internal_only = matches!(tier_norm.as_str(), "INTERNAL_ONLY" | "DORIS_INTERNAL_ONLY");
+    let iceberg_only = tier_norm == "ICEBERG_ONLY";
     match scope_norm.as_str() {
-        "LAKEHOUSE_DATABASE_SCOPE_TENANT" | "TENANT" => {
+        "TENANT" => {
             let schema = vars
                 .get("TENANT_SLUG")
                 .filter(|s| !s.trim().is_empty())
@@ -1175,21 +1347,20 @@ fn target_catalogs_for_scope(
                         .map(str::to_ascii_lowercase)
                 })
                 .or_else(|| Some("tenant".to_string()));
-            let mut targets = vec![(
-                Some(options.doris_catalog.to_ascii_lowercase()),
-                schema.clone(),
-                StorageKind::DorisInternal,
-            )];
-            if !internal_only {
+            let mut targets = Vec::new();
+            if !iceberg_only {
                 targets.push((
-                    Some(options.iceberg_catalog.to_ascii_lowercase()),
-                    schema,
-                    StorageKind::Iceberg,
+                    Some(options.doris_catalog.to_ascii_lowercase()),
+                    schema.clone(),
+                    StorageKind::DorisInternal,
                 ));
+            }
+            if !internal_only {
+                targets.push((Some(iceberg_catalog), schema, StorageKind::Iceberg));
             }
             targets
         }
-        "LAKEHOUSE_DATABASE_SCOPE_GLOBAL_TERMINOLOGY" | "GLOBAL_TERMINOLOGY" => {
+        "GLOBAL_TERMINOLOGY" => {
             let schema = Some("terminology".to_string());
             if internal_only {
                 vec![(
@@ -1198,34 +1369,57 @@ fn target_catalogs_for_scope(
                     StorageKind::DorisInternal,
                 )]
             } else {
-                vec![(
-                    Some(options.iceberg_catalog.to_ascii_lowercase()),
-                    schema,
-                    StorageKind::Iceberg,
-                )]
+                vec![(Some(iceberg_catalog), schema, StorageKind::Iceberg)]
             }
         }
-        "LAKEHOUSE_DATABASE_SCOPE_GLOBAL_TERMINOLOGY_RAG" | "GLOBAL_TERMINOLOGY_RAG" => vec![(
+        "GLOBAL_TERMINOLOGY_RAG" => vec![(
             Some(options.doris_catalog.to_ascii_lowercase()),
             Some("terminology_rag".to_string()),
             StorageKind::DorisInternal,
         )],
-        "LAKEHOUSE_DATABASE_SCOPE_GLOBAL_TELEMETRY" | "GLOBAL_TELEMETRY" => vec![(
-            Some(options.iceberg_catalog.to_ascii_lowercase()),
+        "GLOBAL_TELEMETRY" => vec![(
+            Some(iceberg_catalog),
             Some("telemetry".to_string()),
             StorageKind::Iceberg,
         )],
+        "GLOBAL_PLATFORM" => {
+            let schema = if !tmeta.database_name.trim().is_empty() {
+                Some(tmeta.database_name.trim().to_ascii_lowercase())
+            } else {
+                options
+                    .default_schema
+                    .as_deref()
+                    .map(str::to_ascii_lowercase)
+                    .or_else(|| Some("default".to_string()))
+            };
+            let mut targets = Vec::new();
+            if !iceberg_only {
+                targets.push((
+                    Some(options.doris_catalog.to_ascii_lowercase()),
+                    schema.clone(),
+                    StorageKind::DorisInternal,
+                ));
+            }
+            if !internal_only {
+                targets.push((Some(iceberg_catalog), schema, StorageKind::Iceberg));
+            }
+            targets
+        }
         _ => {
             let schema = options
                 .default_schema
                 .as_deref()
                 .map(str::to_ascii_lowercase)
                 .or_else(|| Some("default".to_string()));
-            vec![(
-                Some(options.doris_catalog.to_ascii_lowercase()),
-                schema,
-                StorageKind::DorisInternal,
-            )]
+            if iceberg_only {
+                vec![(Some(iceberg_catalog), schema, StorageKind::Iceberg)]
+            } else {
+                vec![(
+                    Some(options.doris_catalog.to_ascii_lowercase()),
+                    schema,
+                    StorageKind::DorisInternal,
+                )]
+            }
         }
     }
 }
@@ -1273,7 +1467,16 @@ pub fn sync_catalog_from_proto_sources(
         if tmeta.table_name.trim().is_empty() {
             continue;
         }
-        let include_unannotated = !msg.fields.iter().any(|f| f.column_meta.is_some());
+        if !tmeta.has_doris_specific_fields()
+            && !message_has_doris_column_options(msg, &messages, &mut BTreeSet::new())
+        {
+            continue;
+        }
+        let include_unannotated = !msg.fields.iter().any(|f| {
+            f.column_meta
+                .as_ref()
+                .is_some_and(ColumnMetaSpec::is_doris_effective)
+        });
 
         let mut tags = BTreeSet::new();
         tags.insert("source:proto".to_string());
@@ -1295,8 +1498,7 @@ pub fn sync_catalog_from_proto_sources(
             .map(|s| s.trim().to_ascii_lowercase())
             .collect();
 
-        let targets =
-            target_catalogs_for_scope(&tmeta.database_scope, &tmeta.sync_tier, vars, options);
+        let targets = target_catalogs_for_scope(tmeta, vars, options);
         for (catalog, schema, storage) in targets {
             let mut table_unique_keys = unique_keys.clone();
             let mut ctx = ColumnCollectCtx {

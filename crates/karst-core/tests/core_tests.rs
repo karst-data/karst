@@ -2872,3 +2872,235 @@ LEFT JOIN internal.terminology.snomed_rollup t ON p.code = t.code;
         "expected 0 diagnostics, got {ok_diags:?}"
     );
 }
+
+#[test]
+fn proto2type_postgres_only_tables_excluded_and_global_platform_iceberg_only_supported() {
+    use std::collections::BTreeSet;
+
+    use karst_core::{sync_catalog_from_proto_sources, ProtoCatalogSyncOptions};
+    use karst_semantics::StorageKind;
+
+    // 1. Pure PostgreSQL proto2type tables (both `(proto2type.message) = { table: ... }` and
+    //    `(proto2type.message).table = ...`) with Postgres-only column metadata must be skipped.
+    let pg_only_proto = r#"
+syntax = "proto3";
+package azra.schemas.tenant.communicationautomationservice.v1;
+
+message SiteRow {
+  option (proto2type.message) = {
+    table: {
+      table_name: "communicationautomationservice__site"
+      writer_service: "communication-automation-service"
+      primary_key_fields: ["id"]
+      indexes: [
+        {
+          name: "site_name_idx"
+          columns: ["name"]
+          unique: true
+        }
+      ]
+    }
+  };
+  string id = 1 [(proto2type.field).column = {
+    postgres_type: "UUID"
+    primary_key: true
+  }];
+  string external_ref = 2 [(proto2type.field).column = {
+    sql_type: "VARCHAR(128)"
+    nullable: OPTIONAL_BOOL_TRUE
+  }];
+}
+
+message AutomationStepRow {
+  option (proto2type.message).table = {
+    table_name: "communicationautomationservice__automation_step"
+    primary_key_fields: ["id"]
+  };
+  int64 id = 1 [(proto2type.field).column = {identity: true}];
+  string description = 2 [(proto2type.field).column = {default_value: ""}];
+}
+"#;
+    let empty_vars = BTreeMap::new();
+    let pg_snap = sync_catalog_from_proto_sources(
+        &[pg_only_proto],
+        &empty_vars,
+        &ProtoCatalogSyncOptions::default(),
+    )
+    .expect("postgres-only proto parses cleanly");
+    assert!(
+        pg_snap.tables.is_empty(),
+        "postgres-only proto2type tables must not appear in Doris/Iceberg snapshot, got: {:?}",
+        pg_snap.tables.keys().collect::<Vec<_>>()
+    );
+
+    // 2. GLOBAL_PLATFORM + database_name + sync tiers (INTERNAL_ONLY, WHOLE_TABLE, ICEBERG_ONLY)
+    //    plus custom iceberg_catalog routing.
+    let global_platform_proto = r#"
+syntax = "proto3";
+package candela.v1;
+
+message LlmSpanRow {
+  option (proto2type.message).table = {
+    table_name: "llm_spans"
+    database_scope: "GLOBAL_PLATFORM"
+    database_name: "candela"
+    sync_tier: "INTERNAL_ONLY"
+    unique_key_columns: ["span_id"]
+  };
+  string span_id = 1 [(proto2type.field).column = {
+    doris_type: "VARCHAR(64)"
+    is_unique_key: true
+  }];
+}
+
+message ModelAuditRow {
+  option (proto2type.message).table = {
+    table_name: "model_audits"
+    database_scope: "GLOBAL_PLATFORM"
+    database_name: "candela"
+    sync_tier: "WHOLE_TABLE"
+    unique_key_columns: ["audit_id"]
+  };
+  string audit_id = 1 [(proto2type.field).column = {
+    doris_type: "VARCHAR(64)"
+    iceberg_type: "STRING"
+  }];
+}
+
+message RawArchiveRow {
+  option (proto2type.message).table = {
+    table_name: "raw_archives"
+    database_scope: "GLOBAL_PLATFORM"
+    database_name: "candela"
+    sync_tier: "ICEBERG_ONLY"
+    iceberg_catalog: "custom_lake"
+  };
+  string archive_id = 1 [(proto2type.field).column = {
+    iceberg_type: "STRING"
+  }];
+}
+"#;
+    let gp_snap = sync_catalog_from_proto_sources(
+        &[global_platform_proto],
+        &empty_vars,
+        &ProtoCatalogSyncOptions::default(),
+    )
+    .expect("global platform proto syncs");
+
+    assert_eq!(
+        gp_snap
+            .tables
+            .get(&CanonicalTableRef {
+                metalake: None,
+                catalog: Some("internal".to_string()),
+                schema: Some("candela".to_string()),
+                table: "llm_spans".to_string(),
+            })
+            .expect("internal.candela.llm_spans present")
+            .storage,
+        StorageKind::DorisInternal
+    );
+    assert!(!gp_snap.tables.contains_key(&CanonicalTableRef {
+        metalake: None,
+        catalog: Some("azra_lake".to_string()),
+        schema: Some("candela".to_string()),
+        table: "llm_spans".to_string(),
+    }));
+
+    assert!(gp_snap.tables.contains_key(&CanonicalTableRef {
+        metalake: None,
+        catalog: Some("internal".to_string()),
+        schema: Some("candela".to_string()),
+        table: "model_audits".to_string(),
+    }));
+    assert_eq!(
+        gp_snap
+            .tables
+            .get(&CanonicalTableRef {
+                metalake: None,
+                catalog: Some("azra_lake".to_string()),
+                schema: Some("candela".to_string()),
+                table: "model_audits".to_string(),
+            })
+            .expect("azra_lake.candela.model_audits present")
+            .storage,
+        StorageKind::Iceberg
+    );
+
+    assert!(!gp_snap.tables.contains_key(&CanonicalTableRef {
+        metalake: None,
+        catalog: Some("internal".to_string()),
+        schema: Some("candela".to_string()),
+        table: "raw_archives".to_string(),
+    }));
+    assert_eq!(
+        gp_snap
+            .tables
+            .get(&CanonicalTableRef {
+                metalake: None,
+                catalog: Some("custom_lake".to_string()),
+                schema: Some("candela".to_string()),
+                table: "raw_archives".to_string(),
+            })
+            .expect("custom_lake.candela.raw_archives present")
+            .storage,
+        StorageKind::Iceberg
+    );
+
+    // 3. proto2type.message without database_scope that DOES have Doris column metadata is included.
+    // 4. Dual-annotated Doris table with a Postgres-only field option does not suppress unannotated scalars.
+    let scopeless_and_dual_proto = r#"
+syntax = "proto3";
+package mixed.v1;
+
+message ScopelessDorisRow {
+  option (proto2type.message).table = {
+    table_name: "scopeless_doris_metrics"
+  };
+  string metric_id = 1 [(proto2type.field).column = {
+    doris_type: "VARCHAR(64)"
+  }];
+}
+
+message DualTableRow {
+  option (proto2type.message).table = {
+    table_name: "dual_entities"
+    database_scope: "TENANT"
+    sync_tier: "INTERNAL_ONLY"
+  };
+  string id = 1 [(proto2type.field).column = {
+    postgres_type: "UUID"
+  }];
+  string label = 2;
+}
+"#;
+    let mut vars = BTreeMap::new();
+    vars.insert("TENANT_SLUG".to_string(), "acme".to_string());
+    let mixed_snap = sync_catalog_from_proto_sources(
+        &[scopeless_and_dual_proto],
+        &vars,
+        &ProtoCatalogSyncOptions::default(),
+    )
+    .expect("mixed proto syncs");
+
+    assert!(mixed_snap.tables.contains_key(&CanonicalTableRef {
+        metalake: None,
+        catalog: Some("internal".to_string()),
+        schema: Some("default".to_string()),
+        table: "scopeless_doris_metrics".to_string(),
+    }));
+    let dual_tbl = mixed_snap
+        .tables
+        .get(&CanonicalTableRef {
+            metalake: None,
+            catalog: Some("internal".to_string()),
+            schema: Some("tenant_acme".to_string()),
+            table: "dual_entities".to_string(),
+        })
+        .expect("dual_entities present");
+    let col_names: BTreeSet<&str> = dual_tbl.columns.iter().map(|c| c.name.as_str()).collect();
+    assert!(
+        col_names.contains("id") && col_names.contains("label"),
+        "Postgres-only option on id must not suppress unannotated scalar label: {col_names:?}"
+    );
+}
