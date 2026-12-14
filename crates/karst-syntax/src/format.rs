@@ -981,7 +981,7 @@ fn format_expr(expr: &Expr, normalize: bool, out: &mut String) {
         Expr::Null => out.push_str("NULL"),
         Expr::Interval { value, unit } => {
             out.push_str("INTERVAL ");
-            format_expr(value, normalize, out);
+            format_expr_child(value, 30, normalize, out);
             let _ = write!(out, " {unit}");
         }
         Expr::MacroVar(id) => {
@@ -1007,10 +1007,28 @@ fn format_expr(expr: &Expr, normalize: bool, out: &mut String) {
                 UnaryOperator::Not => "NOT ",
             };
             out.push_str(sym);
-            format_expr(expr, normalize, out);
+            match op {
+                UnaryOperator::Not => format_expr_child(expr, 10, normalize, out),
+                UnaryOperator::Plus | UnaryOperator::Minus => {
+                    if matches!(
+                        expr.as_ref(),
+                        Expr::UnaryOp {
+                            op: UnaryOperator::Plus | UnaryOperator::Minus,
+                            ..
+                        }
+                    ) {
+                        out.push('(');
+                        format_expr(expr, normalize, out);
+                        out.push(')');
+                    } else {
+                        format_expr_child(expr, 30, normalize, out);
+                    }
+                }
+            }
         }
         Expr::BinaryOp { left, op, right } => {
-            format_expr(left, normalize, out);
+            let (l_bp, r_bp) = binary_op_bp(*op);
+            format_expr_child(left, l_bp, normalize, out);
             let sym = match op {
                 BinaryOperator::Plus => " + ",
                 BinaryOperator::Minus => " - ",
@@ -1041,10 +1059,10 @@ fn format_expr(expr: &Expr, normalize: bool, out: &mut String) {
                 BinaryOperator::MatchRegexp => " MATCH_REGEXP ",
             };
             out.push_str(sym);
-            format_expr(right, normalize, out);
+            format_expr_child(right, r_bp, normalize, out);
         }
         Expr::IsNull { expr, negated } => {
-            format_expr(expr, normalize, out);
+            format_expr_child(expr, 16, normalize, out);
             out.push_str(if *negated { " IS NOT NULL" } else { " IS NULL" });
         }
         Expr::InList {
@@ -1052,7 +1070,7 @@ fn format_expr(expr: &Expr, normalize: bool, out: &mut String) {
             list,
             negated,
         } => {
-            format_expr(expr, normalize, out);
+            format_expr_child(expr, 16, normalize, out);
             out.push_str(if *negated { " NOT IN (" } else { " IN (" });
             for (i, e) in list.iter().enumerate() {
                 if i > 0 {
@@ -1067,7 +1085,7 @@ fn format_expr(expr: &Expr, normalize: bool, out: &mut String) {
             subquery,
             negated,
         } => {
-            format_expr(expr, normalize, out);
+            format_expr_child(expr, 16, normalize, out);
             out.push_str(if *negated { " NOT IN (" } else { " IN (" });
             format_query(subquery, normalize, 0, out);
             out.push(')');
@@ -1078,15 +1096,15 @@ fn format_expr(expr: &Expr, normalize: bool, out: &mut String) {
             high,
             negated,
         } => {
-            format_expr(expr, normalize, out);
+            format_expr_child(expr, 16, normalize, out);
             out.push_str(if *negated {
                 " NOT BETWEEN "
             } else {
                 " BETWEEN "
             });
-            format_expr(low, normalize, out);
+            format_expr_child(low, 16, normalize, out);
             out.push_str(" AND ");
-            format_expr(high, normalize, out);
+            format_expr_child(high, 16, normalize, out);
         }
         Expr::Case {
             operand,
@@ -1160,7 +1178,7 @@ fn format_expr(expr: &Expr, normalize: bool, out: &mut String) {
             format_expr(body, normalize, out);
         }
         Expr::Subscript { expr, index } => {
-            format_expr(expr, normalize, out);
+            format_expr_child(expr, 35, normalize, out);
             out.push('[');
             format_expr(index, normalize, out);
             out.push(']');
@@ -1231,6 +1249,91 @@ fn format_expr(expr: &Expr, normalize: bool, out: &mut String) {
             out.push(')');
         }
         Expr::Error(_) => out.push_str("/* <expr-error> */"),
+    }
+}
+
+fn binary_op_bp(op: BinaryOperator) -> (u8, u8) {
+    match op {
+        BinaryOperator::Or => (5, 6),
+        BinaryOperator::And => (7, 8),
+        BinaryOperator::Eq
+        | BinaryOperator::NullSafeEq
+        | BinaryOperator::Neq
+        | BinaryOperator::Lt
+        | BinaryOperator::Lte
+        | BinaryOperator::Gt
+        | BinaryOperator::Gte
+        | BinaryOperator::Like
+        | BinaryOperator::NotLike
+        | BinaryOperator::Ilike
+        | BinaryOperator::NotIlike
+        | BinaryOperator::Regexp
+        | BinaryOperator::NotRegexp
+        | BinaryOperator::MatchAny
+        | BinaryOperator::MatchAll
+        | BinaryOperator::MatchPhrase
+        | BinaryOperator::MatchPhrasePrefix
+        | BinaryOperator::MatchRegexp => (16, 16),
+        BinaryOperator::Concat => (18, 19),
+        BinaryOperator::Plus | BinaryOperator::Minus => (20, 21),
+        BinaryOperator::Multiply
+        | BinaryOperator::Divide
+        | BinaryOperator::IntDivide
+        | BinaryOperator::Modulo => (25, 26),
+    }
+}
+
+fn expr_prec(expr: &Expr) -> u8 {
+    match expr {
+        Expr::Lambda { .. } => 3,
+        Expr::BinaryOp { op, .. } => match op {
+            BinaryOperator::Or => 5,
+            BinaryOperator::And => 7,
+            BinaryOperator::Eq
+            | BinaryOperator::NullSafeEq
+            | BinaryOperator::Neq
+            | BinaryOperator::Lt
+            | BinaryOperator::Lte
+            | BinaryOperator::Gt
+            | BinaryOperator::Gte
+            | BinaryOperator::Like
+            | BinaryOperator::NotLike
+            | BinaryOperator::Ilike
+            | BinaryOperator::NotIlike
+            | BinaryOperator::Regexp
+            | BinaryOperator::NotRegexp
+            | BinaryOperator::MatchAny
+            | BinaryOperator::MatchAll
+            | BinaryOperator::MatchPhrase
+            | BinaryOperator::MatchPhrasePrefix
+            | BinaryOperator::MatchRegexp => 15,
+            BinaryOperator::Concat => 18,
+            BinaryOperator::Plus | BinaryOperator::Minus => 20,
+            BinaryOperator::Multiply
+            | BinaryOperator::Divide
+            | BinaryOperator::IntDivide
+            | BinaryOperator::Modulo => 25,
+        },
+        Expr::UnaryOp { op, .. } => match op {
+            UnaryOperator::Not => 10,
+            UnaryOperator::Plus | UnaryOperator::Minus => 30,
+        },
+        Expr::IsNull { .. }
+        | Expr::InList { .. }
+        | Expr::InSubquery { .. }
+        | Expr::Between { .. } => 15,
+        Expr::Subscript { .. } => 35,
+        _ => 100,
+    }
+}
+
+fn format_expr_child(expr: &Expr, min_bp: u8, normalize: bool, out: &mut String) {
+    if expr_prec(expr) < min_bp {
+        out.push('(');
+        format_expr(expr, normalize, out);
+        out.push(')');
+    } else {
+        format_expr(expr, normalize, out);
     }
 }
 
