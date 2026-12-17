@@ -1264,7 +1264,7 @@ table "model_versions" {
         DataType::Array(Box::new(DataType::String))
     );
     assert_eq!(ent.columns[2].name, "external_id");
-    assert_eq!(ent.columns[2].data_type, DataType::String);
+    assert_eq!(ent.columns[2].data_type, DataType::Uuid);
     assert!(ent.columns[2].nullable);
 
     let mv_key = CanonicalTableRef {
@@ -3206,4 +3206,43 @@ JOIN internal.tenant_demo.stg_part2_patients p ON e.patient_id = p.patient_id;
     assert_eq!(vw_ext, vec!["internal.tenant_demo.encounters"]);
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn doris_4_2_uuid_v4_and_uuid_v7_trigger_nondeterministic_mtmv_lint() {
+    use karst_core::{lint_file_doris_policy, DorisPolicyConfig};
+    use karst_syntax::parse_file;
+
+    let policy = DorisPolicyConfig {
+        enabled: true,
+        ..DorisPolicyConfig::default()
+    };
+    let sql = r#"
+CREATE MATERIALIZED VIEW IF NOT EXISTS internal.tenant_${TENANT_SLUG}.mv_uuid_bad
+BUILD DEFERRED
+REFRESH AUTO ON MANUAL
+DISTRIBUTED BY HASH(id) BUCKETS 4
+AS
+SELECT
+  p.id,
+  UUID_V4() AS row_v4,
+  UUID_V7() AS row_v7
+FROM internal.tenant_${TENANT_SLUG}.patients p;
+"#;
+    let parsed = parse_file(sql);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let diags = lint_file_doris_policy(&parsed.value, "mv_uuid_bad.sql", None, None, &policy);
+    let msgs: Vec<&str> = diags
+        .iter()
+        .filter(|d| d.rule == "K_NO_NONDETERMINISTIC_MTMV")
+        .map(|d| d.message.as_str())
+        .collect();
+    assert!(
+        msgs.iter().any(|m| m.contains("UUID_V4")),
+        "expected UUID_V4 violation, got {diags:?}"
+    );
+    assert!(
+        msgs.iter().any(|m| m.contains("UUID_V7")),
+        "expected UUID_V7 violation, got {diags:?}"
+    );
 }

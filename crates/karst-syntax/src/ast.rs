@@ -426,6 +426,8 @@ pub enum JoinKind {
     LeftAnti,
     RightSemi,
     RightAnti,
+    AsofInner,
+    AsofLeft,
 }
 
 #[derive(Debug, Clone, PartialEq)]

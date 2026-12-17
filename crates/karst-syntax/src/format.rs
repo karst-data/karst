@@ -830,6 +830,8 @@ fn format_table_with_joins(twj: &TableWithJoins, normalize: bool, indent: usize,
             JoinKind::LeftAnti => "LEFT ANTI JOIN",
             JoinKind::RightSemi => "RIGHT SEMI JOIN",
             JoinKind::RightAnti => "RIGHT ANTI JOIN",
+            JoinKind::AsofInner => "ASOF INNER JOIN",
+            JoinKind::AsofLeft => "ASOF LEFT JOIN",
         };
         out.push_str(kw);
         if !j.hints.is_empty() {

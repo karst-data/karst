@@ -21,7 +21,7 @@ services:
       retries: 15
 
   doris-fe:
-    image: apache/doris:fe-${KARST_DORIS_VERSION:-4.0.0}
+    image: apache/doris:fe-${KARST_DORIS_VERSION:-4.2.0}
     environment:
       FE_SERVERS: fe1:172.28.0.10:9010
       FE_ID: "1"
@@ -33,13 +33,13 @@ services:
       karst_it_net:
         ipv4_address: 172.28.0.10
     healthcheck:
-      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8030/api/bootstrap | grep -q success"]
+      test: ["CMD-SHELL", "curl -fsS -u \"${KARST_DORIS_USER:-root}:${KARST_DORIS_PASSWORD:-}\" http://127.0.0.1:8030/api/bootstrap | grep -q success"]
       interval: 10s
       timeout: 5s
       retries: 30
 
   doris-be:
-    image: apache/doris:be-${KARST_DORIS_VERSION:-4.0.0}
+    image: apache/doris:be-${KARST_DORIS_VERSION:-4.2.0}
     depends_on:
       doris-fe:
         condition: service_healthy

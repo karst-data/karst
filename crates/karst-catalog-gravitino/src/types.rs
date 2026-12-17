@@ -103,7 +103,7 @@ fn parse_primitive_string(raw: &str) -> Result<DataType, String> {
         });
     }
     if lower_no_unsigned == "uuid" {
-        return Ok(DataType::String);
+        return Ok(DataType::Uuid);
     }
     if lower_no_unsigned.starts_with("fixed(") && lower_no_unsigned.ends_with(')') {
         return Ok(DataType::Binary);

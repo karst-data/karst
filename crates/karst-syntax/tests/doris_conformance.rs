@@ -279,3 +279,91 @@ SELECT 1;
         "expected parse error for REFRESH AUTO ON SCHEDULE EVERY 5 BOGUS"
     );
 }
+
+#[test]
+fn parses_doris_4_2_uuid_timestamp_ns_asof_join_warmup_and_python_udf() {
+    use karst_syntax::ast::JoinKind;
+
+    let sql = r#"
+CREATE TABLE internal.analytics.events (
+  event_id UUID NOT NULL DEFAULT UUID_V7(),
+  corr_id UUID NULL DEFAULT UUID_V4(),
+  recorded_ns TIMESTAMP_NS NOT NULL,
+  updated_at DATETIME(6) NULL DEFAULT CURRENT_TIMESTAMP(6),
+  message STRING NULL,
+  INDEX idx_msg (message) USING INVERTED PROPERTIES("parser" = "unicode")
+)
+DUPLICATE KEY(event_id, recorded_ns)
+DISTRIBUTED BY HASH(event_id) BUCKETS 8
+PROPERTIES ("inverted_index_storage_format" = "V3");
+
+SELECT a.event_id, q.quote_px
+FROM internal.analytics.events a
+ASOF LEFT JOIN internal.analytics.quotes q
+  ON a.corr_id = q.corr_id AND a.recorded_ns >= q.ts_ns;
+
+SELECT t.event_id, asof.quote_px
+FROM internal.analytics.events t
+INNER ASOF JOIN internal.analytics.quotes AS asof
+  ON t.corr_id = asof.corr_id AND t.recorded_ns >= asof.ts_ns;
+
+WARM UP COMPUTE GROUP cg_bi ON TABLES (internal.analytics.events, internal.analytics.mv_summary);
+CANCEL WARM UP JOB WHERE JobId = 12345;
+
+CREATE FUNCTION py_score(INT) RETURNS DOUBLE
+PROPERTIES ("type" = "PYTHON_UDF", "file" = "s3://bucket/udf.zip", "symbol" = "score.eval");
+"#;
+
+    let parsed = parse_file(sql);
+    assert!(
+        parsed.diagnostics.is_empty(),
+        "unexpected parse diagnostics: {:?}",
+        parsed.diagnostics
+    );
+    assert_eq!(parsed.value.len(), 6);
+
+    let FileItem::Statement(Statement::CreateTable(ct)) = &parsed.value[0] else {
+        panic!("expected CREATE TABLE");
+    };
+    assert_eq!(ct.columns[0].data_type, "UUID");
+    assert_eq!(ct.columns[0].default_expr.as_deref(), Some("UUID_V7()"));
+    assert_eq!(ct.columns[1].data_type, "UUID");
+    assert_eq!(ct.columns[1].default_expr.as_deref(), Some("UUID_V4()"));
+    assert_eq!(ct.columns[2].data_type, "TIMESTAMP_NS");
+    assert_eq!(
+        ct.columns[3].default_expr.as_deref(),
+        Some("CURRENT_TIMESTAMP(6)")
+    );
+
+    let FileItem::Statement(Statement::Query(q1)) = &parsed.value[1] else {
+        panic!("expected ASOF LEFT JOIN query");
+    };
+    let SetExpr::Select(sel1) = &q1.body else {
+        panic!("expected SELECT");
+    };
+    assert_eq!(sel1.from[0].joins[0].kind, JoinKind::AsofLeft);
+    let formatted = format_sql(sql).value;
+    assert!(formatted.contains("ASOF LEFT JOIN"), "{formatted}");
+    assert!(formatted.contains("ASOF INNER JOIN"), "{formatted}");
+    assert!(
+        matches!(
+            &parsed.value[3],
+            FileItem::Statement(Statement::AdminDdl { .. })
+        ),
+        "WARM UP must parse as AdminDdl"
+    );
+    assert!(
+        matches!(
+            &parsed.value[4],
+            FileItem::Statement(Statement::AdminDdl { .. })
+        ),
+        "CANCEL WARM UP must parse as AdminDdl"
+    );
+    assert!(
+        matches!(
+            &parsed.value[5],
+            FileItem::Statement(Statement::AdminDdl { .. })
+        ),
+        "CREATE FUNCTION PYTHON_UDF must parse as AdminDdl"
+    );
+}
