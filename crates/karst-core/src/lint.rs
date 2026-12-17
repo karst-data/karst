@@ -45,6 +45,8 @@ const NONDETERMINISTIC_MTMV_FUNCTIONS: &[&str] = &[
     "RAND",
     "RANDOM",
     "UUID",
+    "UUID_V4",
+    "UUID_V7",
     "UUID_NUMERIC",
     "CONNECTION_ID",
     "CURRENT_USER",

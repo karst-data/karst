@@ -757,3 +757,118 @@ fn lowercase_preserving_template_vars_and_safe_type_widenings() {
     ));
     assert!(!is_safe_type_widening(&DataType::BigInt, &DataType::Int));
 }
+
+#[test]
+fn doris_4_2_uuid_timestamp_ns_and_hidden_lakehouse_metadata_columns() {
+    use karst_semantics::is_safe_type_widening;
+
+    assert_eq!(parse_data_type("UUID"), Some(DataType::Uuid));
+    assert_eq!(DataType::Uuid.display_sql(), "UUID");
+    assert_eq!(
+        parse_data_type("TIMESTAMP_NS"),
+        Some(DataType::Timestamp {
+            precision: 9,
+            tz: TimestampTz::Ntz,
+        })
+    );
+    assert_eq!(
+        DataType::Timestamp {
+            precision: 9,
+            tz: TimestampTz::Ntz,
+        }
+        .display_sql(),
+        "TIMESTAMP_NS"
+    );
+    assert_eq!(
+        parse_data_type("TIMESTAMPTZ_NS"),
+        Some(DataType::Timestamp {
+            precision: 9,
+            tz: TimestampTz::Utc,
+        })
+    );
+
+    assert!(validate_type_for_storage(&DataType::Uuid, StorageTarget::DorisInternal).is_empty());
+    assert!(validate_type_for_storage(
+        &DataType::Uuid,
+        StorageTarget::Iceberg { format_version: 2 }
+    )
+    .is_empty());
+
+    let ts_ns = DataType::Timestamp {
+        precision: 9,
+        tz: TimestampTz::Ntz,
+    };
+    let ts_us = DataType::Timestamp {
+        precision: 6,
+        tz: TimestampTz::Ntz,
+    };
+    assert!(validate_type_for_storage(&ts_ns, StorageTarget::DorisInternal).is_empty());
+    assert!(
+        validate_type_for_storage(&ts_ns, StorageTarget::Iceberg { format_version: 3 }).is_empty()
+    );
+    assert!(
+        !validate_type_for_storage(&ts_ns, StorageTarget::Iceberg { format_version: 2 }).is_empty()
+    );
+
+    assert!(is_safe_type_widening(&ts_us, &ts_ns));
+    assert!(!is_safe_type_widening(&ts_ns, &ts_us));
+    assert!(is_safe_type_widening(&DataType::Uuid, &DataType::String));
+    assert!(is_safe_type_widening(
+        &DataType::Uuid,
+        &DataType::VarChar(36)
+    ));
+    assert!(!is_safe_type_widening(
+        &DataType::Uuid,
+        &DataType::VarChar(32)
+    ));
+    assert!(!is_safe_type_widening(&DataType::String, &DataType::Uuid));
+
+    let mut catalog = InMemoryCatalog::default();
+    let tbl = CanonicalTableRef {
+        metalake: None,
+        catalog: Some("azra_lake".into()),
+        schema: Some("silver".into()),
+        table: "events".into(),
+    };
+    catalog.insert(TableMeta {
+        table: tbl,
+        storage: StorageKind::Iceberg,
+        columns: vec![ColumnMeta {
+            name: "id".into(),
+            data_type: DataType::Uuid,
+            nullable: false,
+            comment: None,
+            field_id: None,
+        }],
+        partition_keys: vec![],
+        tags: BTreeSet::new(),
+        properties: BTreeMap::new(),
+        upstream_version: None,
+    });
+
+    let ctx = BindContext {
+        default_metalake: None,
+        default_catalog: Some("azra_lake".into()),
+        default_schema: Some("silver".into()),
+    };
+    let q_meta = parse_query(
+        "SELECT id, UUID_V4() AS v4, UUID_V7() AS v7, __iceberg_file_path, __paimon_file_path, t.__paimon_row_index FROM events t",
+    )
+    .value
+    .expect("query parses");
+    let bound_meta = bind_query(&q_meta, &catalog, &ctx);
+    assert!(bound_meta.warnings.is_empty(), "{:?}", bound_meta.warnings);
+    assert_eq!(bound_meta.columns[0].data_type, Some(DataType::Uuid));
+    assert_eq!(bound_meta.columns[1].data_type, Some(DataType::Uuid));
+    assert_eq!(bound_meta.columns[2].data_type, Some(DataType::Uuid));
+    assert_eq!(bound_meta.columns[3].data_type, Some(DataType::String));
+    assert_eq!(bound_meta.columns[4].data_type, Some(DataType::String));
+    assert_eq!(bound_meta.columns[5].data_type, Some(DataType::BigInt));
+
+    let q_star = parse_query("SELECT * FROM events")
+        .value
+        .expect("star query");
+    let bound_star = bind_query(&q_star, &catalog, &ctx);
+    assert_eq!(bound_star.columns.len(), 1);
+    assert_eq!(bound_star.columns[0].name, "id");
+}

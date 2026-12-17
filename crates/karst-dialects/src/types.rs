@@ -313,7 +313,7 @@ pub fn map_type_to_doris(raw: &str, source: SourceDialect) -> Option<String> {
             | "TIMESTAMP WITH TIME ZONE"
             | "TIMESTAMP WITHOUT TIME ZONE" => Some("DATETIME(6)"),
             "JSONB" => Some("JSON"),
-            "UUID" => Some("VARCHAR(36)"),
+            "UUID" => Some("UUID"),
             _ => None,
         },
         SourceDialect::Spark | SourceDialect::Hive => match upper.as_str() {
@@ -331,6 +331,7 @@ pub fn map_type_to_doris(raw: &str, source: SourceDialect) -> Option<String> {
             "VARCHAR" => Some("STRING"),
             "VARBINARY" => Some("VARBINARY"),
             "TIMESTAMP" | "TIMESTAMP WITH TIME ZONE" => Some("DATETIME(6)"),
+            "UUID" => Some("UUID"),
             _ => None,
         },
         SourceDialect::Snowflake => match upper.as_str() {
@@ -364,7 +365,7 @@ pub fn map_type_to_doris(raw: &str, source: SourceDialect) -> Option<String> {
             "FLOAT64" => Some("DOUBLE"),
             "STRING" | "FIXEDSTRING" => Some("STRING"),
             "DATETIME" => Some("DATETIME(6)"),
-            "UUID" => Some("VARCHAR(36)"),
+            "UUID" => Some("UUID"),
             _ => None,
         },
         SourceDialect::DuckDb => match upper.as_str() {
@@ -376,7 +377,8 @@ pub fn map_type_to_doris(raw: &str, source: SourceDialect) -> Option<String> {
             "FLOAT4" | "REAL" => Some("FLOAT"),
             "FLOAT8" | "DOUBLE PRECISION" => Some("DOUBLE"),
             "BOOL" => Some("BOOLEAN"),
-            "VARCHAR" | "TEXT" | "BPCHAR" | "UUID" => Some("STRING"),
+            "VARCHAR" | "TEXT" | "BPCHAR" => Some("STRING"),
+            "UUID" => Some("UUID"),
             "BLOB" | "BYTEA" => Some("VARBINARY"),
             "TIMESTAMPTZ"
             | "TIMESTAMP"

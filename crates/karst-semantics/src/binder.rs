@@ -783,11 +783,36 @@ fn resolve_column_in_scopes(
         }
     }
 
+    if let Some(meta_ty) = hidden_lakehouse_metadata_type(&target_col) {
+        let has_matching_scope = match &target_qual {
+            Some(q) => scopes
+                .iter()
+                .any(|s| s.qualifier.as_deref() == Some(q.as_str())),
+            None => !scopes.is_empty(),
+        };
+        if has_matching_scope {
+            return ExprInfo {
+                data_type: Some(meta_ty),
+                nullable: false,
+                origins: Vec::new(),
+                transform: TransformKind::Direct,
+            };
+        }
+    }
+
     ExprInfo {
         data_type: None,
         nullable: true,
         origins: Vec::new(),
         transform: TransformKind::Direct,
+    }
+}
+
+fn hidden_lakehouse_metadata_type(col_name: &str) -> Option<DataType> {
+    match col_name {
+        "__iceberg_file_path" | "__paimon_file_path" => Some(DataType::String),
+        "__paimon_row_index" => Some(DataType::BigInt),
+        _ => None,
     }
 }
 
@@ -895,6 +920,7 @@ fn infer_function_sig(
         "ROW_NUMBER" | "RANK" | "DENSE_RANK" => {
             (Some(DataType::BigInt), TransformKind::Window, false)
         }
+        "UUID_V4" | "UUID_V7" => (Some(DataType::Uuid), TransformKind::Expression, false),
         "DATE_TRUNC" => (
             Some(DataType::Timestamp {
                 precision: 6,

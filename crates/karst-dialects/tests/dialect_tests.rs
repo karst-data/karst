@@ -73,7 +73,7 @@ FROM pg_orders;
 "#;
 
     let res = transpile_sql(pg_sql, SourceDialect::Postgres).expect("postgres transpile succeeds");
-    assert!(res.sql.contains("order_id VARCHAR(36)"));
+    assert!(res.sql.contains("order_id UUID"));
     assert!(res.sql.contains("user_notes STRING"));
     assert!(res.sql.contains("raw_blob VARBINARY"));
     assert!(res.sql.contains("extra JSON"));

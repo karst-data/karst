@@ -857,7 +857,20 @@ impl Parser<'_> {
                 self.peek_kind(),
                 TokenKind::Ident(s) if matches!(
                     s.to_ascii_uppercase().as_str(),
-                    "GRANT" | "REVOKE" | "SET" | "USE" | "SWITCH" | "SHOW" | "KILL" | "TRUNCATE" | "ADMIN" | "UPDATE" | "DELETE" | "MERGE"
+                    "GRANT"
+                        | "REVOKE"
+                        | "SET"
+                        | "USE"
+                        | "SWITCH"
+                        | "SHOW"
+                        | "KILL"
+                        | "TRUNCATE"
+                        | "ADMIN"
+                        | "UPDATE"
+                        | "DELETE"
+                        | "MERGE"
+                        | "WARM"
+                        | "CANCEL"
                 )
             )
         {
@@ -1390,8 +1403,17 @@ impl Parser<'_> {
                 continue;
             }
             if depth == 0 && self.eat_keyword(Keyword::Default) {
-                default_expr = Some(self.token_raw_text());
-                self.advance();
+                let mut parts = Vec::new();
+                if matches!(self.peek_kind(), TokenKind::LParen) {
+                    parts.extend(self.consume_balanced_parens());
+                } else {
+                    parts.push(self.token_raw_text());
+                    self.advance();
+                    if matches!(self.peek_kind(), TokenKind::LParen) {
+                        parts.extend(self.consume_balanced_parens());
+                    }
+                }
+                default_expr = Some(format_type_tokens(&parts));
                 continue;
             }
             if depth == 0 && self.is_doris_agg_keyword() {
@@ -1759,7 +1781,8 @@ impl Parser<'_> {
                 | Keyword::Left
                 | Keyword::Right
                 | Keyword::Full
-                | Keyword::Cross,
+                | Keyword::Cross
+                | Keyword::Asof,
             ) => Some(JoinKind::Inner),
             _ => None,
         }
@@ -1769,12 +1792,29 @@ impl Parser<'_> {
         let kind = if self.eat_keyword(Keyword::Cross) {
             self.expect_keyword(Keyword::Join)?;
             JoinKind::Cross
+        } else if self.eat_keyword(Keyword::Asof) {
+            if self.eat_keyword(Keyword::Left) {
+                let _ = self.eat_keyword(Keyword::Outer);
+                self.expect_keyword(Keyword::Join)?;
+                JoinKind::AsofLeft
+            } else {
+                let _ = self.eat_keyword(Keyword::Inner);
+                self.expect_keyword(Keyword::Join)?;
+                JoinKind::AsofInner
+            }
         } else if self.eat_keyword(Keyword::Inner) {
+            let k = if self.eat_keyword(Keyword::Asof) {
+                JoinKind::AsofInner
+            } else {
+                JoinKind::Inner
+            };
             self.expect_keyword(Keyword::Join)?;
-            JoinKind::Inner
+            k
         } else if self.eat_keyword(Keyword::Left) {
             let _ = self.eat_keyword(Keyword::Outer);
-            let k = if self.eat_keyword(Keyword::Semi) {
+            let k = if self.eat_keyword(Keyword::Asof) {
+                JoinKind::AsofLeft
+            } else if self.eat_keyword(Keyword::Semi) {
                 JoinKind::LeftSemi
             } else if self.eat_keyword(Keyword::Anti) {
                 JoinKind::LeftAnti
@@ -2653,6 +2693,36 @@ impl Parser<'_> {
             }
         }
         format_type_tokens(&parts)
+    }
+
+    fn consume_balanced_parens(&mut self) -> Vec<String> {
+        let mut parts = Vec::new();
+        let mut depth = 0usize;
+        while !self.at_eof() {
+            match self.peek_kind() {
+                TokenKind::LParen => {
+                    depth += 1;
+                    parts.push("(".to_string());
+                    self.advance();
+                }
+                TokenKind::RParen => {
+                    parts.push(")".to_string());
+                    self.advance();
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                _ => {
+                    parts.push(self.token_raw_text());
+                    self.advance();
+                    if depth == 0 {
+                        break;
+                    }
+                }
+            }
+        }
+        parts
     }
 
     fn consume_balanced_clause(&mut self) -> String {

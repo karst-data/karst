@@ -25,6 +25,7 @@ pub enum DataType {
     Binary,
     Date,
     Timestamp { precision: u8, tz: TimestampTz },
+    Uuid,
     Array(Box<DataType>),
     Map(Box<DataType>, Box<DataType>),
     Struct(Vec<(String, DataType)>),
@@ -53,10 +54,13 @@ impl DataType {
             Self::Char(n) => format!("CHAR({n})"),
             Self::Binary => "BINARY".to_string(),
             Self::Date => "DATE".to_string(),
-            Self::Timestamp { precision, tz } => match tz {
-                TimestampTz::Ntz => format!("DATETIME({precision})"),
-                TimestampTz::Utc => format!("TIMESTAMPTZ({precision})"),
+            Self::Timestamp { precision, tz } => match (precision, tz) {
+                (9, TimestampTz::Ntz) => "TIMESTAMP_NS".to_string(),
+                (9, TimestampTz::Utc) => "TIMESTAMPTZ_NS".to_string(),
+                (_, TimestampTz::Ntz) => format!("DATETIME({precision})"),
+                (_, TimestampTz::Utc) => format!("TIMESTAMPTZ({precision})"),
             },
+            Self::Uuid => "UUID".to_string(),
             Self::Array(inner) => format!("ARRAY<{}>", inner.display_sql()),
             Self::Map(k, v) => format!("MAP<{}, {}>", k.display_sql(), v.display_sql()),
             Self::Struct(fields) => {
@@ -144,7 +148,8 @@ pub fn parse_data_type(raw: &str) -> Option<DataType> {
             let scale = nums.next().flatten().unwrap_or(0);
             Some(DataType::Decimal { precision, scale })
         }
-        "STRING" | "TEXT" | "UUID" => Some(DataType::String),
+        "STRING" | "TEXT" => Some(DataType::String),
+        "UUID" => Some(DataType::Uuid),
         "VARCHAR" | "CHARACTER VARYING" => {
             let n = params
                 .and_then(|p| p.trim().parse::<u32>().ok())
@@ -177,6 +182,14 @@ pub fn parse_data_type(raw: &str) -> Option<DataType> {
                 tz: TimestampTz::Utc,
             })
         }
+        "TIMESTAMP_NS" => Some(DataType::Timestamp {
+            precision: 9,
+            tz: TimestampTz::Ntz,
+        }),
+        "TIMESTAMPTZ_NS" => Some(DataType::Timestamp {
+            precision: 9,
+            tz: TimestampTz::Utc,
+        }),
         "JSON" | "JSONB" => Some(DataType::Json),
         "VARIANT" => Some(DataType::Variant),
         "BITMAP" => Some(DataType::Bitmap),
@@ -390,6 +403,8 @@ pub fn is_safe_type_widening(old: &DataType, new: &DataType) -> bool {
         (DataType::Char(a), DataType::Char(b) | DataType::VarChar(b)) => b >= a,
         (DataType::Char(_) | DataType::VarChar(_), DataType::String) => true,
         (DataType::VarChar(a), DataType::VarChar(b)) => b >= a,
+        (DataType::Uuid, DataType::String) => true,
+        (DataType::Uuid, DataType::VarChar(n)) => *n >= 36,
         (
             DataType::Decimal {
                 precision: p1,

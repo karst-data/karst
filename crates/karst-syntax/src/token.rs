@@ -161,6 +161,7 @@ pub enum Keyword {
     Semi,
     Anti,
     Outer,
+    Asof,
     On,
     Using,
     Lateral,
@@ -304,6 +305,7 @@ impl Keyword {
             "SEMI" => Some(Self::Semi),
             "ANTI" => Some(Self::Anti),
             "OUTER" => Some(Self::Outer),
+            "ASOF" => Some(Self::Asof),
             "ON" => Some(Self::On),
             "USING" => Some(Self::Using),
             "LATERAL" => Some(Self::Lateral),
@@ -448,6 +450,7 @@ impl Keyword {
             Self::Semi => "SEMI",
             Self::Anti => "ANTI",
             Self::Outer => "OUTER",
+            Self::Asof => "ASOF",
             Self::On => "ON",
             Self::Using => "USING",
             Self::Lateral => "LATERAL",
@@ -652,6 +655,7 @@ impl Keyword {
                 | Self::Tag
                 | Self::Partitions
                 | Self::Default
+                | Self::Asof
         )
     }
 }

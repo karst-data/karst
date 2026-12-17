@@ -1558,3 +1558,96 @@ DISTRIBUTED BY HASH(config_id) BUCKETS ${TENANT_BUCKETS};
 
     let _ = fs::remove_dir_all(root);
 }
+
+#[test]
+fn doris_4_2_uuid_and_timestamp_ns_ddl_and_drift_roundtrip() {
+    use karst_adapter_doris::{
+        detect_doris_drift_from_ddl, sync_catalog_from_ddl_str_with_options, DdlCatalogSyncOptions,
+        DriftStatus,
+    };
+    use karst_semantics::{CanonicalTableRef, ColumnMeta, TimestampTz};
+    use karst_syntax::ast::{
+        DorisBuckets, DorisDistribution, DorisKeyModel, DorisKeyType, DorisStorageSpec, Ident,
+    };
+    use std::collections::BTreeMap;
+
+    let show_create = r#"
+CREATE TABLE `internal`.`analytics`.`events` (
+  `event_id` UUID NOT NULL DEFAULT UUID_V7(),
+  `recorded_ns` TIMESTAMP_NS NOT NULL
+)
+DUPLICATE KEY(`event_id`, `recorded_ns`)
+DISTRIBUTED BY HASH(`event_id`) BUCKETS 8
+PROPERTIES ("inverted_index_storage_format" = "V3");
+"#;
+
+    let snap = sync_catalog_from_ddl_str_with_options(
+        show_create,
+        &BTreeMap::new(),
+        &DdlCatalogSyncOptions::default(),
+    )
+    .expect("Doris 4.2 DDL parses");
+    let tbl = snap
+        .tables
+        .get(&CanonicalTableRef {
+            metalake: None,
+            catalog: Some("internal".to_string()),
+            schema: Some("analytics".to_string()),
+            table: "events".to_string(),
+        })
+        .expect("events table parsed");
+    assert_eq!(tbl.columns[0].data_type, DataType::Uuid);
+    assert_eq!(
+        tbl.columns[1].data_type,
+        DataType::Timestamp {
+            precision: 9,
+            tz: TimestampTz::Ntz,
+        }
+    );
+
+    let desired_storage = DorisStorageSpec {
+        key_model: Some(DorisKeyModel {
+            key_type: DorisKeyType::Duplicate,
+            columns: vec![
+                Ident::new("event_id", false, Default::default()),
+                Ident::new("recorded_ns", false, Default::default()),
+            ],
+        }),
+        distributed_by: Some(DorisDistribution::Hash {
+            columns: vec![Ident::new("event_id", false, Default::default())],
+            buckets: DorisBuckets::Count(8),
+        }),
+        properties: vec![(
+            "inverted_index_storage_format".to_string(),
+            "V3".to_string(),
+        )],
+        ..DorisStorageSpec::default()
+    };
+    let desired_cols = vec![
+        ColumnMeta {
+            name: "event_id".to_string(),
+            data_type: DataType::Uuid,
+            nullable: false,
+            comment: None,
+            field_id: None,
+        },
+        ColumnMeta {
+            name: "recorded_ns".to_string(),
+            data_type: DataType::Timestamp {
+                precision: 9,
+                tz: TimestampTz::Ntz,
+            },
+            nullable: false,
+            comment: None,
+            field_id: None,
+        },
+    ];
+    let drift = detect_doris_drift_from_ddl(
+        "internal.analytics.events",
+        &desired_storage,
+        &desired_cols,
+        show_create,
+    )
+    .expect("drift check succeeds");
+    assert_eq!(drift.status, DriftStatus::NoDrift, "{drift:?}");
+}
