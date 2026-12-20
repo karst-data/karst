@@ -6,8 +6,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use karst_semantics::{
-    parse_data_type, CanonicalTableRef, CatalogSnapshot, ColumnMeta, DataType, StorageKind,
-    TableMeta, TimestampTz,
+    parse_data_type, CanonicalTableRef, CatalogSnapshot, ColumnMeta, DataType, SemanticRelation,
+    StorageKind, TableMeta, TimestampTz,
 };
 use karst_syntax::interpolate_template_vars;
 
@@ -276,6 +276,112 @@ fn lex_proto(src: &str) -> Result<(Vec<ProtoTok>, Vec<Vec<String>>), String> {
     Ok((out, comments_before))
 }
 
+fn clean_proto_doc_comment(doc_lines: &[String]) -> Option<String> {
+    let mut parts = Vec::new();
+    for line in doc_lines {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some((key, val)) = trimmed.split_once(':') {
+            let k = key.trim();
+            let v = val.trim();
+            if (k.eq_ignore_ascii_case("doris") || k.eq_ignore_ascii_case("iceberg"))
+                && !v.is_empty()
+                && parse_data_type(v).is_some()
+            {
+                continue;
+            }
+        }
+        parts.push(trimmed);
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(" "))
+    }
+}
+
+fn camel_to_upper_snake(name: &str) -> String {
+    let chars: Vec<char> = name.chars().collect();
+    let mut out = String::with_capacity(name.len() + 4);
+    for (i, &ch) in chars.iter().enumerate() {
+        if ch.is_ascii_uppercase() && i > 0 {
+            let prev = chars[i - 1];
+            let next_is_lower = chars.get(i + 1).is_some_and(|c| c.is_ascii_lowercase());
+            if prev.is_ascii_lowercase()
+                || prev.is_ascii_digit()
+                || (prev.is_ascii_uppercase() && next_is_lower)
+            {
+                out.push('_');
+            }
+        }
+        out.push(ch.to_ascii_uppercase());
+    }
+    out
+}
+
+fn normalize_classification_tag(raw: &str) -> Option<String> {
+    let t = raw.trim().to_ascii_uppercase();
+    let stripped = t.strip_prefix("DATA_CLASSIFICATION_").unwrap_or(&t).trim();
+    if stripped.is_empty() || stripped == "UNSPECIFIED" {
+        return None;
+    }
+    let lower = stripped.to_ascii_lowercase();
+    let canonical = match lower.as_str() {
+        "part2_protected" | "part2_sud" | "part_2" => "part2",
+        other => other,
+    };
+    Some(format!("classification:{canonical}"))
+}
+
+fn normalize_rls_dimension_tag(raw: &str) -> Option<String> {
+    let t = raw.trim().to_ascii_uppercase();
+    let stripped = t.strip_prefix("RLS_DIMENSION_").unwrap_or(&t).trim();
+    if stripped.is_empty() || stripped == "UNSPECIFIED" {
+        return None;
+    }
+    Some(format!("rls:{}", stripped.to_ascii_lowercase()))
+}
+
+#[derive(Debug, Clone)]
+struct ProtoColRef {
+    target_table: String,
+    target_column: String,
+    cardinality: String,
+    entity: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct ParsedEnum {
+    name: String,
+    values: Vec<String>,
+}
+
+impl ParsedEnum {
+    fn sql_domain_values(&self) -> Vec<String> {
+        let prefix = format!("{}_", camel_to_upper_snake(&self.name));
+        let mut out = Vec::new();
+        for v in &self.values {
+            let trimmed = v.trim();
+            if trimmed.is_empty()
+                || trimmed.eq_ignore_ascii_case("UNSPECIFIED")
+                || trimmed.to_ascii_uppercase().ends_with("_UNSPECIFIED")
+            {
+                continue;
+            }
+            let stripped = trimmed.strip_prefix(&prefix).unwrap_or(trimmed).to_string();
+            if !stripped.is_empty()
+                && !stripped.eq_ignore_ascii_case("UNSPECIFIED")
+                && !out.contains(&stripped)
+            {
+                out.push(stripped);
+            }
+        }
+        out
+    }
+}
+
 fn infer_documented_storage_meta(doc_lines: &[String]) -> Option<ColumnMetaSpec> {
     let mut doris_type = None;
     let mut iceberg_type = None;
@@ -335,6 +441,9 @@ struct TableMetaSpec {
     sync_tier: String,
     database_name: String,
     iceberg_catalog: String,
+    domain: Option<String>,
+    tags: Vec<String>,
+    foreign_keys: Vec<SemanticRelation>,
     unique_key_columns: Vec<String>,
     partition_by_columns: Vec<String>,
     writer_service: String,
@@ -366,6 +475,10 @@ struct ColumnMetaSpec {
     inline_nested: bool,
     is_partition_key: bool,
     is_unique_key: bool,
+    classification: Option<String>,
+    rls_dimension: Option<String>,
+    tags: Vec<String>,
+    semantic_ref: Option<ProtoColRef>,
     from_legacy_doris_ext: bool,
     has_doris_col_option: bool,
     has_postgres_only_option: bool,
@@ -404,6 +517,7 @@ impl ColumnMetaSpec {
 struct ParsedField {
     field_type: String,
     name: String,
+    comment: Option<String>,
     is_optional: bool,
     is_repeated: bool,
     is_map: bool,
@@ -415,6 +529,7 @@ struct ParsedField {
 struct ParsedMessage {
     fqn: String,
     package: String,
+    comment: Option<String>,
     table_meta: Option<TableMetaSpec>,
     fields: Vec<ParsedField>,
 }
@@ -541,6 +656,119 @@ impl ProtoParser {
         }
     }
 
+    fn parse_proto_col_ref_block(&mut self) -> Result<Option<ProtoColRef>, String> {
+        if !self.eat(&ProtoTok::LBrace) {
+            self.skip_textproto_value()?;
+            return Ok(None);
+        }
+        let mut target_table = String::new();
+        let mut target_column = String::new();
+        let mut cardinality = "N:1".to_string();
+        let mut entity = None;
+
+        while !matches!(self.peek(), Some(ProtoTok::RBrace) | None) {
+            match self.next() {
+                Some(ProtoTok::Comma) | Some(ProtoTok::Semi) => {}
+                Some(ProtoTok::Ident(k)) => {
+                    let _ = self.eat(&ProtoTok::Colon);
+                    match k.as_str() {
+                        "target_table" | "ref_table" => {
+                            if let Some(s) = self.read_textproto_strings()?.into_iter().next() {
+                                target_table = s;
+                            }
+                        }
+                        "target_column" | "ref_column" => {
+                            if let Some(s) = self.read_textproto_strings()?.into_iter().next() {
+                                target_column = s;
+                            }
+                        }
+                        "cardinality" => {
+                            if let Some(s) = self.read_textproto_strings()?.into_iter().next() {
+                                if !s.trim().is_empty() {
+                                    cardinality = s;
+                                }
+                            }
+                        }
+                        "entity" | "entity_kind" => {
+                            if let Some(s) = self.read_textproto_strings()?.into_iter().next() {
+                                if !s.trim().is_empty() {
+                                    entity = Some(s);
+                                }
+                            }
+                        }
+                        _ => self.skip_textproto_value()?,
+                    }
+                }
+                Some(_) => {}
+                None => return Err("unexpected EOF in reference block".to_string()),
+            }
+        }
+        self.eat(&ProtoTok::RBrace);
+        if target_table.trim().is_empty() || target_column.trim().is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(ProtoColRef {
+                target_table,
+                target_column,
+                cardinality,
+                entity,
+            }))
+        }
+    }
+
+    fn parse_table_fk_entry(&mut self) -> Result<Vec<SemanticRelation>, String> {
+        if matches!(self.peek(), Some(ProtoTok::Str(_))) {
+            if let Some(ProtoTok::Str(s)) = self.next() {
+                return Ok(SemanticRelation::parse(&s).into_iter().collect());
+            }
+        }
+        if !self.eat(&ProtoTok::LBrace) {
+            self.skip_textproto_value()?;
+            return Ok(Vec::new());
+        }
+        let mut cols = Vec::new();
+        let mut ref_table = String::new();
+        let mut ref_cols = Vec::new();
+        while !matches!(self.peek(), Some(ProtoTok::RBrace) | None) {
+            match self.next() {
+                Some(ProtoTok::Comma) | Some(ProtoTok::Semi) => {}
+                Some(ProtoTok::Ident(k)) => {
+                    let _ = self.eat(&ProtoTok::Colon);
+                    match k.as_str() {
+                        "columns" => cols.extend(self.read_textproto_strings()?),
+                        "ref_table" | "target_table" => {
+                            if let Some(s) = self.read_textproto_strings()?.into_iter().next() {
+                                ref_table = s;
+                            }
+                        }
+                        "ref_columns" | "target_columns" => {
+                            ref_cols.extend(self.read_textproto_strings()?);
+                        }
+                        _ => self.skip_textproto_value()?,
+                    }
+                }
+                Some(_) => {}
+                None => return Err("unexpected EOF in `foreign_keys`".to_string()),
+            }
+        }
+        self.eat(&ProtoTok::RBrace);
+        let mut out = Vec::new();
+        if !ref_table.trim().is_empty() {
+            for (c, rc) in cols.into_iter().zip(ref_cols) {
+                if !c.trim().is_empty() && !rc.trim().is_empty() {
+                    out.push(SemanticRelation {
+                        column: c,
+                        target_table: ref_table.clone(),
+                        target_column: rc,
+                        cardinality: "N:1".to_string(),
+                        entity: None,
+                    });
+                }
+            }
+        }
+        Ok(out)
+    }
+
     fn parse_table_meta_block(
         &mut self,
         from_legacy_doris_ext: bool,
@@ -598,6 +826,29 @@ impl ProtoParser {
                         }
                         "reader_services" => {
                             spec.reader_services.extend(self.read_textproto_strings()?);
+                        }
+                        "domain" => {
+                            spec.domain = self
+                                .read_textproto_strings()?
+                                .into_iter()
+                                .next()
+                                .filter(|s| !s.trim().is_empty());
+                        }
+                        "tags" => {
+                            spec.tags.extend(self.read_textproto_strings()?);
+                        }
+                        "foreign_keys" => {
+                            if self.eat(&ProtoTok::LBracket) {
+                                while !matches!(self.peek(), Some(ProtoTok::RBracket) | None) {
+                                    if self.eat(&ProtoTok::Comma) {
+                                        continue;
+                                    }
+                                    spec.foreign_keys.extend(self.parse_table_fk_entry()?);
+                                }
+                                self.eat(&ProtoTok::RBracket);
+                            } else {
+                                spec.foreign_keys.extend(self.parse_table_fk_entry()?);
+                            }
                         }
                         "colocate_group"
                         | "sequence_col"
@@ -704,8 +955,34 @@ impl ProtoParser {
                                 }
                             }
                         }
+                        "classification" => {
+                            spec.classification = self
+                                .read_textproto_strings()?
+                                .into_iter()
+                                .next()
+                                .filter(|s| !s.trim().is_empty());
+                        }
+                        "rls_dimension" => {
+                            spec.rls_dimension = self
+                                .read_textproto_strings()?
+                                .into_iter()
+                                .next()
+                                .filter(|s| !s.trim().is_empty());
+                        }
+                        "tags" => {
+                            spec.tags.extend(self.read_textproto_strings()?);
+                        }
+                        "ref" | "semantic_ref" => {
+                            spec.semantic_ref = self.parse_proto_col_ref_block()?;
+                        }
+                        "foreign_key" => {
+                            spec.has_postgres_only_option = true;
+                            if let Some(r) = self.parse_proto_col_ref_block()? {
+                                spec.semantic_ref = Some(r);
+                            }
+                        }
                         "sql_type" | "postgres_type" | "jsonb" | "length" | "primary_key"
-                        | "index" | "unique" | "foreign_key" | "identity" => {
+                        | "index" | "unique" | "identity" => {
                             spec.has_postgres_only_option = true;
                             self.skip_textproto_value()?;
                         }
@@ -748,7 +1025,8 @@ impl ProtoParser {
         if !self.eat(&ProtoTok::LBrace) {
             return Err("expected `{` for `proto2type.field`".to_string());
         }
-        let mut column_meta = None;
+        let mut column_meta: Option<ColumnMetaSpec> = None;
+        let mut outer_fk: Option<ProtoColRef> = None;
         while !matches!(self.peek(), Some(ProtoTok::RBrace) | None) {
             match self.next() {
                 Some(ProtoTok::Comma) | Some(ProtoTok::Semi) => {}
@@ -756,6 +1034,9 @@ impl ProtoParser {
                     let _ = self.eat(&ProtoTok::Colon);
                     if key == "column" && matches!(self.peek(), Some(ProtoTok::LBrace)) {
                         column_meta = Some(self.parse_column_meta_block(false)?);
+                    } else if key == "foreign_key" && matches!(self.peek(), Some(ProtoTok::LBrace))
+                    {
+                        outer_fk = self.parse_proto_col_ref_block()?;
                     } else {
                         self.skip_textproto_value()?;
                     }
@@ -765,6 +1046,13 @@ impl ProtoParser {
             }
         }
         self.eat(&ProtoTok::RBrace);
+        if let Some(fk) = outer_fk {
+            if let Some(cm) = &mut column_meta {
+                if cm.semantic_ref.is_none() {
+                    cm.semantic_ref = Some(fk);
+                }
+            }
+        }
         Ok(column_meta)
     }
 
@@ -922,11 +1210,55 @@ impl ProtoParser {
         Ok((found, is_buf_required))
     }
 
+    fn parse_enum_body(
+        &mut self,
+        fqn: &str,
+        name: &str,
+        out_enums: &mut BTreeMap<String, ParsedEnum>,
+    ) -> Result<(), String> {
+        if !self.eat(&ProtoTok::LBrace) {
+            return Err(format!("expected `{{` after `enum {fqn}`"));
+        }
+        let mut values = Vec::new();
+        while !matches!(self.peek(), Some(ProtoTok::RBrace) | None) {
+            if self.eat(&ProtoTok::Semi) {
+                continue;
+            }
+            match self.peek().cloned() {
+                Some(ProtoTok::Ident(kw)) if matches!(kw.as_str(), "option" | "reserved") => {
+                    self.skip_stmt();
+                }
+                Some(ProtoTok::Ident(variant_name)) => {
+                    self.next();
+                    if self.eat(&ProtoTok::Eq) {
+                        values.push(variant_name);
+                    }
+                    self.skip_stmt();
+                }
+                Some(_) => {
+                    self.next();
+                }
+                None => break,
+            }
+        }
+        self.eat(&ProtoTok::RBrace);
+        out_enums.insert(
+            fqn.to_string(),
+            ParsedEnum {
+                name: name.to_string(),
+                values,
+            },
+        );
+        Ok(())
+    }
+
     fn parse_message_body(
         &mut self,
         package: &str,
         fqn: &str,
+        msg_comment: Option<String>,
         out_messages: &mut BTreeMap<String, ParsedMessage>,
+        out_enums: &mut BTreeMap<String, ParsedEnum>,
     ) -> Result<(), String> {
         if !self.eat(&ProtoTok::LBrace) {
             return Err(format!("expected `{{` after `message {fqn}`"));
@@ -940,13 +1272,33 @@ impl ProtoParser {
             }
             match self.peek().cloned() {
                 Some(ProtoTok::Ident(kw)) if kw == "message" => {
+                    let nested_docs = self
+                        .comments_before
+                        .get(self.pos)
+                        .cloned()
+                        .unwrap_or_default();
                     self.next();
                     if let Some(ProtoTok::Ident(nested_name)) = self.next() {
                         let nested_fqn = format!("{fqn}.{nested_name}");
-                        self.parse_message_body(package, &nested_fqn, out_messages)?;
+                        self.parse_message_body(
+                            package,
+                            &nested_fqn,
+                            clean_proto_doc_comment(&nested_docs),
+                            out_messages,
+                            out_enums,
+                        )?;
                     }
                 }
-                Some(ProtoTok::Ident(kw)) if matches!(kw.as_str(), "enum" | "extend") => {
+                Some(ProtoTok::Ident(kw)) if kw == "enum" => {
+                    self.next();
+                    if let Some(ProtoTok::Ident(enum_name)) = self.next() {
+                        let enum_fqn = format!("{fqn}.{enum_name}");
+                        self.parse_enum_body(&enum_fqn, &enum_name, out_enums)?;
+                    } else {
+                        self.skip_stmt();
+                    }
+                }
+                Some(ProtoTok::Ident(kw)) if kw == "extend" => {
                     self.skip_stmt();
                 }
                 Some(ProtoTok::Ident(kw)) if matches!(kw.as_str(), "reserved" | "extensions") => {
@@ -994,8 +1346,14 @@ impl ProtoParser {
                                 self.skip_stmt();
                                 continue;
                             }
+                            let doc_lines = self
+                                .comments_before
+                                .get(self.pos)
+                                .cloned()
+                                .unwrap_or_default();
                             if let Some(mut f) = self.parse_field(false)? {
                                 f.is_optional = true;
+                                f.comment = clean_proto_doc_comment(&doc_lines);
                                 fields.push(f);
                             }
                         }
@@ -1012,6 +1370,7 @@ impl ProtoParser {
                         if f.column_meta.is_none() && f.is_repeated {
                             f.column_meta = infer_documented_storage_meta(&doc_lines);
                         }
+                        f.comment = clean_proto_doc_comment(&doc_lines);
                         fields.push(f);
                     }
                 }
@@ -1028,6 +1387,7 @@ impl ProtoParser {
             ParsedMessage {
                 fqn: fqn.to_string(),
                 package: package.to_string(),
+                comment: msg_comment,
                 table_meta,
                 fields,
             },
@@ -1093,6 +1453,7 @@ impl ProtoParser {
         Ok(Some(ParsedField {
             field_type,
             name,
+            comment: None,
             is_optional,
             is_repeated,
             is_map,
@@ -1104,6 +1465,7 @@ impl ProtoParser {
     fn parse_file(
         &mut self,
         out_messages: &mut BTreeMap<String, ParsedMessage>,
+        out_enums: &mut BTreeMap<String, ParsedEnum>,
     ) -> Result<(), String> {
         let mut package = String::new();
         while let Some(tok) = self.peek().cloned() {
@@ -1117,6 +1479,11 @@ impl ProtoParser {
                     let _ = self.eat(&ProtoTok::Semi);
                 }
                 ProtoTok::Ident(kw) if kw == "message" => {
+                    let doc_lines = self
+                        .comments_before
+                        .get(self.pos)
+                        .cloned()
+                        .unwrap_or_default();
                     self.next();
                     if let Some(ProtoTok::Ident(msg_name)) = self.next() {
                         let fqn = if package.is_empty() {
@@ -1124,7 +1491,26 @@ impl ProtoParser {
                         } else {
                             format!("{package}.{msg_name}")
                         };
-                        self.parse_message_body(&package, &fqn, out_messages)?;
+                        self.parse_message_body(
+                            &package,
+                            &fqn,
+                            clean_proto_doc_comment(&doc_lines),
+                            out_messages,
+                            out_enums,
+                        )?;
+                    }
+                }
+                ProtoTok::Ident(kw) if kw == "enum" => {
+                    self.next();
+                    if let Some(ProtoTok::Ident(enum_name)) = self.next() {
+                        let fqn = if package.is_empty() {
+                            enum_name.clone()
+                        } else {
+                            format!("{package}.{enum_name}")
+                        };
+                        self.parse_enum_body(&fqn, &enum_name, out_enums)?;
+                    } else {
+                        self.skip_stmt();
                     }
                 }
                 ProtoTok::Ident(_) => {
@@ -1222,13 +1608,56 @@ fn message_has_doris_column_options(
     found
 }
 
+fn resolve_enum_ref<'a>(
+    enums: &'a BTreeMap<String, ParsedEnum>,
+    current_msg: &ParsedMessage,
+    type_name: &str,
+) -> Option<&'a ParsedEnum> {
+    if let Some(exact) = enums.get(type_name) {
+        return Some(exact);
+    }
+    let nested_candidate = format!("{}.{type_name}", current_msg.fqn);
+    if let Some(found) = enums.get(&nested_candidate) {
+        return Some(found);
+    }
+    if !current_msg.package.is_empty() {
+        let pkg_candidate = format!("{}.{type_name}", current_msg.package);
+        if let Some(found) = enums.get(&pkg_candidate) {
+            return Some(found);
+        }
+    }
+    let suffix = format!(".{type_name}");
+    let mut matches = enums
+        .iter()
+        .filter(|(k, _)| k.ends_with(&suffix))
+        .map(|(_, v)| v);
+    let first = matches.next()?;
+    if matches.next().is_none() {
+        Some(first)
+    } else {
+        None
+    }
+}
+
+fn is_string_backed_type(dt: &DataType) -> bool {
+    match dt {
+        DataType::String | DataType::VarChar(_) | DataType::Char(_) => true,
+        DataType::Array(inner) => is_string_backed_type(inner),
+        _ => false,
+    }
+}
+
 struct ColumnCollectCtx<'a> {
     messages: &'a BTreeMap<String, ParsedMessage>,
+    enums: &'a BTreeMap<String, ParsedEnum>,
     for_iceberg: bool,
     unique_keys: &'a mut BTreeSet<String>,
     visited: BTreeSet<String>,
     columns: Vec<ColumnMeta>,
     partition_keys: Vec<String>,
+    col_tags: BTreeMap<String, BTreeSet<String>>,
+    col_enums: BTreeMap<String, Vec<String>>,
+    relations: Vec<SemanticRelation>,
 }
 
 fn collect_resolved_columns(
@@ -1308,11 +1737,56 @@ fn collect_resolved_columns(
             ctx.partition_keys.push(col_name.clone());
         }
 
+        if let Some(cm) = &field.column_meta {
+            let entry = ctx.col_tags.entry(col_name.clone()).or_default();
+            if let Some(cls) = cm
+                .classification
+                .as_deref()
+                .and_then(normalize_classification_tag)
+            {
+                entry.insert(cls);
+            }
+            if let Some(rls) = cm
+                .rls_dimension
+                .as_deref()
+                .and_then(normalize_rls_dimension_tag)
+            {
+                entry.insert(rls);
+            }
+            for t in &cm.tags {
+                let trimmed = t.trim();
+                if !trimmed.is_empty() {
+                    entry.insert(trimmed.to_string());
+                }
+            }
+            if entry.is_empty() {
+                ctx.col_tags.remove(&col_name);
+            }
+            if let Some(sref) = &cm.semantic_ref {
+                ctx.relations.push(SemanticRelation {
+                    column: col_name.clone(),
+                    target_table: sref.target_table.clone(),
+                    target_column: sref.target_column.clone(),
+                    cardinality: sref.cardinality.clone(),
+                    entity: sref.entity.clone(),
+                });
+            }
+        }
+
+        if is_string_backed_type(&data_type) {
+            if let Some(en) = resolve_enum_ref(ctx.enums, msg, &field.field_type) {
+                let vals = en.sql_domain_values();
+                if !vals.is_empty() {
+                    ctx.col_enums.insert(col_name.clone(), vals);
+                }
+            }
+        }
+
         ctx.columns.push(ColumnMeta {
             name: col_name,
             data_type,
             nullable,
-            comment: None,
+            comment: field.comment.clone(),
             field_id: None,
         });
     }
@@ -1431,6 +1905,7 @@ pub fn sync_catalog_from_proto_sources(
     options: &ProtoCatalogSyncOptions,
 ) -> Result<CatalogSnapshot, Vec<String>> {
     let mut messages = BTreeMap::new();
+    let mut enums = BTreeMap::new();
     let mut errors = Vec::new();
 
     for src in sources {
@@ -1442,7 +1917,7 @@ pub fn sync_catalog_from_proto_sources(
                     comments_before,
                     pos: 0,
                 };
-                if let Err(e) = parser.parse_file(&mut messages) {
+                if let Err(e) = parser.parse_file(&mut messages, &mut enums) {
                     errors.push(e);
                 }
             }
@@ -1491,6 +1966,12 @@ pub fn sync_catalog_from_proto_sources(
         if !tmeta.sync_tier.trim().is_empty() {
             tags.insert(format!("sync_tier:{}", tmeta.sync_tier.trim()));
         }
+        for t in &tmeta.tags {
+            let trimmed = t.trim();
+            if !trimmed.is_empty() {
+                tags.insert(trimmed.to_string());
+            }
+        }
 
         let unique_keys: BTreeSet<String> = tmeta
             .unique_key_columns
@@ -1503,15 +1984,22 @@ pub fn sync_catalog_from_proto_sources(
             let mut table_unique_keys = unique_keys.clone();
             let mut ctx = ColumnCollectCtx {
                 messages: &messages,
+                enums: &enums,
                 for_iceberg: storage == StorageKind::Iceberg,
                 unique_keys: &mut table_unique_keys,
                 visited: BTreeSet::new(),
                 columns: Vec::new(),
                 partition_keys: tmeta.partition_by_columns.clone(),
+                col_tags: BTreeMap::new(),
+                col_enums: BTreeMap::new(),
+                relations: tmeta.foreign_keys.clone(),
             };
             collect_resolved_columns(msg, include_unannotated, &mut ctx);
             let columns = ctx.columns;
             let partition_keys = ctx.partition_keys;
+            let col_tags = ctx.col_tags;
+            let col_enums = ctx.col_enums;
+            let relations = ctx.relations;
             let mut properties = BTreeMap::new();
             if !table_unique_keys.is_empty() {
                 let joined: Vec<&str> = table_unique_keys.iter().map(String::as_str).collect();
@@ -1524,18 +2012,31 @@ pub fn sync_catalog_from_proto_sources(
                 schema,
                 table: tmeta.table_name.trim().to_ascii_lowercase(),
             };
-            tables.insert(
-                canonical.clone(),
-                TableMeta {
-                    table: canonical,
-                    storage,
-                    columns,
-                    partition_keys,
-                    properties,
-                    tags: tags.clone(),
-                    upstream_version: None,
-                },
-            );
+            let mut tbl_meta = TableMeta {
+                table: canonical.clone(),
+                storage,
+                columns,
+                partition_keys,
+                properties,
+                tags: tags.clone(),
+                upstream_version: None,
+            };
+            if let Some(comm) = &msg.comment {
+                tbl_meta.set_comment(comm.clone());
+            }
+            if let Some(dom) = &tmeta.domain {
+                tbl_meta.set_domain(dom.clone());
+            }
+            if !relations.is_empty() {
+                tbl_meta.set_relations(&relations);
+            }
+            for (col, ctags) in &col_tags {
+                tbl_meta.set_column_tags(col, ctags);
+            }
+            for (col, evals) in &col_enums {
+                tbl_meta.set_column_enum_values(col, evals);
+            }
+            tables.insert(canonical, tbl_meta);
         }
     }
 

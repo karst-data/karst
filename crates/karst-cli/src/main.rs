@@ -9,13 +9,13 @@ mod common;
 use crate::cmd::bundle::{cmd_compile, cmd_contract};
 use crate::cmd::dialects::{cmd_migrate, cmd_plugin, cmd_transpile};
 use crate::cmd::ops::{
-    cmd_cancel_step, cmd_catalog_sync, cmd_drift, cmd_exec_step, cmd_export_steps, cmd_gc,
-    cmd_stream_load,
+    cmd_cancel_step, cmd_catalog_push, cmd_catalog_sync, cmd_drift, cmd_exec_step,
+    cmd_export_steps, cmd_gc, cmd_stream_load,
 };
 use crate::cmd::plan::{cmd_apply, cmd_audit, cmd_explain, cmd_plan, cmd_render, cmd_test};
 use crate::cmd::project::{
-    cmd_ci_check, cmd_dag, cmd_docs, cmd_impact, cmd_init, cmd_inspect, cmd_lineage, cmd_lint,
-    cmd_stats, cmd_validate,
+    cmd_catalog_export, cmd_ci_check, cmd_dag, cmd_docs, cmd_impact, cmd_init, cmd_inspect,
+    cmd_lineage, cmd_lint, cmd_stats, cmd_validate,
 };
 use crate::cmd::state::{
     cmd_diff, cmd_envs, cmd_expire_env, cmd_history, cmd_rollback, cmd_status, cmd_table_diff,
@@ -66,6 +66,10 @@ fn main() {
         cmd_catalog_sync(&args[1..]);
         return;
     }
+    if subcmd == "catalog-push" {
+        cmd_catalog_push(&args[1..]);
+        return;
+    }
     if subcmd == "drift" {
         cmd_drift(&args[1..]);
         return;
@@ -112,6 +116,10 @@ fn main() {
         }
         "docs" => {
             cmd_docs(Path::new(path), &args[2..]);
+            return;
+        }
+        "catalog-export" => {
+            cmd_catalog_export(Path::new(path), &args[2..]);
             return;
         }
         "validate" => {
@@ -255,6 +263,8 @@ USAGE:\n  \
   karst lineage      <project_dir> <model>.<column> [--upstream | --downstream | --both] [--env <env>] [--var KEY=VAL] [--json]\n  \
   karst render       <project_dir> [--env <env>] [--var KEY=VAL] [--state <db|postgres://...>] [--select <sel>] [--live-ddl-dir <dir>] [--start <ts>] [--end <ts>] [--cutoff <ts>] [--restate] [--forward-only] [--effective-from <ts>] [--dev-preview-intervals <n>] [--strategy <doris_view|iceberg_wap>]\n  \
   karst catalog-sync <--gravitino <url> --metalake <ml> --catalog <cat> --schema <sch> [--tls-mode <m>] [--ca-cert <pem>] [--oauth-token-url <url> --oauth-client-id <id> --oauth-client-secret <sec> [--oauth-scope <s>]] | --doris-host <h> --schema <sch> [--doris-tls <m>] [--doris-ca-cert <pem>] [--doris-auth <auto|native|sha2|jwt>] [--doris-token <tok>] | [--ddl-dir <dir_or_file>]... [--atlas-hcl-dir <dir_or_file>]... [--proto-dir <dir_or_file>]... [--var KEY=VAL] [--iceberg-catalog <name>] [--jdbc-catalog <name>]> [--out <catalog.toml>]\n  \
+  karst catalog-push [<project_dir>] [--include-sources] [--proto-dir <dir>]... [--atlas-hcl-dir <dir>]... [--ddl-dir <dir>]... [--metalake <ml>] [--catalog <cat>] [--schema <sch>] [--env <env>] [--var KEY=VAL] <--dry-run | --gravitino <url> [--user <u>] [--token <tok>] [--tls-mode <m>] [--ca-cert <pem>] [--oauth-token-url <url> --oauth-client-id <id> --oauth-client-secret <sec> [--oauth-scope <s>]]> [--json] [--out <file.json>]\n  \
+  karst catalog-export <project_dir> [--format <catalog-graph|openlineage>] [--namespace <ns>] [--env <env>] [--var KEY=VAL] [--out <file.json>]\n  \
   karst drift        (<project_dir> --model <name> [--env <env>] [--var KEY=VAL] <--live-ddl <sql_file> | --doris-host <h> ... | [--proto-dir <dir>]... [--atlas-hcl-dir <dir>]... [--contract-catalog <toml>]> | <--proto-dir <dir> | --atlas-hcl-dir <dir> | --contract-catalog <toml>> <--ddl-dir <dir>>... [--var KEY=VAL] [--ignore-tables <csv>]) [--strict] [--json]\n  \
   karst test         <project_dir> [--test <name>] [--env <env>] [--var KEY=VAL] [--render-only | --doris-host <h> ...]\n  \
   karst audit        <project_dir> [--model <name>] [--env <env>] [--var KEY=VAL] [--state <db|postgres://...>] [--json] <--render-only | --dry-run | --doris-host <h> ...>\n  \

@@ -6,10 +6,10 @@ use std::process;
 
 use karst_catalog_gravitino::JsonValue;
 use karst_core::{
-    auto_detect_tenant_schema_pattern, build_dag, build_dry_run_plan,
+    auto_detect_tenant_schema_pattern, build_catalog_graph, build_dag, build_dry_run_plan,
     build_dry_run_plan_with_options, build_project_lineage, expand_query,
-    expand_query_with_plugins, lint_file_doris_policy, lint_model_doris_policy,
-    load_project_with_vars, parse_karst_toml, trace_column_lineage,
+    expand_query_with_plugins, export_openlineage_json, lint_file_doris_policy,
+    lint_model_doris_policy, load_project_with_vars, parse_karst_toml, trace_column_lineage,
     trace_downstream_column_lineage, validate_bound_output_types, validate_project,
     DorisPolicyConfig, ExternalMacroEvaluator, LineageHop, MacroContext, PlanOptions, PlanStep,
     PlannedModel,
@@ -3403,4 +3403,106 @@ pub(crate) fn cmd_stats(root: &Path, flags: &[String]) {
     println!(
         "  Coverage:  audits={models_with_audits}/{model_count} ({audit_coverage_pct}%), tests={models_with_tests}/{model_count} ({test_coverage_pct}%)"
     );
+}
+
+pub(crate) fn cmd_catalog_export(root: &Path, flags: &[String]) {
+    let mut format = "catalog-graph".to_string();
+    let mut namespace = "karst".to_string();
+    let mut env_override: Option<String> = None;
+    let mut vars: BTreeMap<String, String> = BTreeMap::new();
+    let mut out_path: Option<String> = None;
+
+    let mut i = 0;
+    while i < flags.len() {
+        let flag = flags[i].as_str();
+        let next_val = || {
+            flags.get(i + 1).cloned().unwrap_or_else(|| {
+                eprintln!("error: `{flag}` requires a value");
+                process::exit(2);
+            })
+        };
+        match flag {
+            "--format" => {
+                format = next_val().to_ascii_lowercase();
+                i += 2;
+            }
+            "--namespace" => {
+                namespace = next_val();
+                i += 2;
+            }
+            "--env" => {
+                env_override = Some(next_val());
+                i += 2;
+            }
+            "--var" => {
+                let pair = next_val();
+                parse_var_arg(&pair, &mut vars);
+                i += 2;
+            }
+            "--out" => {
+                out_path = Some(next_val());
+                i += 2;
+            }
+            other => {
+                eprintln!("error: unknown flag `{other}`");
+                process::exit(2);
+            }
+        }
+    }
+
+    if !matches!(format.as_str(), "catalog-graph" | "openlineage") {
+        eprintln!(
+            "error: unsupported `--format` `{format}` (expected `catalog-graph` or `openlineage`)"
+        );
+        process::exit(2);
+    }
+
+    let project =
+        load_project_with_vars(root, env_override.as_deref(), &vars).unwrap_or_else(|errs| {
+            for e in errs {
+                eprintln!("{e}");
+            }
+            process::exit(1);
+        });
+
+    let dag = build_dag(&project).unwrap_or_else(|errs| {
+        for e in errs {
+            eprintln!("dag error: {e}");
+        }
+        process::exit(1);
+    });
+
+    let mut expanded_queries = BTreeMap::new();
+    for m in &project.models {
+        if let Some(q) = &m.def.query {
+            let ctx = MacroContext::default_for_env(
+                &project.config.default_env,
+                &m.canonical_name.display_fqn(),
+            );
+            let (eq, _) = expand_query(q, &project.macros, &ctx).unwrap_or_else(|errs| {
+                for e in errs {
+                    eprintln!("macro error: {e}");
+                }
+                process::exit(1);
+            });
+            expanded_queries.insert(m.canonical_name.clone(), eq);
+        }
+    }
+
+    let lineage = build_project_lineage(&project, &dag, &expanded_queries);
+    let payload = match format.as_str() {
+        "openlineage" => export_openlineage_json(&project, &lineage, &namespace),
+        _ => build_catalog_graph(&project, &lineage),
+    };
+    let rendered = payload.to_pretty_json_string();
+
+    if let Some(path) = out_path {
+        fs::write(&path, format!("{rendered}\n")).unwrap_or_else(|e| {
+            eprintln!("error writing `{path}`: {e}");
+            process::exit(1);
+        });
+        println!("Exported `{format}` catalog graph to {path}");
+    } else {
+        println!("{rendered}");
+    }
 }

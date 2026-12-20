@@ -9,7 +9,7 @@ use std::path::Path;
 
 use karst_semantics::{
     lowercase_preserving_template_vars, BoundColumn, CanonicalTableRef, CatalogProvider,
-    CatalogSnapshot, InMemoryCatalog,
+    CatalogSnapshot, InMemoryCatalog, SemanticRelation, TransformKind,
 };
 use karst_syntax::ast::{
     DorisBuckets, DorisDistribution, DorisKeyType, DorisStorageSpec, Expr, FileItem, HotTierSpec,
@@ -163,11 +163,27 @@ pub fn parse_retired_toml(source: &str) -> Result<Vec<RetiredObject>, String> {
     Ok(out)
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ColumnLineageOrigin {
+    pub table: String,
+    pub column: String,
+    pub transform: String,
+}
+
+#[must_use]
+pub const fn transform_kind_str(t: TransformKind) -> &'static str {
+    t.as_str()
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BundleColumn {
     pub name: String,
     pub data_type: Option<String>,
     pub nullable: bool,
+    pub comment: Option<String>,
+    pub tags: Vec<String>,
+    pub enum_values: Vec<String>,
+    pub origins: Vec<ColumnLineageOrigin>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -186,6 +202,10 @@ pub struct BundleObject {
     pub catalog: Option<String>,
     pub schema: Option<String>,
     pub owner: Option<String>,
+    pub description: Option<String>,
+    pub domain: Option<String>,
+    pub tags: Vec<String>,
+    pub relationships: Vec<SemanticRelation>,
     pub tier: String,
     pub lifecycle: String,
     pub contract: String,
@@ -325,6 +345,29 @@ fn bundle_object_to_json(obj: &BundleObject) -> JsonValue {
             .as_deref()
             .map_or(JsonValue::Null, |s| JsonValue::String(s.to_string())),
     );
+    if let Some(desc) = &obj.description {
+        map.insert("description".to_string(), JsonValue::String(desc.clone()));
+    }
+    if let Some(dom) = &obj.domain {
+        map.insert("domain".to_string(), JsonValue::String(dom.clone()));
+    }
+    if !obj.tags.is_empty() {
+        map.insert(
+            "tags".to_string(),
+            JsonValue::Array(obj.tags.iter().cloned().map(JsonValue::String).collect()),
+        );
+    }
+    if !obj.relationships.is_empty() {
+        map.insert(
+            "relationships".to_string(),
+            JsonValue::Array(
+                obj.relationships
+                    .iter()
+                    .map(semantic_relation_to_json)
+                    .collect(),
+            ),
+        );
+    }
     map.insert("tier".to_string(), JsonValue::String(obj.tier.clone()));
     map.insert(
         "lifecycle".to_string(),
@@ -403,11 +446,114 @@ fn bundle_object_to_json(obj: &BundleObject) -> JsonValue {
                     .map_or(JsonValue::Null, |s| JsonValue::String(s.to_string())),
             );
             cm.insert("nullable".to_string(), JsonValue::Bool(c.nullable));
+            if let Some(comm) = &c.comment {
+                cm.insert("comment".to_string(), JsonValue::String(comm.clone()));
+            }
+            if !c.tags.is_empty() {
+                cm.insert(
+                    "tags".to_string(),
+                    JsonValue::Array(c.tags.iter().cloned().map(JsonValue::String).collect()),
+                );
+            }
+            if !c.enum_values.is_empty() {
+                cm.insert(
+                    "enum_values".to_string(),
+                    JsonValue::Array(
+                        c.enum_values
+                            .iter()
+                            .cloned()
+                            .map(JsonValue::String)
+                            .collect(),
+                    ),
+                );
+            }
+            if !c.origins.is_empty() {
+                cm.insert(
+                    "origins".to_string(),
+                    JsonValue::Array(c.origins.iter().map(column_origin_to_json).collect()),
+                );
+            }
             JsonValue::Object(cm)
         })
         .collect();
     map.insert("output_columns".to_string(), JsonValue::Array(cols));
     JsonValue::Object(map)
+}
+
+pub(crate) fn semantic_relation_to_json(rel: &SemanticRelation) -> JsonValue {
+    let mut m = BTreeMap::new();
+    m.insert("column".to_string(), JsonValue::String(rel.column.clone()));
+    m.insert(
+        "target_table".to_string(),
+        JsonValue::String(rel.target_table.clone()),
+    );
+    m.insert(
+        "target_column".to_string(),
+        JsonValue::String(rel.target_column.clone()),
+    );
+    m.insert(
+        "cardinality".to_string(),
+        JsonValue::String(rel.cardinality.clone()),
+    );
+    if let Some(ent) = &rel.entity {
+        m.insert("entity".to_string(), JsonValue::String(ent.clone()));
+    }
+    JsonValue::Object(m)
+}
+
+pub(crate) fn parse_semantic_relation_json(val: &JsonValue) -> Option<SemanticRelation> {
+    let column = val.get("column").and_then(JsonValue::as_str)?.to_string();
+    let target_table = val
+        .get("target_table")
+        .and_then(JsonValue::as_str)?
+        .to_string();
+    let target_column = val
+        .get("target_column")
+        .and_then(JsonValue::as_str)?
+        .to_string();
+    let cardinality = val
+        .get("cardinality")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("N:1")
+        .to_string();
+    let entity = val
+        .get("entity")
+        .and_then(JsonValue::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    Some(SemanticRelation {
+        column,
+        target_table,
+        target_column,
+        cardinality,
+        entity,
+    })
+}
+
+pub(crate) fn column_origin_to_json(o: &ColumnLineageOrigin) -> JsonValue {
+    let mut m = BTreeMap::new();
+    m.insert("table".to_string(), JsonValue::String(o.table.clone()));
+    m.insert("column".to_string(), JsonValue::String(o.column.clone()));
+    m.insert(
+        "transform".to_string(),
+        JsonValue::String(o.transform.clone()),
+    );
+    JsonValue::Object(m)
+}
+
+pub(crate) fn parse_column_origin_json(val: &JsonValue) -> Option<ColumnLineageOrigin> {
+    let table = val.get("table").and_then(JsonValue::as_str)?.to_string();
+    let column = val.get("column").and_then(JsonValue::as_str)?.to_string();
+    let transform = val
+        .get("transform")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("direct")
+        .to_string();
+    Some(ColumnLineageOrigin {
+        table,
+        column,
+        transform,
+    })
 }
 
 fn retired_object_to_json(ret: &RetiredObject) -> JsonValue {
@@ -528,7 +674,7 @@ pub fn compile_bundle(
     for (idx, name) in dag.topo_order.iter().enumerate() {
         let model = model_by_name[name];
         let node = &dag.nodes[name];
-        let meta = extract_model_metadata(model);
+        let meta = extract_model_annotations(model);
         let expanded_q = expanded_queries.get(name);
         let lin = lineage.models.get(name);
 
@@ -546,10 +692,32 @@ pub fn compile_bundle(
             .map(|l| {
                 l.columns
                     .iter()
-                    .map(|c| BundleColumn {
-                        name: c.name.clone(),
-                        data_type: c.data_type.as_ref().map(|d| d.display_sql()),
-                        nullable: c.nullable,
+                    .map(|c| {
+                        let t_str = transform_kind_str(c.transform).to_string();
+                        let mut origins: Vec<ColumnLineageOrigin> = c
+                            .origins
+                            .iter()
+                            .map(|o| ColumnLineageOrigin {
+                                table: o.table.display_fqn(),
+                                column: o.column.clone(),
+                                transform: t_str.clone(),
+                            })
+                            .collect();
+                        origins.sort();
+                        origins.dedup();
+                        BundleColumn {
+                            name: c.name.clone(),
+                            data_type: c.data_type.as_ref().map(|d| d.display_sql()),
+                            nullable: c.nullable,
+                            comment: l.column_comments.get(&c.name).cloned(),
+                            tags: l
+                                .column_tags
+                                .get(&c.name)
+                                .map(|s| s.iter().cloned().collect())
+                                .unwrap_or_default(),
+                            enum_values: l.column_enums.get(&c.name).cloned().unwrap_or_default(),
+                            origins,
+                        }
                     })
                     .collect()
             })
@@ -607,6 +775,22 @@ pub fn compile_bundle(
             .map(CanonicalTableRef::display_fqn)
             .collect();
 
+        let (obj_desc, obj_domain, obj_tags, obj_rels) = if let Some(l) = lin {
+            (
+                l.description.clone(),
+                l.domain.clone(),
+                l.tags.iter().cloned().collect(),
+                l.relations.clone(),
+            )
+        } else {
+            (
+                meta.description,
+                meta.domain,
+                meta.tags.into_iter().collect(),
+                meta.relations,
+            )
+        };
+
         objects.push(BundleObject {
             name: name.table.clone(),
             fqn: name.display_fqn(),
@@ -614,6 +798,10 @@ pub fn compile_bundle(
             catalog: name.catalog.clone(),
             schema: name.schema.clone(),
             owner: meta.owner,
+            description: obj_desc,
+            domain: obj_domain,
+            tags: obj_tags,
+            relationships: obj_rels,
             tier: obj_tier,
             lifecycle: obj_lifecycle,
             contract: obj_contract,
@@ -683,19 +871,26 @@ pub fn write_bundle_to_dir(bundle: &CompiledBundle, out_dir: &Path) -> Result<()
     Ok(())
 }
 
-#[derive(Default)]
-struct ModelBundleMeta {
-    owner: Option<String>,
-    tier: Option<String>,
-    lifecycle: Option<String>,
-    contract: Option<String>,
-    build_mode: Option<String>,
-    refresh_tier: Option<String>,
-    allow_mtmv_rebuild: bool,
+#[derive(Debug, Clone, Default)]
+pub struct ModelCatalogAnnotations {
+    pub owner: Option<String>,
+    pub description: Option<String>,
+    pub domain: Option<String>,
+    pub tags: BTreeSet<String>,
+    pub relations: Vec<SemanticRelation>,
+    pub col_comments: BTreeMap<String, String>,
+    pub col_tags: BTreeMap<String, BTreeSet<String>>,
+    pub tier: Option<String>,
+    pub lifecycle: Option<String>,
+    pub contract: Option<String>,
+    pub build_mode: Option<String>,
+    pub refresh_tier: Option<String>,
+    pub allow_mtmv_rebuild: bool,
 }
 
-fn extract_model_metadata(model: &LoadedModel) -> ModelBundleMeta {
-    let mut meta = ModelBundleMeta::default();
+#[must_use]
+pub fn extract_model_annotations(model: &LoadedModel) -> ModelCatalogAnnotations {
+    let mut meta = ModelCatalogAnnotations::default();
 
     for line in model.source.lines() {
         let trimmed = line.trim();
@@ -706,13 +901,17 @@ fn extract_model_metadata(model: &LoadedModel) -> ModelBundleMeta {
         if let Some(kv) = rest.strip_prefix("@karst.") {
             if let Some((raw_k, raw_v)) = kv.split_once(':') {
                 let k = raw_k.trim().to_ascii_lowercase();
-                let v = raw_v
-                    .split("--")
-                    .next()
-                    .unwrap_or("")
-                    .trim()
+                let is_prose =
+                    matches!(k.as_str(), "description" | "comment") || k.starts_with("col.");
+                let cleaned_v = if is_prose {
+                    raw_v.trim()
+                } else {
+                    raw_v.split("--").next().unwrap_or("").trim()
+                };
+                let v = cleaned_v
                     .trim_matches('\'')
                     .trim_matches('"')
+                    .trim()
                     .to_string();
                 if !v.is_empty() {
                     apply_meta_kv(&mut meta, &k, &v);
@@ -736,9 +935,23 @@ fn extract_model_metadata(model: &LoadedModel) -> ModelBundleMeta {
     meta
 }
 
-fn apply_meta_kv(meta: &mut ModelBundleMeta, key: &str, val: &str) {
+fn apply_meta_kv(meta: &mut ModelCatalogAnnotations, key: &str, val: &str) {
     match key {
         "owner" => meta.owner = Some(val.to_string()),
+        "description" | "comment" => meta.description = Some(val.to_string()),
+        "domain" => meta.domain = Some(val.to_string()),
+        "tags" | "tag" => {
+            for t in val.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                meta.tags.insert(t.to_string());
+            }
+        }
+        "rel" | "relation" | "link" => {
+            if let Some(rel) = SemanticRelation::parse(val) {
+                if !meta.relations.contains(&rel) {
+                    meta.relations.push(rel);
+                }
+            }
+        }
         "tier" => meta.tier = Some(val.to_ascii_lowercase()),
         "lifecycle" => meta.lifecycle = Some(val.to_ascii_lowercase()),
         "contract" => meta.contract = Some(val.to_ascii_lowercase()),
@@ -746,6 +959,21 @@ fn apply_meta_kv(meta: &mut ModelBundleMeta, key: &str, val: &str) {
         "refresh_tier" | "refresh_schedule" => meta.refresh_tier = Some(val.to_string()),
         "allow_mtmv_rebuild" => {
             meta.allow_mtmv_rebuild = val.eq_ignore_ascii_case("true");
+        }
+        _ if key.starts_with("col.") => {
+            let col = key["col.".len()..].trim().to_ascii_lowercase();
+            if !col.is_empty() {
+                meta.col_comments.insert(col, val.to_string());
+            }
+        }
+        _ if key.starts_with("col_tags.") => {
+            let col = key["col_tags.".len()..].trim().to_ascii_lowercase();
+            if !col.is_empty() {
+                let entry = meta.col_tags.entry(col).or_default();
+                for t in val.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    entry.insert(t.to_string());
+                }
+            }
         }
         _ => {}
     }
