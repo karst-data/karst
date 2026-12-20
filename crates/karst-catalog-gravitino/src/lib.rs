@@ -6,7 +6,8 @@ pub mod json;
 pub mod types;
 
 pub use client::{
-    CatalogInfo, GravitinoClient, IcebergRef, IcebergTableSnapshot, PromotionMetadata, TableUpdate,
+    plan_table_metadata_push, CatalogInfo, GravitinoClient, IcebergRef, IcebergTableSnapshot,
+    PromotionMetadata, TableMetadataPushPlan, TableUpdate,
 };
 pub use http::{base64_encode, HttpAuth, HttpClient, HttpResponse};
 pub use json::{parse_json, JsonValue};

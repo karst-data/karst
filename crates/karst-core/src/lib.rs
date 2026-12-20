@@ -4,6 +4,7 @@
 pub mod atlas_hcl;
 pub mod bundle;
 pub mod catalog_file;
+pub mod catalog_graph;
 pub mod config;
 pub mod contract;
 pub mod contract_drift;
@@ -24,12 +25,17 @@ pub use atlas_hcl::{
     sync_catalog_from_atlas_hcl_str, AtlasHclSyncOptions,
 };
 pub use bundle::{
-    compare_migration_versions, compile_bundle, parse_retired_toml, write_bundle_to_dir,
-    BundleColumn, BundleCompileOptions, BundleManifest, BundleObject, CompiledBundle,
-    CompiledSqlFile, MigrationProvenance, MtmvProperties, QueryRewriterFn, RetiredObject,
+    compare_migration_versions, compile_bundle, extract_model_annotations, parse_retired_toml,
+    transform_kind_str, write_bundle_to_dir, BundleColumn, BundleCompileOptions, BundleManifest,
+    BundleObject, ColumnLineageOrigin, CompiledBundle, CompiledSqlFile, MigrationProvenance,
+    ModelCatalogAnnotations, MtmvProperties, QueryRewriterFn, RetiredObject,
     TableMigrationProvenance, BUNDLE_API_VERSION_V1,
 };
 pub use catalog_file::{parse_catalog_toml, render_catalog_toml};
+pub use catalog_graph::{
+    build_catalog_graph, export_openlineage_json, extract_inferred_joins, InferredJoinEdge,
+    CATALOG_GRAPH_API_VERSION_V1,
+};
 pub use config::{
     parse_karst_toml, BundleConfig, DorisProfileConfig, EnvConfig, GravitinoProfileConfig,
     LintConfig, ProjectConfig,

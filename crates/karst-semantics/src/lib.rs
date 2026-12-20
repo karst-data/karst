@@ -10,8 +10,10 @@ pub mod types;
 
 pub use binder::{bind_query, BindContext, BoundColumn, BoundQuery, ColumnOrigin, TransformKind};
 pub use catalog::{
-    lowercase_preserving_template_vars, CanonicalTableRef, CatalogProvider, CatalogSnapshot,
-    ColumnMeta, InMemoryCatalog, StorageKind, TableMeta,
+    col_enum_values_property_key, col_tags_property_key, lowercase_preserving_template_vars,
+    CanonicalTableRef, CatalogProvider, CatalogSnapshot, ColumnMeta, InMemoryCatalog,
+    SemanticRelation, StorageKind, TableMeta, PROP_TABLE_COMMENT, PROP_TABLE_DOMAIN,
+    PROP_TABLE_RELATIONS,
 };
 pub use deps::{extract_file_dependencies, extract_query_dependencies};
 pub use diff::{

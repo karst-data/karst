@@ -5,8 +5,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use karst_semantics::{
-    parse_data_type, CanonicalTableRef, CatalogSnapshot, ColumnMeta, DataType, StorageKind,
-    TableMeta,
+    parse_data_type, CanonicalTableRef, CatalogSnapshot, ColumnMeta, DataType, SemanticRelation,
+    StorageKind, TableMeta,
 };
 use karst_syntax::interpolate_template_vars;
 
@@ -421,10 +421,150 @@ impl HclParser {
         })
     }
 
-    fn parse_table_block(&mut self) -> Result<(Option<String>, Vec<ColumnMeta>), String> {
+    fn parse_hcl_ref_list(&mut self) -> Result<Vec<Vec<String>>, String> {
+        if !matches!(self.peek(), Some(HclTok::LBracket)) {
+            self.skip_attr_value()?;
+            return Ok(Vec::new());
+        }
+        self.next(); // `[`
+        let mut items = Vec::new();
+        let mut current = Vec::new();
+        while let Some(tok) = self.peek().cloned() {
+            match tok {
+                HclTok::RBracket => {
+                    self.next();
+                    if !current.is_empty() {
+                        items.push(std::mem::take(&mut current));
+                    }
+                    break;
+                }
+                HclTok::Comma => {
+                    self.next();
+                    if !current.is_empty() {
+                        items.push(std::mem::take(&mut current));
+                    }
+                }
+                HclTok::Dot => {
+                    self.next();
+                }
+                HclTok::Ident(s) | HclTok::Str(s) => {
+                    self.next();
+                    current.push(s);
+                }
+                HclTok::LBracket => {
+                    self.skip_bracket_group()?;
+                }
+                HclTok::LBrace => {
+                    self.skip_braced_block()?;
+                }
+                _ => {
+                    self.next();
+                }
+            }
+        }
+        Ok(items)
+    }
+
+    fn parse_foreign_key_block(&mut self) -> Result<Vec<SemanticRelation>, String> {
+        while !matches!(self.peek(), Some(HclTok::LBrace | HclTok::RBrace) | None) {
+            self.next();
+        }
+        if !matches!(self.peek(), Some(HclTok::LBrace)) {
+            return Ok(Vec::new());
+        }
+        self.expect_lbrace()?;
+        let mut local_cols: Vec<String> = Vec::new();
+        let mut ref_targets: Vec<(String, String)> = Vec::new();
+
+        while let Some(tok) = self.peek().cloned() {
+            match tok {
+                HclTok::RBrace => {
+                    self.next();
+                    break;
+                }
+                HclTok::Ident(key) if matches!(self.peek_at(1), Some(HclTok::Eq)) => {
+                    self.next();
+                    self.next(); // `=`
+                    match key.as_str() {
+                        "columns" => {
+                            for path in self.parse_hcl_ref_list()? {
+                                if let Some(last) = path.last() {
+                                    local_cols.push(last.clone());
+                                }
+                            }
+                        }
+                        "ref_columns" => {
+                            for path in self.parse_hcl_ref_list()? {
+                                // e.g. ["table", "patients", "column", "id"]
+                                // or ["table", "public", "patients", "column", "id"]
+                                if let Some(col_pos) = path.iter().rposition(|p| p == "column") {
+                                    if let Some(target_col) = path.get(col_pos + 1) {
+                                        let tbl_slice =
+                                            if path.first().is_some_and(|p| p == "table") {
+                                                &path[1..col_pos]
+                                            } else {
+                                                &path[..col_pos]
+                                            };
+                                        if !tbl_slice.is_empty() {
+                                            ref_targets
+                                                .push((tbl_slice.join("."), target_col.clone()));
+                                        }
+                                    }
+                                } else if path.len() >= 2 {
+                                    let target_col = path[path.len() - 1].clone();
+                                    let target_tbl = path[..path.len() - 1].join(".");
+                                    ref_targets.push((target_tbl, target_col));
+                                }
+                            }
+                        }
+                        _ => self.skip_attr_value()?,
+                    }
+                }
+                HclTok::Ident(_) => {
+                    self.next();
+                    while !matches!(self.peek(), Some(HclTok::LBrace | HclTok::RBrace) | None) {
+                        self.next();
+                    }
+                    if matches!(self.peek(), Some(HclTok::LBrace)) {
+                        self.skip_braced_block()?;
+                    }
+                }
+                _ => {
+                    self.next();
+                }
+            }
+        }
+
+        let mut out = Vec::new();
+        for (col, (target_table, target_column)) in local_cols.into_iter().zip(ref_targets) {
+            out.push(SemanticRelation {
+                column: col,
+                target_table,
+                target_column,
+                cardinality: "N:1".to_string(),
+                entity: None,
+            });
+        }
+        Ok(out)
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn parse_table_block(
+        &mut self,
+    ) -> Result<
+        (
+            Option<String>,
+            Option<String>,
+            Vec<ColumnMeta>,
+            Vec<SemanticRelation>,
+        ),
+        String,
+    > {
         self.expect_lbrace()?;
         let mut schema_name = None;
+        let mut table_comment = None;
         let mut columns = Vec::new();
+        let mut relations = Vec::new();
 
         while let Some(tok) = self.peek().cloned() {
             match tok {
@@ -437,6 +577,11 @@ impl HclParser {
                     self.next(); // `=`
                     if key == "schema" {
                         schema_name = self.parse_schema_ref()?;
+                    } else if key == "comment" {
+                        match self.next() {
+                            Some(HclTok::Str(s)) => table_comment = Some(s),
+                            _ => self.skip_attr_value()?,
+                        }
                     } else {
                         self.skip_attr_value()?;
                     }
@@ -448,6 +593,9 @@ impl HclParser {
                             columns.push(self.parse_column_block(col_name)?);
                             continue;
                         }
+                    } else if block_kw == "foreign_key" {
+                        relations.extend(self.parse_foreign_key_block()?);
+                        continue;
                     }
                     while !matches!(self.peek(), Some(HclTok::LBrace | HclTok::RBrace) | None) {
                         self.next();
@@ -462,7 +610,7 @@ impl HclParser {
             }
         }
 
-        Ok((schema_name, columns))
+        Ok((schema_name, table_comment, columns, relations))
     }
 }
 
@@ -526,7 +674,8 @@ pub fn sync_catalog_from_atlas_hcl_str(
                             "atlas hcl: expected string table name after `table`".to_string()
                         ]);
                     };
-                    let (raw_schema, columns) = parser.parse_table_block().map_err(|e| vec![e])?;
+                    let (raw_schema, table_comment, columns, relations) =
+                        parser.parse_table_block().map_err(|e| vec![e])?;
                     let schema = resolve_hcl_schema(raw_schema, vars, options);
                     let canonical = CanonicalTableRef {
                         metalake: metalake.clone(),
@@ -536,18 +685,22 @@ pub fn sync_catalog_from_atlas_hcl_str(
                     };
                     let mut tags = BTreeSet::new();
                     tags.insert("source:atlas_hcl".to_string());
-                    tables.insert(
-                        canonical.clone(),
-                        TableMeta {
-                            table: canonical,
-                            storage: options.storage,
-                            columns,
-                            partition_keys: Vec::new(),
-                            properties: BTreeMap::new(),
-                            tags,
-                            upstream_version: None,
-                        },
-                    );
+                    let mut tmeta = TableMeta {
+                        table: canonical.clone(),
+                        storage: options.storage,
+                        columns,
+                        partition_keys: Vec::new(),
+                        properties: BTreeMap::new(),
+                        tags,
+                        upstream_version: None,
+                    };
+                    if let Some(comm) = table_comment {
+                        tmeta.set_comment(comm);
+                    }
+                    if !relations.is_empty() {
+                        tmeta.set_relations(&relations);
+                    }
+                    tables.insert(canonical, tmeta);
                 } else {
                     while !matches!(parser.peek(), Some(HclTok::LBrace) | None) {
                         parser.next();

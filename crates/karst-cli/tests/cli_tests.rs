@@ -5227,3 +5227,161 @@ JOIN internal.tenant_demo.part2_consents c ON c.patient_id = p.patient_id;
         stderr_str(&pass_out)
     );
 }
+
+#[test]
+fn cli_catalog_push_dry_run_and_catalog_export_graph_and_openlineage() {
+    let tmp = TempDir::new("karst_cli_catalog_push_export");
+    let proj_dir = tmp.path().join("proj");
+    let models_dir = proj_dir.join("models");
+    fs::create_dir_all(&models_dir).unwrap();
+
+    fs::write(
+        proj_dir.join("karst.toml"),
+        r#"[project]
+name = "catalog-cli-test"
+default_env = "prod"
+
+[defaults]
+metalake = "azra"
+catalog = "internal"
+schema = "tenant_template"
+
+[paths]
+models = "models"
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        proj_dir.join("catalog.toml"),
+        r#"[[table]]
+name = "azra.internal.tenant_template.facilities"
+storage = "doris"
+comment = "Facility directory"
+domain = "directory"
+columns = "id:VARCHAR(64):not_null, name:VARCHAR(128):not_null"
+
+[[table]]
+name = "azra.internal.tenant_template.referrals"
+storage = "doris"
+comment = "Referral records"
+domain = "navigation"
+tags = "tier:silver"
+relations = "facility_id->facilities.id(N:1)[entity=facility]"
+columns = "referral_id:VARCHAR(64):not_null, facility_id:VARCHAR(64):not_null, patient_mrn:VARCHAR(64):not_null"
+"col_comment.patient_mrn" = "Patient MRN"
+"col_tags.patient_mrn" = "classification:phi"
+"col_tags.facility_id" = "rls:servicing_facility"
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        models_dir.join("vw_facility_referrals.sql"),
+        r#"-- @karst.domain: navigation
+-- @karst.tags: tier:gold
+MODEL (
+  name internal.tenant_template.vw_facility_referrals,
+  kind VIEW,
+  description 'Aggregated referrals per facility'
+);
+SELECT
+  r.facility_id,
+  COUNT(DISTINCT r.patient_mrn) AS patient_count
+FROM internal.tenant_template.referrals AS r
+INNER JOIN internal.tenant_template.facilities AS f
+  ON r.facility_id = f.id
+GROUP BY r.facility_id;
+"#,
+    )
+    .unwrap();
+
+    let proj_str = proj_dir.to_str().unwrap();
+
+    // 1. `karst catalog-push <proj_dir> --include-sources --dry-run`
+    let push_out = run_karst(&["catalog-push", proj_str, "--include-sources", "--dry-run"]);
+    assert!(
+        push_out.status.success(),
+        "catalog-push failed:\n{}",
+        stderr_str(&push_out)
+    );
+    let push_json = parse_json(&stdout_str(&push_out)).expect("catalog-push json");
+    assert_eq!(
+        push_json.get("metalake").and_then(JsonValue::as_str),
+        Some("azra")
+    );
+    assert_eq!(
+        push_json.get("dry_run").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        push_json.get("table_count").and_then(JsonValue::as_i64),
+        Some(3)
+    );
+    let req_tags: Vec<&str> = push_json
+        .get("required_tags")
+        .and_then(JsonValue::as_array)
+        .unwrap()
+        .iter()
+        .filter_map(JsonValue::as_str)
+        .collect();
+    assert!(req_tags.contains(&"classification:phi"));
+    assert!(req_tags.contains(&"rls:servicing_facility"));
+    assert!(req_tags.contains(&"tier:gold"));
+
+    // 2. `karst catalog-export <proj_dir> --format catalog-graph`
+    let graph_out = run_karst(&["catalog-export", proj_str, "--format", "catalog-graph"]);
+    assert!(
+        graph_out.status.success(),
+        "catalog-export catalog-graph failed:\n{}",
+        stderr_str(&graph_out)
+    );
+    let graph_json = parse_json(&stdout_str(&graph_out)).expect("catalog-graph json");
+    assert_eq!(
+        graph_json.get("api_version").and_then(JsonValue::as_str),
+        Some("karst.dev/catalog-graph/v1")
+    );
+    assert_eq!(
+        graph_json
+            .get("inferred_joins")
+            .and_then(JsonValue::as_array)
+            .map(<[JsonValue]>::len),
+        Some(1)
+    );
+    assert_eq!(
+        graph_json
+            .get("declared_relations")
+            .and_then(JsonValue::as_array)
+            .map(<[JsonValue]>::len),
+        Some(2)
+    );
+
+    // 3. `karst catalog-export <proj_dir> --format openlineage --namespace azra://dvv`
+    let ol_out = run_karst(&[
+        "catalog-export",
+        proj_str,
+        "--format",
+        "openlineage",
+        "--namespace",
+        "azra://dvv",
+    ]);
+    assert!(
+        ol_out.status.success(),
+        "catalog-export openlineage failed:\n{}",
+        stderr_str(&ol_out)
+    );
+    let ol_json = parse_json(&stdout_str(&ol_out)).expect("openlineage json");
+    let events = ol_json.as_array().expect("events array");
+    assert_eq!(events.len(), 1);
+    assert_eq!(
+        events[0].get("eventType").and_then(JsonValue::as_str),
+        Some("COMPLETE")
+    );
+    assert_eq!(
+        events[0]
+            .get("job")
+            .and_then(|j| j.get("namespace"))
+            .and_then(JsonValue::as_str),
+        Some("azra://dvv")
+    );
+}

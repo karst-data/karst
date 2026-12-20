@@ -627,3 +627,199 @@ fn fast_forward_iceberg_branch_sends_assert_and_set_snapshot_ref() {
     assert!(post.body.contains("\"snapshot-id\":2002"));
     assert!(post.body.contains("\"ref-name\":\"wap_prod_epoch_1\""));
 }
+
+#[test]
+fn push_metadata_plans_ensures_tags_updates_comments_and_associates_column_tags() {
+    use karst_catalog_gravitino::plan_table_metadata_push;
+    use karst_semantics::{ColumnMeta, SemanticRelation, TableMeta};
+    use std::collections::{BTreeMap, BTreeSet};
+
+    // 1. Verify HTTP 409 TagAlreadyExistsException idempotency on `ensure_tag`.
+    let (conflict_url, conflict_log) = spawn_mock_http_server(vec![(
+        "POST",
+        "/api/metalakes/azra/tags",
+        MockRoute {
+            status: 409,
+            chunked: false,
+            body: r#"{"code":1004,"type":"TagAlreadyExistsException","message":"exists"}"#
+                .to_string(),
+        },
+    )]);
+    let conflict_client = GravitinoClient::new(&conflict_url, HttpAuth::None);
+    conflict_client
+        .ensure_tag("azra", "classification:phi", Some("HIPAA PHI"))
+        .expect("HTTP 409 must be treated as idempotent success");
+    assert_eq!(conflict_log.lock().unwrap().len(), 1);
+
+    // 2. Build a rich TableMeta and verify `plan_table_metadata_push` + `push_metadata_plans`
+    //    + `get_table` table comment + `list_column_tags`.
+    let mut tmeta = TableMeta {
+        table: CanonicalTableRef {
+            metalake: Some("azra".to_string()),
+            catalog: Some("internal".to_string()),
+            schema: Some("tenant_template".to_string()),
+            table: "referrals".to_string(),
+        },
+        storage: StorageKind::DorisInternal,
+        columns: vec![
+            ColumnMeta {
+                name: "patient_mrn".to_string(),
+                data_type: DataType::VarChar(64),
+                nullable: false,
+                comment: Some("Patient MRN".to_string()),
+                field_id: None,
+            },
+            ColumnMeta {
+                name: "status".to_string(),
+                data_type: DataType::VarChar(32),
+                nullable: false,
+                comment: Some("Workflow status".to_string()),
+                field_id: None,
+            },
+        ],
+        partition_keys: Vec::new(),
+        properties: BTreeMap::new(),
+        tags: BTreeSet::from(["tier:silver".to_string()]),
+        upstream_version: None,
+    };
+    tmeta.set_comment("Canonical oncology referrals");
+    tmeta.set_domain("clinical");
+    tmeta.set_relations(&[SemanticRelation {
+        column: "patient_mrn".to_string(),
+        target_table: "patients".to_string(),
+        target_column: "mrn".to_string(),
+        cardinality: "N:1".to_string(),
+        entity: Some("patient".to_string()),
+    }]);
+    tmeta.set_column_tags(
+        "patient_mrn",
+        &BTreeSet::from(["classification:phi".to_string()]),
+    );
+    tmeta.set_column_enum_values("status", &["ACTIVE".to_string(), "COMPLETED".to_string()]);
+
+    let plan = plan_table_metadata_push("azra", None, None, &tmeta).expect("plan push");
+    assert_eq!(
+        plan.required_tags(),
+        BTreeSet::from(["classification:phi".to_string(), "tier:silver".to_string()])
+    );
+
+    let (base_url, captured) = spawn_mock_http_server(vec![
+        (
+            "POST",
+            "/api/metalakes/azra/tags",
+            MockRoute {
+                status: 200,
+                chunked: false,
+                body: r#"{"code":0,"tag":{"name":"ok"}}"#.to_string(),
+            },
+        ),
+        (
+            "PUT",
+            "/api/metalakes/azra/catalogs/internal/schemas/tenant_template/tables/referrals",
+            MockRoute {
+                status: 200,
+                chunked: false,
+                body: r#"{"code":0,"table":{"name":"referrals"}}"#.to_string(),
+            },
+        ),
+        (
+            "POST",
+            "/api/metalakes/azra/objects/table/internal.tenant_template.referrals/tags",
+            MockRoute {
+                status: 200,
+                chunked: false,
+                body: r#"{"code":0,"names":["tier:silver"]}"#.to_string(),
+            },
+        ),
+        (
+            "POST",
+            "/api/metalakes/azra/objects/column/internal.tenant_template.referrals.patient_mrn/tags",
+            MockRoute {
+                status: 200,
+                chunked: false,
+                body: r#"{"code":0,"names":["classification:phi"]}"#.to_string(),
+            },
+        ),
+        (
+            "GET",
+            "/api/metalakes/azra/catalogs/internal/schemas/tenant_template/tables/referrals",
+            MockRoute {
+                status: 200,
+                chunked: false,
+                body: r#"{"code":0,"table":{"name":"referrals","comment":"Canonical oncology referrals","columns":[{"name":"patient_mrn","type":"varchar(64)","nullable":false,"comment":"Patient MRN"}],"properties":{"karst.domain":"clinical"}}}"#.to_string(),
+            },
+        ),
+        (
+            "GET",
+            "/api/metalakes/azra/objects/column/internal.tenant_template.referrals.patient_mrn/tags?details=true",
+            MockRoute {
+                status: 200,
+                chunked: false,
+                body: r#"{"code":0,"tags":[{"name":"classification:phi"}]}"#.to_string(),
+            },
+        ),
+    ]);
+
+    let client = GravitinoClient::new(&base_url, HttpAuth::None);
+    client
+        .push_metadata_plans(&[plan])
+        .expect("push_metadata_plans succeeds");
+
+    let fetched = client
+        .get_table(
+            "azra",
+            "internal",
+            "tenant_template",
+            "referrals",
+            StorageKind::DorisInternal,
+        )
+        .expect("get_table");
+    assert_eq!(fetched.comment(), Some("Canonical oncology referrals"));
+    assert_eq!(fetched.domain(), Some("clinical"));
+
+    let col_tags = client
+        .list_column_tags(
+            "azra",
+            "internal",
+            "tenant_template",
+            "referrals",
+            "patient_mrn",
+        )
+        .expect("list_column_tags");
+    assert!(col_tags.contains("classification:phi"));
+
+    let log = captured.lock().unwrap();
+    let tag_creates: Vec<&CapturedRequest> = log
+        .iter()
+        .filter(|r| r.method == "POST" && r.path == "/api/metalakes/azra/tags")
+        .collect();
+    assert_eq!(tag_creates.len(), 2);
+
+    let put_req = log
+        .iter()
+        .find(|r| r.method == "PUT")
+        .expect("PUT table update");
+    assert!(put_req.body.contains("\"@type\":\"updateComment\""));
+    assert!(put_req
+        .body
+        .contains("\"newComment\":\"Canonical oncology referrals\""));
+    assert!(put_req.body.contains("\"@type\":\"updateColumnComment\""));
+    assert!(put_req.body.contains("\"fieldName\":[\"patient_mrn\"]"));
+    assert!(put_req.body.contains("\"property\":\"karst.domain\""));
+    assert!(put_req.body.contains("\"property\":\"karst.relations\""));
+    assert!(put_req
+        .body
+        .contains("\"property\":\"karst.col.status.enum_values\""));
+
+    let col_tag_post = log
+        .iter()
+        .find(|r| {
+            r.method == "POST"
+                && r.path
+                    == "/api/metalakes/azra/objects/column/internal.tenant_template.referrals.patient_mrn/tags"
+        })
+        .expect("POST column tags");
+    assert!(col_tag_post
+        .body
+        .contains("\"tagsToAdd\":[\"classification:phi\"]"));
+}

@@ -2702,18 +2702,22 @@ fn phase7_contract_check_allows_safe_widening_and_blocks_breaking_changes() {
                         name: "id".to_string(),
                         data_type: Some("INT".to_string()),
                         nullable: false,
+                        ..Default::default()
                     },
                     ContractColumn {
                         name: "label".to_string(),
                         data_type: Some("VARCHAR(64)".to_string()),
                         nullable: true,
+                        ..Default::default()
                     },
                     ContractColumn {
                         name: "amount".to_string(),
                         data_type: Some("DECIMAL(10, 2)".to_string()),
                         nullable: false,
+                        ..Default::default()
                     },
                 ],
+                ..Default::default()
             },
             ContractObject {
                 name: "vw_old".to_string(),
@@ -2723,6 +2727,7 @@ fn phase7_contract_check_allows_safe_widening_and_blocks_breaking_changes() {
                 lifecycle: "deprecated".to_string(),
                 contract: "strict".to_string(),
                 output_columns: vec![],
+                ..Default::default()
             },
         ],
     };
@@ -2746,23 +2751,28 @@ fn phase7_contract_check_allows_safe_widening_and_blocks_breaking_changes() {
                     name: "id".to_string(),
                     data_type: Some("BIGINT".to_string()),
                     nullable: false,
+                    ..Default::default()
                 },
                 ContractColumn {
                     name: "label".to_string(),
                     data_type: Some("VARCHAR(128)".to_string()),
                     nullable: false,
+                    ..Default::default()
                 },
                 ContractColumn {
                     name: "amount".to_string(),
                     data_type: Some("DECIMAL(14, 4)".to_string()),
                     nullable: false,
+                    ..Default::default()
                 },
                 ContractColumn {
                     name: "extra_note".to_string(),
                     data_type: Some("STRING".to_string()),
                     nullable: true,
+                    ..Default::default()
                 },
             ],
+            ..Default::default()
         }],
     };
     let ok_report = check_contract(&baseline, &safe_next, None, false);
@@ -2787,13 +2797,16 @@ fn phase7_contract_check_allows_safe_widening_and_blocks_breaking_changes() {
                     name: "id".to_string(),
                     data_type: Some("INT".to_string()),
                     nullable: true,
+                    ..Default::default()
                 },
                 ContractColumn {
                     name: "label".to_string(),
                     data_type: Some("VARCHAR(32)".to_string()),
                     nullable: true,
+                    ..Default::default()
                 },
             ],
+            ..Default::default()
         }],
     };
     let bad_report = check_contract(&baseline, &bad_next, None, false);
@@ -3245,4 +3258,503 @@ FROM internal.tenant_${TENANT_SLUG}.patients p;
         msgs.iter().any(|m| m.contains("UUID_V7")),
         "expected UUID_V7 violation, got {diags:?}"
     );
+}
+
+#[test]
+fn proto_and_atlas_hcl_catalog_metadata_round_trips_through_catalog_toml() {
+    use karst_core::{
+        parse_catalog_toml, render_catalog_toml, sync_catalog_from_atlas_hcl_str,
+        sync_catalog_from_proto_sources, AtlasHclSyncOptions, ProtoCatalogSyncOptions,
+    };
+    use karst_semantics::{SemanticRelation, StorageKind};
+
+    let proto_src = r#"
+syntax = "proto3";
+package clinical.v1;
+
+enum ReferralStatus {
+  REFERRAL_STATUS_UNSPECIFIED = 0;
+  REFERRAL_STATUS_ACTIVE = 1;
+  REFERRAL_STATUS_COMPLETED = 2;
+}
+
+// Canonical oncology referral record with "quoted" notes.
+message ReferralRow {
+  option (proto2type.message).table = {
+    table_name: "referrals"
+    database_scope: "TENANT"
+    sync_tier: "INTERNAL_ONLY"
+    domain: "clinical"
+    tags: ["tier:silver", "domain:navigation"]
+    unique_key_columns: ["referral_id"]
+    foreign_keys: ["care_team_id -> care_teams.id [N:1] [entity=care_team]"]
+  };
+
+  // Primary referral identifier.
+  string referral_id = 1 [(proto2type.field).column = {
+    doris_type: "VARCHAR(64)"
+    is_unique_key: true
+  }];
+
+  // Patient MRN subject to HIPAA & 42 CFR Part 2.
+  string patient_mrn = 2 [(proto2type.field).column = {
+    doris_type: "VARCHAR(64)"
+    classification: DATA_CLASSIFICATION_PART2_PROTECTED
+    tags: ["classification:phi"]
+    ref: {
+      target_table: "patients"
+      target_column: "mrn"
+      cardinality: "N:1"
+      entity: "patient"
+    }
+  }];
+
+  // Servicing facility identifier used for row-level security.
+  string servicing_facility_id = 3 [(proto2type.field).column = {
+    doris_type: "VARCHAR(64)"
+    rls_dimension: RLS_DIMENSION_SERVICING_FACILITY
+    ref: {
+      target_table: "facilities"
+      target_column: "id"
+      entity: "facility"
+    }
+  }];
+
+  // Current workflow status of the referral.
+  ReferralStatus status = 4 [(proto2type.field).column = {
+    doris_type: "VARCHAR(32)"
+  }];
+
+  string care_team_id = 5 [(proto2type.field).column = {
+    doris_type: "VARCHAR(64)"
+  }];
+}
+"#;
+
+    let mut vars = BTreeMap::new();
+    vars.insert("TENANT_SLUG".to_string(), "demo".to_string());
+    let snap = sync_catalog_from_proto_sources(
+        &[proto_src],
+        &vars,
+        &ProtoCatalogSyncOptions {
+            default_metalake: Some("azra".to_string()),
+            ..ProtoCatalogSyncOptions::default()
+        },
+    )
+    .expect("proto catalog metadata syncs");
+
+    let tref = CanonicalTableRef {
+        metalake: Some("azra".to_string()),
+        catalog: Some("internal".to_string()),
+        schema: Some("tenant_demo".to_string()),
+        table: "referrals".to_string(),
+    };
+    let tbl = snap.tables.get(&tref).expect("referrals present");
+    assert_eq!(
+        tbl.comment(),
+        Some("Canonical oncology referral record with \"quoted\" notes.")
+    );
+    assert_eq!(tbl.domain(), Some("clinical"));
+    assert!(tbl.tags.contains("tier:silver"));
+    assert!(tbl.tags.contains("domain:navigation"));
+    assert_eq!(
+        tbl.column_comment("patient_mrn"),
+        Some("Patient MRN subject to HIPAA & 42 CFR Part 2.")
+    );
+    let mrn_tags = tbl.column_tags("patient_mrn");
+    assert!(mrn_tags.contains("classification:part2"));
+    assert!(mrn_tags.contains("classification:phi"));
+    let fac_tags = tbl.column_tags("servicing_facility_id");
+    assert!(fac_tags.contains("rls:servicing_facility"));
+    assert_eq!(
+        tbl.column_enum_values("status"),
+        vec!["ACTIVE".to_string(), "COMPLETED".to_string()]
+    );
+    assert_eq!(
+        tbl.column_semantic_ref("servicing_facility_id"),
+        Some(SemanticRelation {
+            column: "servicing_facility_id".to_string(),
+            target_table: "facilities".to_string(),
+            target_column: "id".to_string(),
+            cardinality: "N:1".to_string(),
+            entity: Some("facility".to_string()),
+        })
+    );
+    assert_eq!(tbl.relations().len(), 3);
+
+    // Round-trip through catalog.toml without losing any metadata.
+    let rendered_toml = render_catalog_toml(&snap);
+    let reparsed = parse_catalog_toml(&rendered_toml).expect("parse rendered catalog.toml");
+    let rt_tbl = reparsed
+        .tables
+        .get(&tref)
+        .expect("round-tripped referrals present");
+    assert_eq!(rt_tbl.comment(), tbl.comment());
+    assert_eq!(rt_tbl.domain(), tbl.domain());
+    assert_eq!(rt_tbl.tags, tbl.tags);
+    assert_eq!(rt_tbl.relations(), tbl.relations());
+    assert_eq!(
+        rt_tbl.column_comment("patient_mrn"),
+        tbl.column_comment("patient_mrn")
+    );
+    assert_eq!(
+        rt_tbl.column_tags("patient_mrn"),
+        tbl.column_tags("patient_mrn")
+    );
+    assert_eq!(
+        rt_tbl.column_tags("servicing_facility_id"),
+        tbl.column_tags("servicing_facility_id")
+    );
+    assert_eq!(
+        rt_tbl.column_enum_values("status"),
+        tbl.column_enum_values("status")
+    );
+
+    // Verify Atlas HCL table comment, column comment, and foreign_key extraction.
+    let hcl_src = r#"
+schema "tenant" {}
+
+table "encounters" {
+  schema  = schema.tenant
+  comment = "Clinical OLTP encounter rows"
+
+  column "id" {
+    null    = false
+    type    = uuid
+    comment = "Encounter primary key"
+  }
+
+  column "patient_id" {
+    null    = false
+    type    = uuid
+    comment = "FK to patients.id"
+  }
+
+  foreign_key "fk_encounters_patient" {
+    columns     = [column.patient_id]
+    ref_columns = [table.patients.column.id]
+  }
+}
+"#;
+    let hcl_snap = sync_catalog_from_atlas_hcl_str(
+        hcl_src,
+        &vars,
+        &AtlasHclSyncOptions {
+            default_metalake: Some("azra".to_string()),
+            default_catalog: Some("clinical_oltp".to_string()),
+            default_schema: None,
+            tenant_schema_prefix: None,
+            storage: StorageKind::Jdbc,
+        },
+    )
+    .expect("atlas hcl syncs");
+    let enc = hcl_snap
+        .tables
+        .get(&CanonicalTableRef {
+            metalake: Some("azra".to_string()),
+            catalog: Some("clinical_oltp".to_string()),
+            schema: Some("tenant_demo".to_string()),
+            table: "encounters".to_string(),
+        })
+        .expect("encounters table present");
+    assert_eq!(enc.comment(), Some("Clinical OLTP encounter rows"));
+    assert_eq!(enc.column_comment("patient_id"), Some("FK to patients.id"));
+    assert_eq!(
+        enc.relations(),
+        vec![SemanticRelation {
+            column: "patient_id".to_string(),
+            target_table: "patients".to_string(),
+            target_column: "id".to_string(),
+            cardinality: "N:1".to_string(),
+            entity: None,
+        }]
+    );
+}
+
+#[test]
+fn multi_hop_lineage_metadata_inheritance_bundle_contract_and_catalog_exporters() {
+    use karst_core::{
+        build_catalog_graph, compile_bundle, export_openlineage_json, parse_contract_lock_json,
+        BundleCompileOptions, ContractLock, CoreJsonValue, CATALOG_GRAPH_API_VERSION_V1,
+    };
+    use karst_semantics::SemanticRelation;
+
+    let tmp_dir =
+        std::env::temp_dir().join(format!("karst_catalog_meta_lineage_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let models_dir = tmp_dir.join("models");
+    std::fs::create_dir_all(&models_dir).unwrap();
+
+    std::fs::write(
+        tmp_dir.join("karst.toml"),
+        r#"[project]
+name = "nav-analytics"
+default_env = "prod"
+
+[defaults]
+catalog = "internal"
+schema = "tenant_demo"
+
+[paths]
+models = "models"
+"#,
+    )
+    .unwrap();
+
+    std::fs::write(
+        tmp_dir.join("catalog.toml"),
+        r#"[[table]]
+name = "internal.tenant_demo.patients"
+storage = "doris"
+comment = "Master patient index"
+domain = "clinical"
+columns = "patient_id:VARCHAR(64):not_null, mrn:VARCHAR(64):not_null"
+"col_comment.mrn" = "Medical record number"
+"col_tags.mrn" = "classification:phi"
+
+[[table]]
+name = "internal.tenant_demo.facilities"
+storage = "doris"
+comment = "Healthcare facilities"
+domain = "directory"
+columns = "id:VARCHAR(64):not_null, facility_name:VARCHAR(128):not_null"
+
+[[table]]
+name = "internal.tenant_demo.referrals"
+storage = "doris"
+comment = "Patient referrals"
+domain = "navigation"
+relations = "patient_id->patients.patient_id(N:1)[entity=patient]; servicing_facility_id->facilities.id(N:1)[entity=facility]"
+columns = "referral_id:VARCHAR(64):not_null, patient_id:VARCHAR(64):not_null, servicing_facility_id:VARCHAR(64):not_null, status:VARCHAR(32):not_null"
+"col_comment.servicing_facility_id" = "Facility delivering care"
+"col_tags.servicing_facility_id" = "rls:servicing_facility"
+"col_enums.status" = "ACTIVE, COMPLETED"
+"#,
+    )
+    .unwrap();
+
+    // Hop 1: staging view projecting renamed FK column, enum column, and scalar PHI expression.
+    std::fs::write(
+        models_dir.join("stg_referrals.sql"),
+        r#"MODEL (
+  name internal.tenant_demo.stg_referrals,
+  kind VIEW,
+  description 'Staging referrals joined with patient MRN'
+);
+SELECT
+  r.referral_id,
+  r.servicing_facility_id AS facility_id,
+  r.status,
+  UPPER(p.mrn) AS normalized_mrn
+FROM internal.tenant_demo.referrals AS r
+INNER JOIN internal.tenant_demo.patients AS p
+  ON r.patient_id = p.patient_id;
+"#,
+    )
+    .unwrap();
+
+    // Hop 2: gold KPI view joining stg_referrals with facilities and aggregating PHI MRN into a count.
+    std::fs::write(
+        models_dir.join("vw_referral_metrics.sql"),
+        r#"-- @karst.owner: pod-pai
+-- @karst.domain: navigation
+-- @karst.tags: tier:gold, bi:certified
+-- @karst.col.referral_count: Distinct patient count per facility
+MODEL (
+  name internal.tenant_demo.vw_referral_metrics,
+  kind VIEW,
+  description 'Facility referral KPIs'
+);
+SELECT
+  s.facility_id,
+  s.status,
+  COUNT(DISTINCT s.normalized_mrn) AS referral_count
+FROM internal.tenant_demo.stg_referrals AS s
+INNER JOIN internal.tenant_demo.facilities AS f
+  ON s.facility_id = f.id
+GROUP BY s.facility_id, s.status;
+"#,
+    )
+    .unwrap();
+
+    let project = load_project(&tmp_dir).expect("project loads");
+    let dag = build_dag(&project).expect("dag builds");
+    let expanded = BTreeMap::new();
+    let lineage = build_project_lineage(&project, &dag, &expanded);
+
+    // Check Hop 1 metadata & sensitivity taint propagation.
+    let stg_ref = CanonicalTableRef {
+        metalake: None,
+        catalog: Some("internal".to_string()),
+        schema: Some("tenant_demo".to_string()),
+        table: "stg_referrals".to_string(),
+    };
+    let stg_lin = lineage.models.get(&stg_ref).expect("stg_referrals lineage");
+    assert_eq!(
+        stg_lin.description.as_deref(),
+        Some("Staging referrals joined with patient MRN")
+    );
+    assert_eq!(
+        stg_lin
+            .column_comments
+            .get("facility_id")
+            .map(String::as_str),
+        Some("Facility delivering care")
+    );
+    assert!(stg_lin
+        .column_tags
+        .get("facility_id")
+        .is_some_and(|t| t.contains("rls:servicing_facility")));
+    assert_eq!(
+        stg_lin.column_enums.get("status"),
+        Some(&vec!["ACTIVE".to_string(), "COMPLETED".to_string()])
+    );
+    assert!(
+        stg_lin
+            .column_tags
+            .get("normalized_mrn")
+            .is_some_and(|t| t.contains("classification:phi")),
+        "scalar UPPER(p.mrn) must propagate classification:phi taint"
+    );
+    assert!(stg_lin.relations.contains(&SemanticRelation {
+        column: "facility_id".to_string(),
+        target_table: "facilities".to_string(),
+        target_column: "id".to_string(),
+        cardinality: "N:1".to_string(),
+        entity: Some("facility".to_string()),
+    }));
+
+    // Check Hop 2 transitive inheritance + aggregate PHI de-tainting.
+    let gold_ref = CanonicalTableRef {
+        metalake: None,
+        catalog: Some("internal".to_string()),
+        schema: Some("tenant_demo".to_string()),
+        table: "vw_referral_metrics".to_string(),
+    };
+    let gold_lin = lineage
+        .models
+        .get(&gold_ref)
+        .expect("vw_referral_metrics lineage");
+    assert_eq!(gold_lin.domain.as_deref(), Some("navigation"));
+    assert!(gold_lin.tags.contains("tier:gold"));
+    assert!(
+        gold_lin
+            .column_tags
+            .get("facility_id")
+            .is_some_and(|t| t.contains("rls:servicing_facility")),
+        "rls:servicing_facility must propagate transitively across 2 hops"
+    );
+    assert!(
+        !gold_lin
+            .column_tags
+            .get("referral_count")
+            .is_some_and(|t| t.contains("classification:phi")),
+        "COUNT(DISTINCT ...) aggregate must clear row-level classification:phi taint"
+    );
+    assert_eq!(
+        gold_lin
+            .column_comments
+            .get("referral_count")
+            .map(String::as_str),
+        Some("Distinct patient count per facility")
+    );
+
+    // BundleManifest & ContractLock round-trip check.
+    let bundle =
+        compile_bundle(&project, None, None, &BundleCompileOptions::default()).expect("bundle");
+    let gold_obj = bundle
+        .manifest
+        .objects
+        .iter()
+        .find(|o| o.name == "vw_referral_metrics")
+        .expect("vw_referral_metrics in manifest");
+    assert_eq!(
+        gold_obj.description.as_deref(),
+        Some("Facility referral KPIs")
+    );
+    assert_eq!(gold_obj.domain.as_deref(), Some("navigation"));
+    assert_eq!(gold_obj.tags, vec!["bi:certified", "tier:gold"]);
+    let fac_col = gold_obj
+        .output_columns
+        .iter()
+        .find(|c| c.name == "facility_id")
+        .unwrap();
+    assert_eq!(fac_col.tags, vec!["rls:servicing_facility"]);
+    assert!(!fac_col.origins.is_empty());
+
+    let lock = ContractLock::from_bundle(&bundle);
+    let lock_json = lock.to_pretty_json();
+    let reparsed_lock = parse_contract_lock_json(&lock_json).expect("reparse ContractLock");
+    assert_eq!(reparsed_lock, lock);
+
+    // CatalogGraph & OpenLineage v2 exporters check.
+    let graph = build_catalog_graph(&project, &lineage);
+    assert_eq!(
+        graph.get("api_version").and_then(CoreJsonValue::as_str),
+        Some(CATALOG_GRAPH_API_VERSION_V1)
+    );
+    let joins = graph
+        .get("inferred_joins")
+        .and_then(CoreJsonValue::as_array)
+        .expect("inferred_joins array");
+    assert!(
+        joins.iter().any(|j| {
+            j.get("model").and_then(CoreJsonValue::as_str)
+                == Some("internal.tenant_demo.vw_referral_metrics")
+                && j.get("left_table").and_then(CoreJsonValue::as_str)
+                    == Some("internal.tenant_demo.stg_referrals")
+                && j.get("left_column").and_then(CoreJsonValue::as_str) == Some("facility_id")
+                && j.get("right_table").and_then(CoreJsonValue::as_str)
+                    == Some("internal.tenant_demo.facilities")
+                && j.get("right_column").and_then(CoreJsonValue::as_str) == Some("id")
+        }),
+        "expected inferred join edge s.facility_id = f.id in {joins:?}"
+    );
+
+    let ol = export_openlineage_json(&project, &lineage, "azra://doris");
+    let ol_events = ol.as_array().expect("OpenLineage RunEvent array");
+    assert_eq!(ol_events.len(), 2);
+    let gold_ev = ol_events
+        .iter()
+        .find(|e| {
+            e.get("job")
+                .and_then(|j| j.get("name"))
+                .and_then(CoreJsonValue::as_str)
+                == Some("internal.tenant_demo.vw_referral_metrics")
+        })
+        .expect("vw_referral_metrics RunEvent");
+    let facets = gold_ev
+        .get("outputs")
+        .and_then(CoreJsonValue::as_array)
+        .and_then(|a| a.first())
+        .and_then(|d| d.get("facets"))
+        .expect("output dataset facets");
+    assert_eq!(
+        facets
+            .get("documentation")
+            .and_then(|d| d.get("description"))
+            .and_then(CoreJsonValue::as_str),
+        Some("Facility referral KPIs")
+    );
+    let ref_cnt_tr = facets
+        .get("columnLineage")
+        .and_then(|cl| cl.get("fields"))
+        .and_then(|f| f.get("referral_count"))
+        .and_then(|rc| rc.get("inputFields"))
+        .and_then(CoreJsonValue::as_array)
+        .and_then(|a| a.first())
+        .and_then(|inf| inf.get("transformations"))
+        .and_then(CoreJsonValue::as_array)
+        .and_then(|a| a.first())
+        .expect("referral_count transformation");
+    assert_eq!(
+        ref_cnt_tr.get("type").and_then(CoreJsonValue::as_str),
+        Some("INDIRECT")
+    );
+    assert_eq!(
+        ref_cnt_tr.get("subtype").and_then(CoreJsonValue::as_str),
+        Some("AGGREGATION")
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
 }

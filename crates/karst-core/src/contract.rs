@@ -4,26 +4,38 @@ use std::collections::BTreeMap;
 
 use karst_semantics::{
     classify_model_diff, is_safe_type_widening, parse_data_type, types_equivalent_for_target,
-    ChangeCategory, ColumnMeta, DataType, ModelSnapshotSummary, StorageTarget,
+    ChangeCategory, ColumnMeta, DataType, ModelSnapshotSummary, SemanticRelation, StorageTarget,
 };
 
-use crate::bundle::CompiledBundle;
+use crate::bundle::{
+    column_origin_to_json, parse_column_origin_json, parse_semantic_relation_json,
+    semantic_relation_to_json, ColumnLineageOrigin, CompiledBundle,
+};
 use crate::json::{parse_json, JsonValue};
 
 pub const CONTRACT_LOCK_API_VERSION_V1: &str = "karst.dev/contract-lock/v1";
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ContractColumn {
     pub name: String,
     pub data_type: Option<String>,
     pub nullable: bool,
+    pub comment: Option<String>,
+    pub tags: Vec<String>,
+    pub enum_values: Vec<String>,
+    pub origins: Vec<ColumnLineageOrigin>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ContractObject {
     pub name: String,
     pub fqn: String,
     pub kind: String,
+    pub owner: Option<String>,
+    pub description: Option<String>,
+    pub domain: Option<String>,
+    pub tags: Vec<String>,
+    pub relationships: Vec<SemanticRelation>,
     pub tier: String,
     pub lifecycle: String,
     pub contract: String,
@@ -48,6 +60,11 @@ impl ContractLock {
                 name: obj.name.clone(),
                 fqn: obj.fqn.clone(),
                 kind: obj.kind.clone(),
+                owner: obj.owner.clone(),
+                description: obj.description.clone(),
+                domain: obj.domain.clone(),
+                tags: obj.tags.clone(),
+                relationships: obj.relationships.clone(),
                 tier: obj.tier.clone(),
                 lifecycle: obj.lifecycle.clone(),
                 contract: obj.contract.clone(),
@@ -58,6 +75,10 @@ impl ContractLock {
                         name: c.name.clone(),
                         data_type: c.data_type.clone(),
                         nullable: c.nullable,
+                        comment: c.comment.clone(),
+                        tags: c.tags.clone(),
+                        enum_values: c.enum_values.clone(),
+                        origins: c.origins.clone(),
                     })
                     .collect(),
             })
@@ -84,6 +105,32 @@ impl ContractLock {
                 m.insert("name".to_string(), JsonValue::String(o.name.clone()));
                 m.insert("fqn".to_string(), JsonValue::String(o.fqn.clone()));
                 m.insert("kind".to_string(), JsonValue::String(o.kind.clone()));
+                if let Some(owner) = &o.owner {
+                    m.insert("owner".to_string(), JsonValue::String(owner.clone()));
+                }
+                if let Some(desc) = &o.description {
+                    m.insert("description".to_string(), JsonValue::String(desc.clone()));
+                }
+                if let Some(dom) = &o.domain {
+                    m.insert("domain".to_string(), JsonValue::String(dom.clone()));
+                }
+                if !o.tags.is_empty() {
+                    m.insert(
+                        "tags".to_string(),
+                        JsonValue::Array(o.tags.iter().cloned().map(JsonValue::String).collect()),
+                    );
+                }
+                if !o.relationships.is_empty() {
+                    m.insert(
+                        "relationships".to_string(),
+                        JsonValue::Array(
+                            o.relationships
+                                .iter()
+                                .map(semantic_relation_to_json)
+                                .collect(),
+                        ),
+                    );
+                }
                 m.insert("tier".to_string(), JsonValue::String(o.tier.clone()));
                 m.insert(
                     "lifecycle".to_string(),
@@ -106,6 +153,37 @@ impl ContractLock {
                                 .map_or(JsonValue::Null, |s| JsonValue::String(s.to_string())),
                         );
                         cm.insert("nullable".to_string(), JsonValue::Bool(c.nullable));
+                        if let Some(comm) = &c.comment {
+                            cm.insert("comment".to_string(), JsonValue::String(comm.clone()));
+                        }
+                        if !c.tags.is_empty() {
+                            cm.insert(
+                                "tags".to_string(),
+                                JsonValue::Array(
+                                    c.tags.iter().cloned().map(JsonValue::String).collect(),
+                                ),
+                            );
+                        }
+                        if !c.enum_values.is_empty() {
+                            cm.insert(
+                                "enum_values".to_string(),
+                                JsonValue::Array(
+                                    c.enum_values
+                                        .iter()
+                                        .cloned()
+                                        .map(JsonValue::String)
+                                        .collect(),
+                                ),
+                            );
+                        }
+                        if !c.origins.is_empty() {
+                            cm.insert(
+                                "origins".to_string(),
+                                JsonValue::Array(
+                                    c.origins.iter().map(column_origin_to_json).collect(),
+                                ),
+                            );
+                        }
                         JsonValue::Object(cm)
                     })
                     .collect();
@@ -153,6 +231,40 @@ pub fn parse_contract_lock_json(raw: &str) -> Result<ContractLock, String> {
             .and_then(JsonValue::as_str)
             .unwrap_or("view")
             .to_string();
+        let owner = item
+            .get("owner")
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let description = item
+            .get("description")
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let domain = item
+            .get("domain")
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let tags = item
+            .get("tags")
+            .and_then(JsonValue::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(JsonValue::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let relationships = item
+            .get("relationships")
+            .and_then(JsonValue::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(parse_semantic_relation_json)
+                    .collect()
+            })
+            .unwrap_or_default();
         let tier = item
             .get("tier")
             .and_then(JsonValue::as_str)
@@ -191,16 +303,55 @@ pub fn parse_contract_lock_json(raw: &str) -> Result<ContractLock, String> {
                 .get("nullable")
                 .and_then(JsonValue::as_bool)
                 .unwrap_or(true);
+            let comment = cval
+                .get("comment")
+                .and_then(JsonValue::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let ctags = cval
+                .get("tags")
+                .and_then(JsonValue::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(JsonValue::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let enum_values = cval
+                .get("enum_values")
+                .and_then(JsonValue::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(JsonValue::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let origins = cval
+                .get("origins")
+                .and_then(JsonValue::as_array)
+                .map(|arr| arr.iter().filter_map(parse_column_origin_json).collect())
+                .unwrap_or_default();
             output_columns.push(ContractColumn {
                 name: cname,
                 data_type: ctype,
                 nullable,
+                comment,
+                tags: ctags,
+                enum_values,
+                origins,
             });
         }
         objects.push(ContractObject {
             name,
             fqn,
             kind,
+            owner,
+            description,
+            domain,
+            tags,
+            relationships,
             tier,
             lifecycle,
             contract,

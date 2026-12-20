@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use karst_semantics::{
     lowercase_preserving_template_vars, parse_data_type, CanonicalTableRef, CatalogSnapshot,
-    ColumnMeta, StorageKind, TableMeta,
+    ColumnMeta, SemanticRelation, StorageKind, TableMeta,
 };
 
 #[derive(Default)]
@@ -12,8 +12,14 @@ struct RawTableBlock {
     name: Option<String>,
     storage: Option<String>,
     upstream_version: Option<String>,
+    comment: Option<String>,
+    domain: Option<String>,
+    relations: Vec<SemanticRelation>,
     tags: BTreeSet<String>,
     columns: Vec<String>,
+    col_comments: BTreeMap<String, String>,
+    col_tags: BTreeMap<String, BTreeSet<String>>,
+    col_enums: BTreeMap<String, Vec<String>>,
 }
 
 /// Parse an offline `catalog.toml` file containing `[[table]]` definitions.
@@ -52,13 +58,23 @@ pub fn parse_catalog_toml(source: &str) -> Result<CatalogSnapshot, String> {
                 line_idx + 1
             ));
         };
-        let key = raw_key.trim();
+        let key_owned = unquote(raw_key.trim());
+        let key = key_owned.trim();
         let val = unquote(raw_val.trim());
 
         match key {
             "name" => blk.name = Some(val),
             "storage" => blk.storage = Some(val),
             "upstream_version" => blk.upstream_version = Some(val),
+            "comment" => blk.comment = Some(val),
+            "domain" => blk.domain = Some(val),
+            "relations" => {
+                for item in val.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+                    if let Some(rel) = SemanticRelation::parse(item) {
+                        blk.relations.push(rel);
+                    }
+                }
+            }
             "tags" => {
                 for tag in val.split(',').map(str::trim).filter(|t| !t.is_empty()) {
                     blk.tags.insert(tag.to_string());
@@ -68,6 +84,40 @@ pub fn parse_catalog_toml(source: &str) -> Result<CatalogSnapshot, String> {
                 for spec in split_outside_delims(&val) {
                     if !spec.is_empty() {
                         blk.columns.push(spec);
+                    }
+                }
+            }
+            _ if key.starts_with("col_comment.") => {
+                let col = key["col_comment.".len()..].trim().to_ascii_lowercase();
+                if !col.is_empty() && !val.trim().is_empty() {
+                    blk.col_comments.insert(col, val);
+                }
+            }
+            _ if key.starts_with("col_tags.") => {
+                let col = key["col_tags.".len()..].trim().to_ascii_lowercase();
+                if !col.is_empty() {
+                    let set: BTreeSet<String> = val
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .collect();
+                    if !set.is_empty() {
+                        blk.col_tags.insert(col, set);
+                    }
+                }
+            }
+            _ if key.starts_with("col_enums.") => {
+                let col = key["col_enums.".len()..].trim().to_ascii_lowercase();
+                if !col.is_empty() {
+                    let vals: Vec<String> = val
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .collect();
+                    if !vals.is_empty() {
+                        blk.col_enums.insert(col, vals);
                     }
                 }
             }
@@ -102,21 +152,39 @@ pub fn parse_catalog_toml(source: &str) -> Result<CatalogSnapshot, String> {
 
         let mut columns = Vec::with_capacity(blk.columns.len());
         for col_spec in &blk.columns {
-            columns.push(parse_column_spec(col_spec)?);
+            let mut c = parse_column_spec(col_spec)?;
+            if let Some(comm) = blk.col_comments.get(&c.name.to_ascii_lowercase()) {
+                c.comment = Some(comm.clone());
+            }
+            columns.push(c);
         }
 
-        tables.insert(
-            table.clone(),
-            TableMeta {
-                table,
-                storage,
-                columns,
-                partition_keys: Vec::new(),
-                properties: BTreeMap::new(),
-                tags: blk.tags,
-                upstream_version: blk.upstream_version,
-            },
-        );
+        let mut meta = TableMeta {
+            table: table.clone(),
+            storage,
+            columns,
+            partition_keys: Vec::new(),
+            properties: BTreeMap::new(),
+            tags: blk.tags,
+            upstream_version: blk.upstream_version,
+        };
+        if let Some(comm) = blk.comment {
+            meta.set_comment(comm);
+        }
+        if let Some(dom) = blk.domain {
+            meta.set_domain(dom);
+        }
+        if !blk.relations.is_empty() {
+            meta.set_relations(&blk.relations);
+        }
+        for (col, tset) in &blk.col_tags {
+            meta.set_column_tags(col, tset);
+        }
+        for (col, evals) in &blk.col_enums {
+            meta.set_column_enum_values(col, evals);
+        }
+
+        tables.insert(table, meta);
     }
 
     Ok(CatalogSnapshot { tables })
@@ -143,11 +211,26 @@ pub fn render_catalog_toml(snapshot: &CatalogSnapshot) -> String {
         };
         let _ = writeln!(out, "storage = \"{storage_str}\"");
         if let Some(ver) = &meta.upstream_version {
-            let _ = writeln!(out, "upstream_version = \"{ver}\"");
+            let _ = writeln!(out, "upstream_version = \"{}\"", escape_toml_str(ver));
+        }
+        if let Some(comm) = meta.comment() {
+            let _ = writeln!(out, "comment = \"{}\"", escape_toml_str(comm));
+        }
+        if let Some(dom) = meta.domain() {
+            let _ = writeln!(out, "domain = \"{}\"", escape_toml_str(dom));
+        }
+        let rels = meta.relations();
+        if !rels.is_empty() {
+            let encoded: Vec<String> = rels.iter().map(SemanticRelation::encode).collect();
+            let _ = writeln!(
+                out,
+                "relations = \"{}\"",
+                escape_toml_str(&encoded.join("; "))
+            );
         }
         if !meta.tags.is_empty() {
             let tags: Vec<&str> = meta.tags.iter().map(String::as_str).collect();
-            let _ = writeln!(out, "tags = \"{}\"", tags.join(", "));
+            let _ = writeln!(out, "tags = \"{}\"", escape_toml_str(&tags.join(", ")));
         }
         let cols: Vec<String> = meta
             .columns
@@ -158,6 +241,40 @@ pub fn render_catalog_toml(snapshot: &CatalogSnapshot) -> String {
             })
             .collect();
         let _ = writeln!(out, "columns = \"{}\"", cols.join(", "));
+        for col in &meta.columns {
+            if let Some(comm) = col
+                .comment
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let _ = writeln!(
+                    out,
+                    "col_comment.{} = \"{}\"",
+                    col.name,
+                    escape_toml_str(comm)
+                );
+            }
+            let ctags = meta.column_tags(&col.name);
+            if !ctags.is_empty() {
+                let joined: Vec<&str> = ctags.iter().map(String::as_str).collect();
+                let _ = writeln!(
+                    out,
+                    "col_tags.{} = \"{}\"",
+                    col.name,
+                    escape_toml_str(&joined.join(", "))
+                );
+            }
+            let cenums = meta.column_enum_values(&col.name);
+            if !cenums.is_empty() {
+                let _ = writeln!(
+                    out,
+                    "col_enums.{} = \"{}\"",
+                    col.name,
+                    escape_toml_str(&cenums.join(", "))
+                );
+            }
+        }
     }
     out
 }
@@ -261,6 +378,10 @@ fn strip_comment(line: &str) -> &str {
     let bytes = line.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
+        if in_double && bytes[i] == b'\\' {
+            i += 2;
+            continue;
+        }
         match bytes[i] {
             b'"' if !in_single => in_double = !in_double,
             b'\'' if !in_double => in_single = !in_single,
@@ -272,10 +393,46 @@ fn strip_comment(line: &str) -> &str {
     line
 }
 
+fn escape_toml_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
 fn unquote(s: &str) -> String {
-    if s.len() >= 2
-        && ((s.starts_with('"') && s.ends_with('"')) || (s.starts_with('\'') && s.ends_with('\'')))
-    {
+    if s.len() >= 2 && s.starts_with('"') && s.ends_with('"') {
+        let inner = &s[1..s.len() - 1];
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        while let Some(ch) = chars.next() {
+            if ch == '\\' {
+                match chars.next() {
+                    Some('n') => out.push('\n'),
+                    Some('r') => out.push('\r'),
+                    Some('t') => out.push('\t'),
+                    Some('"') => out.push('"'),
+                    Some('\\') => out.push('\\'),
+                    Some(other) => {
+                        out.push('\\');
+                        out.push(other);
+                    }
+                    None => out.push('\\'),
+                }
+            } else {
+                out.push(ch);
+            }
+        }
+        out
+    } else if s.len() >= 2 && s.starts_with('\'') && s.ends_with('\'') {
         s[1..s.len() - 1].to_string()
     } else {
         s.to_string()

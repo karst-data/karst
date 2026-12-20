@@ -4,7 +4,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use karst_net::TlsConfig;
-use karst_semantics::{CanonicalTableRef, CatalogSnapshot, ColumnMeta, StorageKind, TableMeta};
+use karst_semantics::{
+    CanonicalTableRef, CatalogSnapshot, ColumnMeta, SemanticRelation, StorageKind, TableMeta,
+};
 
 use crate::http::{HttpAuth, HttpClient};
 use crate::json::{parse_json, JsonValue};
@@ -38,12 +40,20 @@ impl CatalogInfo {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TableUpdate {
     UpdateComment(String),
-    SetProperty { property: String, value: String },
+    UpdateColumnComment {
+        field_name: Vec<String>,
+        new_comment: String,
+    },
+    SetProperty {
+        property: String,
+        value: String,
+    },
     RemoveProperty(String),
 }
 
 impl TableUpdate {
-    fn to_json(&self) -> JsonValue {
+    #[must_use]
+    pub fn to_json(&self) -> JsonValue {
         let mut map = BTreeMap::new();
         match self {
             Self::UpdateComment(comment) => {
@@ -52,6 +62,23 @@ impl TableUpdate {
                     JsonValue::String("updateComment".to_string()),
                 );
                 map.insert("newComment".to_string(), JsonValue::String(comment.clone()));
+            }
+            Self::UpdateColumnComment {
+                field_name,
+                new_comment,
+            } => {
+                map.insert(
+                    "@type".to_string(),
+                    JsonValue::String("updateColumnComment".to_string()),
+                );
+                map.insert(
+                    "fieldName".to_string(),
+                    JsonValue::Array(field_name.iter().cloned().map(JsonValue::String).collect()),
+                );
+                map.insert(
+                    "newComment".to_string(),
+                    JsonValue::String(new_comment.clone()),
+                );
             }
             Self::SetProperty { property, value } => {
                 map.insert(
@@ -71,6 +98,171 @@ impl TableUpdate {
         }
         JsonValue::Object(map)
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TableMetadataPushPlan {
+    pub metalake: String,
+    pub catalog: String,
+    pub schema: String,
+    pub table: String,
+    pub updates: Vec<TableUpdate>,
+    pub table_tags: Vec<String>,
+    pub column_tags: BTreeMap<String, Vec<String>>,
+}
+
+impl TableMetadataPushPlan {
+    #[must_use]
+    pub fn required_tags(&self) -> BTreeSet<String> {
+        let mut out: BTreeSet<String> = self.table_tags.iter().cloned().collect();
+        for ctags in self.column_tags.values() {
+            out.extend(ctags.iter().cloned());
+        }
+        out
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.updates.is_empty() && self.table_tags.is_empty() && self.column_tags.is_empty()
+    }
+
+    #[must_use]
+    pub fn to_json_value(&self) -> JsonValue {
+        let mut m = BTreeMap::new();
+        m.insert(
+            "metalake".to_string(),
+            JsonValue::String(self.metalake.clone()),
+        );
+        m.insert(
+            "catalog".to_string(),
+            JsonValue::String(self.catalog.clone()),
+        );
+        m.insert("schema".to_string(), JsonValue::String(self.schema.clone()));
+        m.insert("table".to_string(), JsonValue::String(self.table.clone()));
+        m.insert(
+            "updates".to_string(),
+            JsonValue::Array(self.updates.iter().map(TableUpdate::to_json).collect()),
+        );
+        m.insert(
+            "table_tags".to_string(),
+            JsonValue::Array(
+                self.table_tags
+                    .iter()
+                    .cloned()
+                    .map(JsonValue::String)
+                    .collect(),
+            ),
+        );
+        let mut ctags_obj = BTreeMap::new();
+        for (col, tags) in &self.column_tags {
+            ctags_obj.insert(
+                col.clone(),
+                JsonValue::Array(tags.iter().cloned().map(JsonValue::String).collect()),
+            );
+        }
+        m.insert("column_tags".to_string(), JsonValue::Object(ctags_obj));
+        JsonValue::Object(m)
+    }
+}
+
+/// Build a deterministic `TableMetadataPushPlan` translating a `TableMeta` (table/column
+/// comments, domain, semantic relations, enum values, and table/column tags) into
+/// Gravitino REST updates and tag associations.
+pub fn plan_table_metadata_push(
+    metalake: &str,
+    default_catalog: Option<&str>,
+    default_schema: Option<&str>,
+    meta: &TableMeta,
+) -> Result<TableMetadataPushPlan, String> {
+    let ml = metalake.trim();
+    if ml.is_empty() {
+        return Err("Gravitino metadata push requires a non-empty `metalake`".to_string());
+    }
+    let catalog = meta
+        .table
+        .catalog
+        .as_deref()
+        .or(default_catalog)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            format!(
+                "table `{}` is missing `catalog` for Gravitino push",
+                meta.table.display_fqn()
+            )
+        })?
+        .to_string();
+    let schema = meta
+        .table
+        .schema
+        .as_deref()
+        .or(default_schema)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            format!(
+                "table `{}` is missing `schema` for Gravitino push",
+                meta.table.display_fqn()
+            )
+        })?
+        .to_string();
+
+    let mut updates = Vec::new();
+    if let Some(comm) = meta.comment() {
+        updates.push(TableUpdate::UpdateComment(comm.to_string()));
+    }
+    if let Some(dom) = meta.domain() {
+        updates.push(TableUpdate::SetProperty {
+            property: "karst.domain".to_string(),
+            value: dom.to_string(),
+        });
+    }
+    let rels = meta.relations();
+    if !rels.is_empty() {
+        let encoded: Vec<String> = rels.iter().map(SemanticRelation::encode).collect();
+        updates.push(TableUpdate::SetProperty {
+            property: "karst.relations".to_string(),
+            value: encoded.join("; "),
+        });
+    }
+
+    let mut column_tags = BTreeMap::new();
+    for col in &meta.columns {
+        if let Some(ccomm) = col
+            .comment
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            updates.push(TableUpdate::UpdateColumnComment {
+                field_name: vec![col.name.clone()],
+                new_comment: ccomm.to_string(),
+            });
+        }
+        let evals = meta.column_enum_values(&col.name);
+        if !evals.is_empty() {
+            updates.push(TableUpdate::SetProperty {
+                property: format!("karst.col.{}.enum_values", col.name.to_ascii_lowercase()),
+                value: evals.join(", "),
+            });
+        }
+        let ctags: Vec<String> = meta.column_tags(&col.name).into_iter().collect();
+        if !ctags.is_empty() {
+            column_tags.insert(col.name.clone(), ctags);
+        }
+    }
+
+    let table_tags: Vec<String> = meta.tags.iter().cloned().collect();
+
+    Ok(TableMetadataPushPlan {
+        metalake: ml.to_string(),
+        catalog,
+        schema,
+        table: meta.table.table.clone(),
+        updates,
+        table_tags,
+        column_tags,
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -248,8 +440,12 @@ impl GravitinoClient {
 
         let partition_keys = extract_partition_keys(tbl.get("partitioning"));
         let properties = extract_string_map(tbl.get("properties"));
+        let table_comment = tbl
+            .get("comment")
+            .and_then(JsonValue::as_str)
+            .map(str::to_string);
 
-        Ok(TableMeta {
+        let mut meta = TableMeta {
             table: CanonicalTableRef {
                 metalake: Some(metalake.to_ascii_lowercase()),
                 catalog: Some(catalog.to_ascii_lowercase()),
@@ -262,7 +458,11 @@ impl GravitinoClient {
             properties,
             tags: BTreeSet::new(),
             upstream_version: None,
-        })
+        };
+        if let Some(comm) = table_comment {
+            meta.set_comment(comm);
+        }
+        Ok(meta)
     }
 
     /// Endpoint 4: `GET /api/metalakes/{ml}/objects/table/{fullName}/tags?details=true`
@@ -294,6 +494,145 @@ impl GravitinoClient {
             }
         }
         Ok(tags)
+    }
+
+    /// List tags attached to a specific column:
+    /// `GET /api/metalakes/{ml}/objects/column/{cat}.{sch}.{tbl}.{col}/tags?details=true`
+    pub fn list_column_tags(
+        &self,
+        metalake: &str,
+        catalog: &str,
+        schema: &str,
+        table: &str,
+        column: &str,
+    ) -> Result<BTreeSet<String>, String> {
+        let full_name = format!("{catalog}.{schema}.{table}.{column}");
+        let url = format!(
+            "{}/api/metalakes/{metalake}/objects/column/{full_name}/tags?details=true",
+            self.base_url
+        );
+        let json = self.get_json(&url)?;
+        Ok(parse_tags_response(&json))
+    }
+
+    /// List all defined tags in a metalake (`GET /api/metalakes/{ml}/tags`).
+    pub fn list_metalake_tags(&self, metalake: &str) -> Result<BTreeSet<String>, String> {
+        let url = format!("{}/api/metalakes/{metalake}/tags", self.base_url);
+        let json = self.get_json(&url)?;
+        Ok(parse_tags_response(&json))
+    }
+
+    /// Idempotently create a tag in `metalake` (`POST /api/metalakes/{ml}/tags`).
+    /// HTTP 409 (`TagAlreadyExistsException`) is treated as success.
+    pub fn ensure_tag(
+        &self,
+        metalake: &str,
+        name: &str,
+        comment: Option<&str>,
+    ) -> Result<(), String> {
+        let url = format!("{}/api/metalakes/{metalake}/tags", self.base_url);
+        let mut body = BTreeMap::new();
+        body.insert("name".to_string(), JsonValue::String(name.to_string()));
+        if let Some(c) = comment {
+            body.insert("comment".to_string(), JsonValue::String(c.to_string()));
+        }
+        let payload = JsonValue::Object(body).to_json_string();
+        let resp = self
+            .http
+            .request("POST", &url, &[], Some(payload.as_bytes()))?;
+        if resp.status == 409 {
+            return Ok(());
+        }
+        if resp.status >= 400 {
+            return Err(format!(
+                "Gravitino POST `{url}` returned HTTP {}: {}",
+                resp.status,
+                String::from_utf8_lossy(&resp.body)
+            ));
+        }
+        Ok(())
+    }
+
+    /// Associate and/or disassociate tags on a Gravitino metadata object
+    /// (`object_type`: `"table"` or `"column"`, `full_name`: `cat.sch.tbl` or `cat.sch.tbl.col`).
+    pub fn associate_object_tags(
+        &self,
+        metalake: &str,
+        object_type: &str,
+        full_name: &str,
+        tags_to_add: &[String],
+        tags_to_remove: &[String],
+    ) -> Result<(), String> {
+        if tags_to_add.is_empty() && tags_to_remove.is_empty() {
+            return Ok(());
+        }
+        let url = format!(
+            "{}/api/metalakes/{metalake}/objects/{object_type}/{full_name}/tags",
+            self.base_url
+        );
+        let mut body = BTreeMap::new();
+        body.insert(
+            "tagsToAdd".to_string(),
+            JsonValue::Array(tags_to_add.iter().cloned().map(JsonValue::String).collect()),
+        );
+        body.insert(
+            "tagsToRemove".to_string(),
+            JsonValue::Array(
+                tags_to_remove
+                    .iter()
+                    .cloned()
+                    .map(JsonValue::String)
+                    .collect(),
+            ),
+        );
+        let payload = JsonValue::Object(body).to_json_string();
+        let resp = self
+            .http
+            .request("POST", &url, &[], Some(payload.as_bytes()))?;
+        if resp.status >= 400 {
+            return Err(format!(
+                "Gravitino POST `{url}` returned HTTP {}: {}",
+                resp.status,
+                String::from_utf8_lossy(&resp.body)
+            ));
+        }
+        Ok(())
+    }
+
+    /// Execute a single `TableMetadataPushPlan` against Gravitino `:8090`.
+    pub fn push_table_metadata(&self, plan: &TableMetadataPushPlan) -> Result<(), String> {
+        self.push_metadata_plans(std::slice::from_ref(plan))
+    }
+
+    /// Execute a batch of `TableMetadataPushPlan`s against Gravitino `:8090`, ensuring each
+    /// distinct metalake tag once before updating table/column comments, properties, and tag links.
+    pub fn push_metadata_plans(&self, plans: &[TableMetadataPushPlan]) -> Result<(), String> {
+        let mut tags_by_metalake: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
+        for p in plans {
+            tags_by_metalake
+                .entry(p.metalake.as_str())
+                .or_default()
+                .extend(p.required_tags());
+        }
+        for (ml, tags) in tags_by_metalake {
+            for tag in tags {
+                self.ensure_tag(ml, &tag, None)?;
+            }
+        }
+        for p in plans {
+            if !p.updates.is_empty() {
+                self.update_table(&p.metalake, &p.catalog, &p.schema, &p.table, &p.updates)?;
+            }
+            let tbl_fqn = format!("{}.{}.{}", p.catalog, p.schema, p.table);
+            if !p.table_tags.is_empty() {
+                self.associate_object_tags(&p.metalake, "table", &tbl_fqn, &p.table_tags, &[])?;
+            }
+            for (col, ctags) in &p.column_tags {
+                let col_fqn = format!("{tbl_fqn}.{col}");
+                self.associate_object_tags(&p.metalake, "column", &col_fqn, ctags, &[])?;
+            }
+        }
+        Ok(())
     }
 
     /// Endpoint 5: `PUT /api/metalakes/{ml}/catalogs/{cat}/schemas/{sch}/tables/{tbl}`
@@ -670,6 +1009,24 @@ fn parse_iceberg_table_snapshot(json: &JsonValue) -> IcebergTableSnapshot {
         refs,
         field_ids,
     }
+}
+
+fn parse_tags_response(json: &JsonValue) -> BTreeSet<String> {
+    let mut tags = BTreeSet::new();
+    if let Some(arr) = json.get("tags").and_then(JsonValue::as_array) {
+        for item in arr {
+            if let Some(name) = item.get("name").and_then(JsonValue::as_str) {
+                tags.insert(name.to_string());
+            }
+        }
+    } else if let Some(arr) = json.get("names").and_then(JsonValue::as_array) {
+        for item in arr {
+            if let Some(name) = item.as_str() {
+                tags.insert(name.to_string());
+            }
+        }
+    }
+    tags
 }
 
 fn extract_string_map(val: Option<&JsonValue>) -> BTreeMap<String, String> {

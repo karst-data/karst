@@ -10,10 +10,13 @@ use karst_adapter_doris::{
     sync_catalog_from_ddl_dirs_with_options, sync_doris_schema, DdlCatalogSyncOptions, DriftStatus,
     StreamLoadConfig, StreamLoadFormat, TlsConfig, TlsMode,
 };
-use karst_catalog_gravitino::{GravitinoClient, HttpAuth, JsonValue};
+use karst_catalog_gravitino::{
+    plan_table_metadata_push, GravitinoClient, HttpAuth, JsonValue, TableMetadataPushPlan,
+};
 use karst_core::{
-    build_dry_run_plan, build_dry_run_plan_with_options, diff_catalog_snapshots_with_ignore,
-    diff_table_against_contract, load_project_with_vars, parse_catalog_toml, render_catalog_toml,
+    build_dag, build_dry_run_plan, build_dry_run_plan_with_options, build_project_lineage,
+    diff_catalog_snapshots_with_ignore, diff_table_against_contract, expand_query,
+    load_project_with_vars, parse_catalog_toml, parse_core_json, render_catalog_toml,
     sync_catalog_from_atlas_hcl_dirs, sync_catalog_from_proto_dirs, AtlasHclSyncOptions,
     ContractDriftReport, ExternalMacroEvaluator, MacroContext, PlanOptions,
     ProtoCatalogSyncOptions,
@@ -23,7 +26,9 @@ use karst_exec::{
     extract_temporal_step_requests, format_connected_event, populate_state_plan_options,
     query_attribution_comment, TemporalStepRequest,
 };
-use karst_semantics::{CatalogSnapshot, StorageKind};
+use karst_semantics::{
+    CanonicalTableRef, CatalogSnapshot, ColumnMeta, DataType, StorageKind, TableMeta,
+};
 use karst_state::open_state_store;
 use karst_syntax::ast::StorageSpec;
 
@@ -322,6 +327,447 @@ pub(crate) fn cmd_catalog_sync(flags: &[String]) {
             );
         }
         None => print!("{rendered}"),
+    }
+}
+
+pub(crate) fn cmd_catalog_push(flags: &[String]) {
+    let mut project_dir: Option<String> = None;
+    let mut gravitino_url: Option<String> = None;
+    let mut ddl_dirs: Vec<String> = Vec::new();
+    let mut atlas_hcl_dirs: Vec<String> = Vec::new();
+    let mut proto_dirs: Vec<String> = Vec::new();
+    let mut vars: BTreeMap<String, String> = BTreeMap::new();
+    let mut env_override: Option<String> = None;
+    let mut metalake: Option<String> = None;
+    let mut catalog: Option<String> = None;
+    let mut schema: Option<String> = None;
+    let mut iceberg_catalogs: BTreeSet<String> = BTreeSet::new();
+    let mut jdbc_catalog: Option<String> = None;
+    let mut include_sources = false;
+    let mut dry_run = false;
+    let mut json_output = false;
+    let mut user: Option<String> = None;
+    let mut token: Option<String> = None;
+    let mut tls_mode = TlsMode::Disable;
+    let mut ca_cert: Option<String> = None;
+    let mut oauth_token_url: Option<String> = None;
+    let mut oauth_client_id: Option<String> = None;
+    let mut oauth_client_secret: Option<String> = None;
+    let mut oauth_scope: Option<String> = None;
+    let mut out_path: Option<String> = None;
+
+    let mut i = 0;
+    while i < flags.len() {
+        let flag = flags[i].as_str();
+        if !flag.starts_with('-') {
+            if project_dir.is_some() {
+                eprintln!("error: unexpected positional argument `{flag}`");
+                process::exit(2);
+            }
+            project_dir = Some(flag.to_string());
+            i += 1;
+            continue;
+        }
+        let next_val = || {
+            flags.get(i + 1).cloned().unwrap_or_else(|| {
+                eprintln!("error: `{flag}` requires a value");
+                process::exit(2);
+            })
+        };
+        match flag {
+            "--project" => {
+                project_dir = Some(next_val());
+                i += 2;
+            }
+            "--gravitino" => {
+                gravitino_url = Some(next_val());
+                i += 2;
+            }
+            "--ddl-dir" => {
+                ddl_dirs.push(next_val());
+                i += 2;
+            }
+            "--atlas-hcl-dir" => {
+                atlas_hcl_dirs.push(next_val());
+                i += 2;
+            }
+            "--proto-dir" => {
+                proto_dirs.push(next_val());
+                i += 2;
+            }
+            "--env" => {
+                env_override = Some(next_val());
+                i += 2;
+            }
+            "--var" => {
+                let pair = next_val();
+                parse_var_arg(&pair, &mut vars);
+                i += 2;
+            }
+            "--iceberg-catalog" => {
+                iceberg_catalogs.insert(next_val().to_ascii_lowercase());
+                i += 2;
+            }
+            "--jdbc-catalog" => {
+                jdbc_catalog = Some(next_val().to_ascii_lowercase());
+                i += 2;
+            }
+            "--metalake" => {
+                metalake = Some(next_val());
+                i += 2;
+            }
+            "--catalog" => {
+                catalog = Some(next_val());
+                i += 2;
+            }
+            "--schema" => {
+                schema = Some(next_val());
+                i += 2;
+            }
+            "--include-sources" => {
+                include_sources = true;
+                i += 1;
+            }
+            "--dry-run" => {
+                dry_run = true;
+                i += 1;
+            }
+            "--json" => {
+                json_output = true;
+                i += 1;
+            }
+            "--user" => {
+                user = Some(next_val());
+                i += 2;
+            }
+            "--token" => {
+                token = Some(next_val());
+                i += 2;
+            }
+            "--tls-mode" => {
+                let raw = next_val();
+                tls_mode = TlsMode::parse(&raw).unwrap_or_else(|e| {
+                    eprintln!("error: invalid `--tls-mode`: {e}");
+                    process::exit(2);
+                });
+                i += 2;
+            }
+            "--ca-cert" => {
+                ca_cert = Some(next_val());
+                i += 2;
+            }
+            "--oauth-token-url" => {
+                oauth_token_url = Some(next_val());
+                i += 2;
+            }
+            "--oauth-client-id" => {
+                oauth_client_id = Some(next_val());
+                i += 2;
+            }
+            "--oauth-client-secret" => {
+                oauth_client_secret = Some(next_val());
+                i += 2;
+            }
+            "--oauth-scope" => {
+                oauth_scope = Some(next_val());
+                i += 2;
+            }
+            "--out" => {
+                out_path = Some(next_val());
+                i += 2;
+            }
+            other => {
+                eprintln!("error: unknown flag `{other}`");
+                process::exit(2);
+            }
+        }
+    }
+
+    let has_offline = !ddl_dirs.is_empty() || !atlas_hcl_dirs.is_empty() || !proto_dirs.is_empty();
+    if project_dir.is_none() && !has_offline {
+        eprintln!(
+            "error: `catalog-push` requires `<project_dir>` (or `--project <dir>`) and/or `--proto-dir`, `--atlas-hcl-dir`, `--ddl-dir`"
+        );
+        process::exit(2);
+    }
+    if !dry_run && gravitino_url.is_none() {
+        eprintln!("error: `catalog-push` requires `--gravitino <url>` unless `--dry-run` is set");
+        process::exit(2);
+    }
+
+    let mut project_default_metalake: Option<String> = None;
+    let mut project_default_catalog: Option<String> = None;
+    let mut project_default_schema: Option<String> = None;
+    let mut targets: BTreeMap<CanonicalTableRef, TableMeta> = BTreeMap::new();
+
+    if let Some(proj_path) = &project_dir {
+        let project = load_project_with_vars(Path::new(proj_path), env_override.as_deref(), &vars)
+            .unwrap_or_else(|errs| {
+                for e in errs {
+                    eprintln!("{e}");
+                }
+                process::exit(1);
+            });
+        project_default_metalake.clone_from(&project.config.default_metalake);
+        project_default_catalog.clone_from(&project.config.default_catalog);
+        project_default_schema.clone_from(&project.config.default_schema);
+
+        let dag = build_dag(&project).unwrap_or_else(|errs| {
+            for e in errs {
+                eprintln!("dag error: {e}");
+            }
+            process::exit(1);
+        });
+
+        let mut expanded_queries = BTreeMap::new();
+        for m in &project.models {
+            if let Some(q) = &m.def.query {
+                let ctx = MacroContext::default_for_env(
+                    &project.config.default_env,
+                    &m.canonical_name.display_fqn(),
+                );
+                let (eq, _) = expand_query(q, &project.macros, &ctx).unwrap_or_else(|errs| {
+                    for e in errs {
+                        eprintln!("macro error: {e}");
+                    }
+                    process::exit(1);
+                });
+                expanded_queries.insert(m.canonical_name.clone(), eq);
+            }
+        }
+
+        let lineage = build_project_lineage(&project, &dag, &expanded_queries);
+
+        if include_sources {
+            for (tref, tmeta) in &project.catalog.tables {
+                targets.insert(tref.clone(), tmeta.clone());
+            }
+        }
+
+        for m in &project.models {
+            let storage = match &m.def.header.storage {
+                Some(StorageSpec::Iceberg(_)) => StorageKind::Iceberg,
+                _ => StorageKind::DorisInternal,
+            };
+            if let Some(lin) = lineage.models.get(&m.canonical_name) {
+                let cols: Vec<ColumnMeta> = lin
+                    .columns
+                    .iter()
+                    .map(|c| ColumnMeta {
+                        name: c.name.clone(),
+                        data_type: c.data_type.clone().unwrap_or(DataType::String),
+                        nullable: c.nullable,
+                        comment: lin.column_comments.get(&c.name).cloned(),
+                        field_id: None,
+                    })
+                    .collect();
+                let mut tmeta = TableMeta {
+                    table: m.canonical_name.clone(),
+                    storage,
+                    columns: cols,
+                    partition_keys: Vec::new(),
+                    properties: BTreeMap::new(),
+                    tags: lin.tags.clone(),
+                    upstream_version: None,
+                };
+                if let Some(desc) = &lin.description {
+                    tmeta.set_comment(desc.clone());
+                }
+                if let Some(dom) = &lin.domain {
+                    tmeta.set_domain(dom.clone());
+                }
+                if !lin.relations.is_empty() {
+                    tmeta.set_relations(&lin.relations);
+                }
+                for (col_name, ctags) in &lin.column_tags {
+                    tmeta.set_column_tags(col_name, ctags);
+                }
+                for (col_name, cenums) in &lin.column_enums {
+                    tmeta.set_column_enum_values(col_name, cenums);
+                }
+                targets.insert(m.canonical_name.clone(), tmeta);
+            }
+        }
+    }
+
+    let resolved_metalake = metalake
+        .or(project_default_metalake)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| {
+            eprintln!("error: `catalog-push` requires `--metalake <ml>` (or `defaults.metalake` in `karst.toml`)");
+            process::exit(2);
+        });
+    let eff_catalog = catalog.or(project_default_catalog);
+    let eff_schema = schema.or(project_default_schema);
+
+    if has_offline {
+        let doris_cat = eff_catalog.as_deref().unwrap_or("internal").to_string();
+        if !proto_dirs.is_empty() {
+            let ice_cat = iceberg_catalogs
+                .iter()
+                .next()
+                .cloned()
+                .unwrap_or_else(|| "azra_lake".to_string());
+            let proto_opts = ProtoCatalogSyncOptions {
+                default_metalake: Some(resolved_metalake.clone()),
+                doris_catalog: doris_cat.clone(),
+                iceberg_catalog: ice_cat,
+                default_schema: eff_schema.clone(),
+            };
+            let path_refs: Vec<&Path> = proto_dirs.iter().map(Path::new).collect();
+            let snap = sync_catalog_from_proto_dirs(&path_refs, &vars, &proto_opts).unwrap_or_else(
+                |errs| {
+                    for e in errs {
+                        eprintln!("proto catalog-push error: {e}");
+                    }
+                    process::exit(1);
+                },
+            );
+            targets.extend(snap.tables);
+        }
+
+        if !ddl_dirs.is_empty() {
+            let opts = DdlCatalogSyncOptions {
+                default_metalake: Some(resolved_metalake.clone()),
+                default_catalog: Some(doris_cat),
+                default_schema: eff_schema.clone(),
+                iceberg_catalogs,
+            };
+            let path_refs: Vec<&Path> = ddl_dirs.iter().map(Path::new).collect();
+            let snap = sync_catalog_from_ddl_dirs_with_options(&path_refs, &vars, &opts)
+                .unwrap_or_else(|errs| {
+                    for e in errs {
+                        eprintln!("ddl catalog-push error: {e}");
+                    }
+                    process::exit(1);
+                });
+            targets.extend(snap.tables);
+        }
+
+        if !atlas_hcl_dirs.is_empty() {
+            let hcl_opts = AtlasHclSyncOptions {
+                default_metalake: Some(resolved_metalake.clone()),
+                default_catalog: Some(jdbc_catalog.unwrap_or_else(|| "clinical_oltp".to_string())),
+                default_schema: eff_schema.clone(),
+                tenant_schema_prefix: None,
+                storage: StorageKind::Jdbc,
+            };
+            let path_refs: Vec<&Path> = atlas_hcl_dirs.iter().map(Path::new).collect();
+            let snap = sync_catalog_from_atlas_hcl_dirs(&path_refs, &vars, &hcl_opts)
+                .unwrap_or_else(|errs| {
+                    for e in errs {
+                        eprintln!("atlas-hcl catalog-push error: {e}");
+                    }
+                    process::exit(1);
+                });
+            targets.extend(snap.tables);
+        }
+    }
+
+    let mut plans: Vec<TableMetadataPushPlan> = Vec::new();
+    let mut required_tags: BTreeSet<String> = BTreeSet::new();
+    for tmeta in targets.values() {
+        let plan = plan_table_metadata_push(
+            &resolved_metalake,
+            eff_catalog.as_deref(),
+            eff_schema.as_deref(),
+            tmeta,
+        )
+        .unwrap_or_else(|e| {
+            eprintln!("catalog-push planning error: {e}");
+            process::exit(1);
+        });
+        if !plan.is_empty() {
+            required_tags.extend(plan.required_tags());
+            plans.push(plan);
+        }
+    }
+    plans.sort_by(|a, b| {
+        (&a.metalake, &a.catalog, &a.schema, &a.table).cmp(&(
+            &b.metalake,
+            &b.catalog,
+            &b.schema,
+            &b.table,
+        ))
+    });
+
+    if !dry_run {
+        let url = gravitino_url.expect("checked gravitino_url above");
+        let auth = if let Some(tok_url) = oauth_token_url {
+            let (Some(cid), Some(csec)) = (oauth_client_id, oauth_client_secret) else {
+                eprintln!(
+                    "error: `--oauth-token-url` requires `--oauth-client-id` and `--oauth-client-secret`"
+                );
+                process::exit(2);
+            };
+            HttpAuth::OAuth2ClientCredentials {
+                token_url: tok_url,
+                client_id: cid,
+                client_secret: csec,
+                scope: oauth_scope,
+            }
+        } else {
+            match (token, user) {
+                (Some(t), _) => HttpAuth::Bearer(t),
+                (None, Some(u)) => HttpAuth::Simple(u),
+                (None, None) => HttpAuth::None,
+            }
+        };
+
+        let client = GravitinoClient::new(url, auth).with_tls(TlsConfig {
+            mode: tls_mode,
+            ca_cert_path: ca_cert,
+            ..TlsConfig::default()
+        });
+        if let Err(e) = client.push_metadata_plans(&plans) {
+            eprintln!("catalog-push error: {e}");
+            process::exit(1);
+        }
+    }
+
+    let mut root = BTreeMap::new();
+    root.insert(
+        "metalake".to_string(),
+        JsonValue::String(resolved_metalake.clone()),
+    );
+    root.insert("dry_run".to_string(), JsonValue::Bool(dry_run));
+    root.insert(
+        "table_count".to_string(),
+        JsonValue::Int(i64::try_from(plans.len()).unwrap_or(i64::MAX)),
+    );
+    root.insert(
+        "required_tags".to_string(),
+        JsonValue::Array(required_tags.into_iter().map(JsonValue::String).collect()),
+    );
+    root.insert(
+        "plans".to_string(),
+        JsonValue::Array(
+            plans
+                .iter()
+                .map(TableMetadataPushPlan::to_json_value)
+                .collect(),
+        ),
+    );
+    let compact = JsonValue::Object(root).to_json_string();
+    let pretty = parse_core_json(&compact).map_or_else(|_| compact, |v| v.to_pretty_json_string());
+
+    if let Some(path) = out_path {
+        fs::write(&path, format!("{pretty}\n")).unwrap_or_else(|e| {
+            eprintln!("error writing `{path}`: {e}");
+            process::exit(1);
+        });
+        println!(
+            "{} {} table metadata plan(s) for metalake `{resolved_metalake}` -> {path}",
+            if dry_run { "Planned" } else { "Pushed" },
+            plans.len()
+        );
+    } else if dry_run || json_output {
+        println!("{pretty}");
+    } else {
+        println!(
+            "Pushed metadata for {} table(s) to Gravitino metalake `{resolved_metalake}`",
+            plans.len()
+        );
     }
 }
 
