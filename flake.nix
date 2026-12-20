@@ -15,7 +15,7 @@
         packages = {
           default = pkgs.rustPlatform.buildRustPackage {
             pname = "karst";
-            version = "0.4.4";
+            version = "0.4.5";
             src = ./.;
             cargoLock.lockFile = ./Cargo.lock;
             cargoBuildFlags = [ "-p" "karst-cli" ];
