@@ -253,7 +253,7 @@ pub fn execute_plan_locally(
                     let upper = s.to_ascii_uppercase();
                     if upper.contains("ADD COLUMN")
                         || upper.contains("DROP COLUMN")
-                        || upper.contains("MODIFY COLUMN")
+                        || (upper.contains("MODIFY COLUMN") && !is_comment_only_modify_column(&s))
                     {
                         triggers_schema_job = true;
                     }
@@ -1368,5 +1368,106 @@ fn step_model_name(step: &PlanStep) -> &str {
         PlanStep::RunFullRefresh(s) => &s.model,
         PlanStep::RunIntervalBatch(s) => &s.model,
         PlanStep::PromoteEnvironment { env, .. } => env,
+    }
+}
+
+fn is_comment_only_modify_column(sql: &str) -> bool {
+    let upper = sql.to_ascii_uppercase();
+    let Some(idx) = upper.find("MODIFY COLUMN") else {
+        return false;
+    };
+    if sql[..idx].contains(',') {
+        return false;
+    }
+    let rest = sql[idx + "MODIFY COLUMN".len()..].trim_start();
+    let after_ident = if let Some(inner) = rest.strip_prefix('`') {
+        let mut chars = inner.char_indices().peekable();
+        let mut end = None;
+        while let Some((i, ch)) = chars.next() {
+            if ch == '`' {
+                if chars.peek().is_some_and(|&(_, next)| next == '`') {
+                    chars.next();
+                    continue;
+                }
+                end = Some(i + 1);
+                break;
+            }
+        }
+        let Some(end) = end else {
+            return false;
+        };
+        &inner[end..]
+    } else {
+        let end = rest
+            .find(|c: char| c.is_ascii_whitespace())
+            .unwrap_or(rest.len());
+        if end == 0 {
+            return false;
+        }
+        &rest[end..]
+    };
+    let after_ident = after_ident.trim_start();
+    if after_ident
+        .get(..7)
+        .is_none_or(|kw| !kw.eq_ignore_ascii_case("COMMENT"))
+    {
+        return false;
+    }
+    let tail = &after_ident[7..];
+    if !tail.starts_with(|c: char| c.is_ascii_whitespace()) {
+        return false;
+    }
+    let lit = tail.trim_start();
+    let mut chars = lit.char_indices().peekable();
+    let Some((_, quote @ ('\'' | '"'))) = chars.next() else {
+        return false;
+    };
+    while let Some((i, ch)) = chars.next() {
+        if ch == '\\' {
+            chars.next();
+            continue;
+        }
+        if ch == quote {
+            if chars.peek().is_some_and(|&(_, next)| next == quote) {
+                chars.next();
+                continue;
+            }
+            let after_lit = lit[i + quote.len_utf8()..].trim();
+            return after_lit.is_empty() || after_lit == ";";
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_comment_only_modify_column;
+
+    #[test]
+    fn detects_comment_only_modify_column() {
+        assert!(is_comment_only_modify_column(
+            "ALTER TABLE db.t MODIFY COLUMN id COMMENT 'Primary key ID';"
+        ));
+        assert!(is_comment_only_modify_column(
+            "ALTER TABLE db.t MODIFY COLUMN `nct_id` COMMENT \"e.g. \\\"NCT06123456\\\"\";"
+        ));
+        assert!(is_comment_only_modify_column(
+            "alter table db.t modify column id comment ''"
+        ));
+        assert!(!is_comment_only_modify_column(
+            "ALTER TABLE db.t MODIFY COLUMN id VARCHAR(64) COMMENT 'Primary key ID';"
+        ));
+        assert!(!is_comment_only_modify_column(
+            "ALTER TABLE db.t MODIFY COLUMN id VARCHAR(64) NOT NULL;"
+        ));
+        assert!(!is_comment_only_modify_column(
+            "ALTER TABLE db.t MODIFY COLUMN comment VARCHAR(64);"
+        ));
+        assert!(!is_comment_only_modify_column(
+            "ALTER TABLE db.t MODIFY COLUMN id COMMENT 'pk', MODIFY COLUMN name VARCHAR(64);"
+        ));
+        assert!(!is_comment_only_modify_column(
+            "ALTER TABLE db.t MODIFY x INT, MODIFY COLUMN id COMMENT 'pk';"
+        ));
     }
 }

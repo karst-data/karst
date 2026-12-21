@@ -1651,3 +1651,106 @@ PROPERTIES ("inverted_index_storage_format" = "V3");
     .expect("drift check succeeds");
     assert_eq!(drift.status, DriftStatus::NoDrift, "{drift:?}");
 }
+
+#[test]
+fn replay_comment_only_modify_comment_and_modify_column_preserves_types_and_provenance() {
+    use karst_adapter_doris::{sync_migrations_root, DdlCatalogSyncOptions};
+    use karst_semantics::{CanonicalTableRef, DataType};
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(1);
+    let root = std::env::temp_dir().join(format!("karst_comment_only_mod_{nanos}"));
+    let chain = root.join("svc/migrations");
+    fs::create_dir_all(&chain).unwrap();
+
+    fs::write(
+        chain.join("20261201000000_baseline.sql"),
+        r#"
+CREATE TABLE internal.tenant_${TENANT_SLUG}.patients (
+    id VARCHAR(64) NOT NULL,
+    nct_id VARCHAR(32) NULL COMMENT 'old note'
+)
+UNIQUE KEY(id)
+DISTRIBUTED BY HASH(id) BUCKETS 8;
+"#,
+    )
+    .unwrap();
+    fs::write(
+        chain.join("20261202000000_add_comments.sql"),
+        r#"
+ALTER TABLE internal.tenant_${TENANT_SLUG}.patients MODIFY COMMENT 'Table description';
+ALTER TABLE internal.tenant_${TENANT_SLUG}.patients MODIFY COLUMN id COMMENT 'Primary key ID';
+ALTER TABLE internal.tenant_${TENANT_SLUG}.patients MODIFY COLUMN nct_id COMMENT "e.g. \"NCT06123456\"";
+"#,
+    )
+    .unwrap();
+
+    let opts = DdlCatalogSyncOptions {
+        default_metalake: None,
+        default_catalog: Some("internal".to_string()),
+        default_schema: None,
+        iceberg_catalogs: BTreeSet::new(),
+    };
+
+    let (snap, prov) =
+        sync_migrations_root(&root, &BTreeMap::new(), &opts).expect("comment replay succeeds");
+
+    let patients_ref = CanonicalTableRef {
+        metalake: None,
+        catalog: Some("internal".to_string()),
+        schema: Some("tenant_${TENANT_SLUG}".to_string()),
+        table: "patients".to_string(),
+    };
+    let meta = snap.tables.get(&patients_ref).expect("patients table");
+    assert_eq!(meta.comment(), Some("Table description"));
+    assert_eq!(meta.columns[0].name, "id");
+    assert_eq!(meta.columns[0].data_type, DataType::VarChar(64));
+    assert!(!meta.columns[0].nullable);
+    assert_eq!(meta.columns[0].comment.as_deref(), Some("Primary key ID"));
+    assert_eq!(meta.columns[1].name, "nct_id");
+    assert_eq!(meta.columns[1].data_type, DataType::VarChar(32));
+    assert!(meta.columns[1].nullable);
+    assert_eq!(
+        meta.columns[1].comment.as_deref(),
+        Some(r#"e.g. "NCT06123456""#)
+    );
+
+    let p_prov = prov.lookup(&patients_ref).expect("patients provenance");
+    assert_eq!(
+        p_prov.column_versions.get("id").map(String::as_str),
+        Some("20261201000000")
+    );
+    assert_eq!(
+        p_prov.column_versions.get("nct_id").map(String::as_str),
+        Some("20261201000000")
+    );
+
+    // Clearing comments with empty string resets them to None without bumping provenance.
+    fs::write(
+        chain.join("20261203000000_clear_comments.sql"),
+        r#"
+ALTER TABLE internal.tenant_${TENANT_SLUG}.patients MODIFY COMMENT '';
+ALTER TABLE internal.tenant_${TENANT_SLUG}.patients MODIFY COLUMN id COMMENT '';
+"#,
+    )
+    .unwrap();
+
+    let (snap2, prov2) =
+        sync_migrations_root(&root, &BTreeMap::new(), &opts).expect("clear replay succeeds");
+    let meta2 = snap2.tables.get(&patients_ref).expect("patients table");
+    assert_eq!(meta2.comment(), None);
+    assert_eq!(meta2.columns[0].data_type, DataType::VarChar(64));
+    assert!(!meta2.columns[0].nullable);
+    assert_eq!(meta2.columns[0].comment, None);
+
+    let p_prov2 = prov2.lookup(&patients_ref).expect("patients provenance");
+    assert_eq!(
+        p_prov2.column_versions.get("id").map(String::as_str),
+        Some("20261201000000")
+    );
+
+    let _ = fs::remove_dir_all(root);
+}

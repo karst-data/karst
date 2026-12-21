@@ -255,6 +255,48 @@ fn parse_sql_ident(s: &str) -> Option<(String, &str)> {
     Some((s[..end].to_string(), &s[end..]))
 }
 
+fn parse_sql_string_literal(s: &str) -> Option<(String, &str)> {
+    let s = strip_leading_sql_comments_and_ws(s);
+    let mut chars = s.char_indices().peekable();
+    let (_, quote) = chars.next()?;
+    if quote != '\'' && quote != '"' {
+        return None;
+    }
+    let mut out = String::new();
+    while let Some((idx, ch)) = chars.next() {
+        if ch == '\\' {
+            if let Some((_, esc)) = chars.next() {
+                match esc {
+                    'n' => out.push('\n'),
+                    'r' => out.push('\r'),
+                    't' => out.push('\t'),
+                    '\\' => out.push('\\'),
+                    '\'' => out.push('\''),
+                    '"' => out.push('"'),
+                    other => {
+                        out.push('\\');
+                        out.push(other);
+                    }
+                }
+                continue;
+            }
+            return None;
+        }
+        if ch == quote {
+            if let Some(&(_, next)) = chars.peek() {
+                if next == quote {
+                    chars.next();
+                    out.push(quote);
+                    continue;
+                }
+            }
+            return Some((out, &s[idx + quote.len_utf8()..]));
+        }
+        out.push(ch);
+    }
+    None
+}
+
 fn unquote_ident_token(tok: &str) -> Option<String> {
     parse_sql_ident(tok).and_then(|(ident, rem)| rem.trim().is_empty().then_some(ident))
 }
@@ -654,7 +696,31 @@ fn apply_alter_action(
     }
 
     if let Some(after_modify) = starts_with_keyword_ci(action, "MODIFY") {
+        if let Some(after_comment) = starts_with_keyword_ci(after_modify, "COMMENT") {
+            if let Some((comment, _)) = parse_sql_string_literal(after_comment) {
+                table.set_comment(comment);
+            }
+            return;
+        }
         if let Some(after_col) = starts_with_keyword_ci(after_modify, "COLUMN") {
+            if let Some((col_name, after_col_name)) = parse_sql_ident(after_col) {
+                if let Some(after_comment) = starts_with_keyword_ci(after_col_name, "COMMENT") {
+                    if let Some((comment, _)) = parse_sql_string_literal(after_comment) {
+                        if let Some(col) = table
+                            .columns
+                            .iter_mut()
+                            .find(|c| c.name.eq_ignore_ascii_case(&col_name))
+                        {
+                            col.comment = if comment.is_empty() {
+                                None
+                            } else {
+                                Some(comment)
+                            };
+                        }
+                    }
+                    return;
+                }
+            }
             let (col_def_sql, pos) = strip_trailing_alter_clauses(after_col);
             if let Some(updated) = parse_alter_column_defs(col_def_sql).into_iter().next() {
                 if let Some(idx) = table
