@@ -215,6 +215,25 @@ impl<'a> Lexer<'a> {
         let mut out = String::new();
         let mut closed = false;
         while let Some(ch) = self.peek_char() {
+            if quote == b'"' && ch == '\\' {
+                self.pos += 1;
+                if let Some(esc) = self.peek_char() {
+                    self.pos += esc.len_utf8();
+                    match esc {
+                        'n' => out.push('\n'),
+                        'r' => out.push('\r'),
+                        't' => out.push('\t'),
+                        '\\' => out.push('\\'),
+                        '"' => out.push('"'),
+                        other => {
+                            out.push('\\');
+                            out.push(other);
+                        }
+                    }
+                    continue;
+                }
+                break;
+            }
             if ch == quote as char {
                 self.pos += 1;
                 if self.peek_byte() == Some(quote) {

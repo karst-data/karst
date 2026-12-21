@@ -784,3 +784,51 @@ FROM t;";
     let grouped_norm = normalize_sql("SELECT a AND (b OR c) FROM t;");
     assert_ne!(ungrouped_norm.value, grouped_norm.value);
 }
+
+#[test]
+fn lexes_backslash_escapes_in_double_quoted_strings() {
+    use karst_syntax::lexer::tokenize;
+    use karst_syntax::token::TokenKind;
+
+    let cases = [
+        (r#""e.g. \"NCT06123456\"""#, r#"e.g. "NCT06123456""#),
+        (r#""path\\to\\file""#, r"path\to\file"),
+    ];
+
+    for (input, expected) in cases {
+        let lexed = tokenize(input);
+        assert!(
+            lexed.diagnostics.is_empty(),
+            "unexpected diagnostics for {input}: {:?}",
+            lexed.diagnostics
+        );
+        let non_eof: Vec<_> = lexed
+            .tokens
+            .iter()
+            .filter(|t| !matches!(t.kind, TokenKind::Eof))
+            .collect();
+        assert_eq!(
+            non_eof.len(),
+            1,
+            "expected 1 token for {input}: {non_eof:?}"
+        );
+        assert_eq!(
+            non_eof[0].kind,
+            TokenKind::QuotedIdent {
+                value: expected.to_string(),
+                quote: '"',
+            }
+        );
+    }
+
+    // Backtick-quoted identifiers must still treat backslashes literally.
+    let bt = tokenize(r"`a\b`");
+    assert!(bt.diagnostics.is_empty(), "{:?}", bt.diagnostics);
+    assert_eq!(
+        bt.tokens[0].kind,
+        TokenKind::QuotedIdent {
+            value: r"a\b".to_string(),
+            quote: '`',
+        }
+    );
+}
