@@ -1851,11 +1851,18 @@ fn target_catalogs_for_scope(
             Some("terminology_rag".to_string()),
             StorageKind::DorisInternal,
         )],
-        "GLOBAL_TELEMETRY" => vec![(
-            Some(iceberg_catalog),
-            Some("telemetry".to_string()),
-            StorageKind::Iceberg,
-        )],
+        "GLOBAL_TELEMETRY" => {
+            let schema = Some("telemetry".to_string());
+            if internal_only {
+                vec![(
+                    Some(options.doris_catalog.to_ascii_lowercase()),
+                    schema,
+                    StorageKind::DorisInternal,
+                )]
+            } else {
+                vec![(Some(iceberg_catalog), schema, StorageKind::Iceberg)]
+            }
+        }
         "GLOBAL_PLATFORM" => {
             let schema = if !tmeta.database_name.trim().is_empty() {
                 Some(tmeta.database_name.trim().to_ascii_lowercase())
@@ -2106,4 +2113,115 @@ pub fn sync_catalog_from_proto_dir(
     options: &ProtoCatalogSyncOptions,
 ) -> Result<CatalogSnapshot, Vec<String>> {
     sync_catalog_from_proto_dirs(&[path], vars, options)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn global_telemetry_honors_internal_only_sync_tier() {
+        let proto = r#"
+syntax = "proto3";
+package azra.telemetry.v1;
+
+message ModelEvalTelemetry {
+  option (azra.common.v1.table_meta) = {
+    table_name: "model_eval_telemetry"
+    database_scope: LAKEHOUSE_DATABASE_SCOPE_GLOBAL_TELEMETRY
+    sync_tier: LAKEHOUSE_SYNC_TIER_INTERNAL_ONLY
+  };
+  string eval_id = 1 [(azra.common.v1.column_meta) = {
+    doris_type: "VARCHAR(64)"
+    iceberg_type: "STRING"
+    nullable: false
+  }];
+}
+"#;
+        let snap = sync_catalog_from_proto_sources(
+            &[proto],
+            &BTreeMap::new(),
+            &ProtoCatalogSyncOptions::default(),
+        )
+        .expect("global telemetry internal-only proto syncs");
+
+        let doris_key = CanonicalTableRef {
+            metalake: None,
+            catalog: Some("internal".to_string()),
+            schema: Some("telemetry".to_string()),
+            table: "model_eval_telemetry".to_string(),
+        };
+        let ice_key = CanonicalTableRef {
+            metalake: None,
+            catalog: Some("azra_lake".to_string()),
+            schema: Some("telemetry".to_string()),
+            table: "model_eval_telemetry".to_string(),
+        };
+        let tbl = snap
+            .tables
+            .get(&doris_key)
+            .expect("internal.telemetry.model_eval_telemetry present");
+        assert_eq!(tbl.storage, StorageKind::DorisInternal);
+        assert!(!snap.tables.contains_key(&ice_key));
+    }
+
+    #[test]
+    fn global_telemetry_defaults_to_iceberg_when_not_internal_only() {
+        let proto = r#"
+syntax = "proto3";
+package azra.telemetry.v1;
+
+message MonthlyTelemetry {
+  option (azra.common.v1.table_meta) = {
+    table_name: "monthly_telemetry"
+    database_scope: LAKEHOUSE_DATABASE_SCOPE_GLOBAL_TELEMETRY
+    sync_tier: LAKEHOUSE_SYNC_TIER_MONTHLY_PARTITIONED
+  };
+  string event_id = 1 [(azra.common.v1.column_meta) = {
+    doris_type: "VARCHAR(64)"
+    iceberg_type: "STRING"
+    nullable: false
+  }];
+}
+
+message UnspecifiedTierTelemetry {
+  option (azra.common.v1.table_meta) = {
+    table_name: "unspecified_tier_telemetry"
+    database_scope: LAKEHOUSE_DATABASE_SCOPE_GLOBAL_TELEMETRY
+  };
+  string event_id = 1 [(azra.common.v1.column_meta) = {
+    doris_type: "VARCHAR(64)"
+    iceberg_type: "STRING"
+    nullable: false
+  }];
+}
+"#;
+        let snap = sync_catalog_from_proto_sources(
+            &[proto],
+            &BTreeMap::new(),
+            &ProtoCatalogSyncOptions::default(),
+        )
+        .expect("global telemetry iceberg proto syncs");
+
+        for table_name in ["monthly_telemetry", "unspecified_tier_telemetry"] {
+            let ice_key = CanonicalTableRef {
+                metalake: None,
+                catalog: Some("azra_lake".to_string()),
+                schema: Some("telemetry".to_string()),
+                table: table_name.to_string(),
+            };
+            let doris_key = CanonicalTableRef {
+                metalake: None,
+                catalog: Some("internal".to_string()),
+                schema: Some("telemetry".to_string()),
+                table: table_name.to_string(),
+            };
+            let tbl = snap
+                .tables
+                .get(&ice_key)
+                .unwrap_or_else(|| panic!("azra_lake.telemetry.{table_name} present"));
+            assert_eq!(tbl.storage, StorageKind::Iceberg);
+            assert!(!snap.tables.contains_key(&doris_key));
+        }
+    }
 }

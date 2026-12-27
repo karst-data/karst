@@ -749,7 +749,7 @@ pub(crate) fn cmd_catalog_push(flags: &[String]) {
         ),
     );
     let compact = JsonValue::Object(root).to_json_string();
-    let pretty = parse_core_json(&compact).map_or_else(|_| compact, |v| v.to_pretty_json_string());
+    let pretty = parse_core_json(&compact).map_or(compact, |v| v.to_pretty_json_string());
 
     if let Some(path) = out_path {
         fs::write(&path, format!("{pretty}\n")).unwrap_or_else(|e| {
