@@ -88,6 +88,20 @@ fn create_table_to_table_meta(
 
     match create_stmt.storage {
         Some(StorageSpec::Doris(d)) => {
+            if let Some(km) = d.key_model {
+                if km.key_type == karst_syntax::ast::DorisKeyType::Unique && !km.columns.is_empty()
+                {
+                    let ordered: Vec<String> = km
+                        .columns
+                        .iter()
+                        .map(|c| c.value.trim().trim_matches('`').to_ascii_lowercase())
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    if !ordered.is_empty() {
+                        properties.insert("unique_key_columns".to_string(), ordered.join(","));
+                    }
+                }
+            }
             for (k, v) in d.properties {
                 properties.insert(k, v);
             }

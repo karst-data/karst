@@ -3758,3 +3758,60 @@ GROUP BY s.facility_id, s.status;
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+fn wave2_proto_preserves_unique_key_order_and_drift_flags_reorder() {
+    use karst_core::{
+        diff_catalog_snapshots, sync_catalog_from_proto_sources, ProtoCatalogSyncOptions,
+    };
+
+    let proto = r#"
+syntax = "proto3";
+package test.v1;
+
+message AuditRow {
+  option (proto2type.message).table = {
+    table_name: "fhir_audit_event"
+    database_scope: "TENANT"
+    sync_tier: "INTERNAL_ONLY"
+    unique_key_columns: ["tenant_id", "audit_id"]
+  };
+  string audit_id = 1 [(proto2type.field).column = { doris_type: "VARCHAR(64)", nullable: OPTIONAL_BOOL_FALSE }];
+  string tenant_id = 2 [(proto2type.field).column = { doris_type: "VARCHAR(64)", nullable: OPTIONAL_BOOL_FALSE }];
+}
+"#;
+
+    let vars = BTreeMap::from([("TENANT_SLUG".to_string(), "demo".to_string())]);
+    let exp = sync_catalog_from_proto_sources(&[proto], &vars, &ProtoCatalogSyncOptions::default())
+        .expect("sync proto");
+    let tbl_ref = CanonicalTableRef {
+        metalake: None,
+        catalog: Some("internal".to_string()),
+        schema: Some("tenant_demo".to_string()),
+        table: "fhir_audit_event".to_string(),
+    };
+    let exp_tbl = exp.tables.get(&tbl_ref).expect("audit table");
+    assert_eq!(
+        exp_tbl
+            .properties
+            .get("unique_key_columns")
+            .map(String::as_str),
+        Some("tenant_id,audit_id")
+    );
+
+    let mut act = exp.clone();
+    act.tables.get_mut(&tbl_ref).unwrap().properties.insert(
+        "unique_key_columns".to_string(),
+        "audit_id,tenant_id".to_string(),
+    );
+    let report = diff_catalog_snapshots(&exp, &act);
+    assert!(report.has_breaking_drift());
+    assert_eq!(report.table_diffs.len(), 1);
+    let km = report.table_diffs[0]
+        .unique_key_mismatch
+        .as_ref()
+        .expect("unique_key_mismatch expected");
+    assert_eq!(km.expected_keys, vec!["tenant_id", "audit_id"]);
+    assert_eq!(km.actual_keys, vec!["audit_id", "tenant_id"]);
+    assert!(report.to_json().contains("\"unique_key_mismatch\""));
+}

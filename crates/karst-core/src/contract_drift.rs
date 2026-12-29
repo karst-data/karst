@@ -24,6 +24,12 @@ pub struct ColumnNullabilityMismatch {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyOrderMismatch {
+    pub expected_keys: Vec<String>,
+    pub actual_keys: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TableContractDiff {
     pub table: String,
     pub storage: String,
@@ -31,6 +37,7 @@ pub struct TableContractDiff {
     pub extra_columns: Vec<String>,
     pub type_mismatches: Vec<ColumnTypeMismatch>,
     pub nullability_mismatches: Vec<ColumnNullabilityMismatch>,
+    pub unique_key_mismatch: Option<KeyOrderMismatch>,
 }
 
 impl TableContractDiff {
@@ -40,11 +47,14 @@ impl TableContractDiff {
             && self.extra_columns.is_empty()
             && self.type_mismatches.is_empty()
             && self.nullability_mismatches.is_empty()
+            && self.unique_key_mismatch.is_none()
     }
 
     #[must_use]
     pub fn has_breaking_drift(&self) -> bool {
-        !self.missing_columns.is_empty() || !self.type_mismatches.is_empty()
+        !self.missing_columns.is_empty()
+            || !self.type_mismatches.is_empty()
+            || self.unique_key_mismatch.is_some()
     }
 }
 
@@ -136,7 +146,16 @@ impl ContractDriftReport {
                     }
                     out.push_str("\n      ");
                 }
-                out.push_str("]\n");
+                if let Some(km) = &td.unique_key_mismatch {
+                    out.push_str("],\n");
+                    out.push_str("      \"unique_key_mismatch\": {\n");
+                    write_string_array(&mut out, "        ", "expected_keys", &km.expected_keys);
+                    out.push_str(",\n");
+                    write_string_array(&mut out, "        ", "actual_keys", &km.actual_keys);
+                    out.push_str("\n      }\n");
+                } else {
+                    out.push_str("]\n");
+                }
                 out.push_str("    }");
             }
             out.push_str("\n  ");
@@ -245,6 +264,7 @@ fn diff_table_against_contract_with_keys(
         extra_columns,
         type_mismatches,
         nullability_mismatches,
+        unique_key_mismatch: None,
     }
 }
 
@@ -363,23 +383,33 @@ pub fn diff_catalog_snapshots_with_ignore(
                 if is_table_ignored(act_ref, ignore_patterns) {
                     continue;
                 }
-                let key_cols: BTreeSet<String> = exp_meta
-                    .properties
-                    .get("unique_key_columns")
-                    .map(|raw| {
-                        raw.split(',')
-                            .map(|s| s.trim().to_ascii_lowercase())
-                            .filter(|s| !s.is_empty())
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let diff = diff_table_against_contract_with_keys(
+                let parse_ordered_keys = |meta: &karst_semantics::TableMeta| -> Vec<String> {
+                    meta.properties
+                        .get("unique_key_columns")
+                        .map(|raw| {
+                            raw.split(',')
+                                .map(|s| s.trim().to_ascii_lowercase())
+                                .filter(|s| !s.is_empty())
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                };
+                let exp_keys = parse_ordered_keys(exp_meta);
+                let act_keys = parse_ordered_keys(act_meta);
+                let key_cols: BTreeSet<String> = exp_keys.iter().cloned().collect();
+                let mut diff = diff_table_against_contract_with_keys(
                     &exp_ref.display_fqn(),
                     exp_meta.storage,
                     &exp_meta.columns,
                     &act_meta.columns,
                     &key_cols,
                 );
+                if !exp_keys.is_empty() && !act_keys.is_empty() && exp_keys != act_keys {
+                    diff.unique_key_mismatch = Some(KeyOrderMismatch {
+                        expected_keys: exp_keys,
+                        actual_keys: act_keys,
+                    });
+                }
                 if diff.is_empty() {
                     matched_tables += 1;
                 } else {
