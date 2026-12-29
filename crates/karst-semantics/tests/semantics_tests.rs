@@ -872,3 +872,78 @@ fn doris_4_2_uuid_timestamp_ns_and_hidden_lakehouse_metadata_columns() {
     assert_eq!(bound_star.columns.len(), 1);
     assert_eq!(bound_star.columns[0].name, "id");
 }
+
+#[test]
+fn wave2_array_agg_and_helpers_infer_array_types() {
+    let mut catalog = InMemoryCatalog::default();
+    let tbl = CanonicalTableRef {
+        metalake: None,
+        catalog: Some("internal".into()),
+        schema: Some("tenant_demo".into()),
+        table: "events".into(),
+    };
+    catalog.insert(TableMeta {
+        table: tbl,
+        storage: StorageKind::DorisInternal,
+        columns: vec![
+            ColumnMeta {
+                name: "patient_id".into(),
+                data_type: DataType::VarChar(64),
+                nullable: false,
+                comment: None,
+                field_id: None,
+            },
+            ColumnMeta {
+                name: "code".into(),
+                data_type: DataType::VarChar(64),
+                nullable: true,
+                comment: None,
+                field_id: None,
+            },
+            ColumnMeta {
+                name: "codes".into(),
+                data_type: DataType::Array(Box::new(DataType::VarChar(64))),
+                nullable: true,
+                comment: None,
+                field_id: None,
+            },
+        ],
+        partition_keys: vec![],
+        tags: BTreeSet::new(),
+        properties: BTreeMap::new(),
+        upstream_version: None,
+    });
+
+    let ctx = BindContext {
+        default_metalake: None,
+        default_catalog: Some("internal".into()),
+        default_schema: Some("tenant_demo".into()),
+    };
+    let q = parse_query(
+        "SELECT \
+         patient_id, \
+         ARRAY_AGG(code) AS raw_codes, \
+         ARRAY_COMPACT(ARRAY_DISTINCT(ARRAY_AGG(code))) AS clean_codes, \
+         ARRAY_FLATTEN(ARRAY_AGG(codes)) AS flat_codes, \
+         COALESCE(ARRAY_COMPACT(ARRAY_DISTINCT(ARRAY_AGG(code))), ARRAY()) AS coalesced_codes \
+         FROM internal.tenant_demo.events \
+         GROUP BY patient_id",
+    )
+    .value
+    .expect("query parses");
+    let bound = bind_query(&q, &catalog, &ctx);
+    let col_type = |name: &str| {
+        bound
+            .columns
+            .iter()
+            .find(|c| c.name == name)
+            .unwrap_or_else(|| panic!("missing col {name}"))
+            .data_type
+            .clone()
+    };
+    let expected = Some(DataType::Array(Box::new(DataType::VarChar(64))));
+    assert_eq!(col_type("raw_codes"), expected);
+    assert_eq!(col_type("clean_codes"), expected);
+    assert_eq!(col_type("flat_codes"), expected);
+    assert_eq!(col_type("coalesced_codes"), expected);
+}

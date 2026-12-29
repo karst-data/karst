@@ -1651,13 +1651,20 @@ struct ColumnCollectCtx<'a> {
     messages: &'a BTreeMap<String, ParsedMessage>,
     enums: &'a BTreeMap<String, ParsedEnum>,
     for_iceberg: bool,
-    unique_keys: &'a mut BTreeSet<String>,
+    unique_keys: &'a mut Vec<String>,
     visited: BTreeSet<String>,
     columns: Vec<ColumnMeta>,
     partition_keys: Vec<String>,
     col_tags: BTreeMap<String, BTreeSet<String>>,
     col_enums: BTreeMap<String, Vec<String>>,
     relations: Vec<SemanticRelation>,
+}
+
+fn push_unique_key(keys: &mut Vec<String>, col: &str) {
+    let lc = col.trim().to_ascii_lowercase();
+    if !lc.is_empty() && !keys.iter().any(|k| k == &lc) {
+        keys.push(lc);
+    }
 }
 
 fn collect_resolved_columns(
@@ -1696,10 +1703,11 @@ fn collect_resolved_columns(
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| field.name.clone());
 
+        let col_lc = col_name.to_ascii_lowercase();
         let is_unique = field.column_meta.as_ref().is_some_and(|c| c.is_unique_key)
-            || ctx.unique_keys.contains(&col_name.to_ascii_lowercase());
+            || ctx.unique_keys.iter().any(|k| k == &col_lc);
         if is_unique {
-            ctx.unique_keys.insert(col_name.to_ascii_lowercase());
+            push_unique_key(ctx.unique_keys, &col_lc);
         }
         let is_message_type = matches!(
             field.field_type.as_str(),
@@ -1980,11 +1988,10 @@ pub fn sync_catalog_from_proto_sources(
             }
         }
 
-        let unique_keys: BTreeSet<String> = tmeta
-            .unique_key_columns
-            .iter()
-            .map(|s| s.trim().to_ascii_lowercase())
-            .collect();
+        let mut unique_keys: Vec<String> = Vec::new();
+        for col in &tmeta.unique_key_columns {
+            push_unique_key(&mut unique_keys, col);
+        }
 
         let targets = target_catalogs_for_scope(tmeta, vars, options);
         for (catalog, schema, storage) in targets {

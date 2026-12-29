@@ -906,6 +906,28 @@ fn infer_function_sig(
         }
         "AVG" => (Some(DataType::Double), TransformKind::Aggregate, true),
         "MIN" | "MAX" => (first, TransformKind::Aggregate, true),
+        "ARRAY_AGG" | "COLLECT_LIST" | "COLLECT_SET" => (
+            first.map(|t| DataType::Array(Box::new(t))),
+            TransformKind::Aggregate,
+            true,
+        ),
+        "ARRAY_FLATTEN" => {
+            let flat = match first {
+                Some(DataType::Array(inner)) => Some(*inner),
+                other => other,
+            };
+            (flat, TransformKind::Expression, true)
+        }
+        "ARRAY_COMPACT" | "ARRAY_DISTINCT" | "ARRAY_SORT" | "ARRAY_REVERSE" | "ARRAY_SLICE" => {
+            (first, TransformKind::Expression, true)
+        }
+        "ARRAY" => (
+            args.iter()
+                .find_map(|a| a.clone())
+                .map(|t| DataType::Array(Box::new(t))),
+            TransformKind::Expression,
+            false,
+        ),
         "BITMAP_UNION" | "TO_BITMAP" | "BITMAP_EMPTY" => {
             (Some(DataType::Bitmap), TransformKind::Aggregate, false)
         }

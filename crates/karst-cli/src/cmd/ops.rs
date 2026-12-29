@@ -879,6 +879,13 @@ fn print_contract_drift_report(report: &ContractDriftReport) {
                 nm.column, nm.expected_nullable, nm.actual_nullable
             );
         }
+        if let Some(km) = &td.unique_key_mismatch {
+            println!(
+                "    ~ unique key order mismatch: expected [{}], actual [{}]",
+                km.expected_keys.join(", "),
+                km.actual_keys.join(", ")
+            );
+        }
     }
 }
 
