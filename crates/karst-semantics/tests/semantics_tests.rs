@@ -947,3 +947,128 @@ fn wave2_array_agg_and_helpers_infer_array_types() {
     assert_eq!(col_type("flat_codes"), expected);
     assert_eq!(col_type("coalesced_codes"), expected);
 }
+
+#[test]
+fn doris_42_function_type_and_transform_inference() {
+    let mut catalog = InMemoryCatalog::default();
+    let tbl = CanonicalTableRef {
+        metalake: None,
+        catalog: Some("internal".into()),
+        schema: Some("tenant_demo".into()),
+        table: "records".into(),
+    };
+    catalog.insert(TableMeta {
+        table: tbl,
+        storage: StorageKind::DorisInternal,
+        columns: vec![
+            ColumnMeta {
+                name: "created_at".into(),
+                data_type: DataType::Timestamp {
+                    precision: 6,
+                    tz: TimestampTz::Ntz,
+                },
+                nullable: false,
+                comment: None,
+                field_id: None,
+            },
+            ColumnMeta {
+                name: "initial_imaging_date".into(),
+                data_type: DataType::Date,
+                nullable: true,
+                comment: None,
+                field_id: None,
+            },
+            ColumnMeta {
+                name: "date_of_birth".into(),
+                data_type: DataType::Date,
+                nullable: true,
+                comment: None,
+                field_id: None,
+            },
+            ColumnMeta {
+                name: "name".into(),
+                data_type: DataType::VarChar(64),
+                nullable: true,
+                comment: None,
+                field_id: None,
+            },
+            ColumnMeta {
+                name: "tags".into(),
+                data_type: DataType::Array(Box::new(DataType::String)),
+                nullable: true,
+                comment: None,
+                field_id: None,
+            },
+            ColumnMeta {
+                name: "extra_tags".into(),
+                data_type: DataType::Array(Box::new(DataType::String)),
+                nullable: true,
+                comment: None,
+                field_id: None,
+            },
+            ColumnMeta {
+                name: "score".into(),
+                data_type: DataType::Double,
+                nullable: true,
+                comment: None,
+                field_id: None,
+            },
+        ],
+        partition_keys: vec![],
+        tags: BTreeSet::new(),
+        properties: BTreeMap::new(),
+        upstream_version: None,
+    });
+
+    let ctx = BindContext {
+        default_metalake: None,
+        default_catalog: Some("internal".into()),
+        default_schema: Some("tenant_demo".into()),
+    };
+    let q = parse_query(
+        "SELECT \
+         DATEDIFF(DATE(created_at), initial_imaging_date) AS days_to_triage, \
+         TIMESTAMPDIFF(YEAR, date_of_birth, CURDATE()) AS age, \
+         IF(score > 0, name, 'fallback') AS chosen_name, \
+         ARRAY_CONTAINS(tags, 'a') AS has_a, \
+         ARRAY_SIZE(tags) AS tag_count, \
+         ARRAY_CONCAT(tags, extra_tags) AS all_tags, \
+         MAX_BY(name, created_at) AS latest_name, \
+         LENGTH(name) AS name_len, \
+         DATE_FORMAT(created_at, '%Y-%m') AS ym, \
+         POWER(score, 2) AS score_sq, \
+         NOW() AS run_ts \
+         FROM internal.tenant_demo.records",
+    )
+    .value
+    .expect("query parses");
+    let bound = bind_query(&q, &catalog, &ctx);
+    let col = |name: &str| {
+        bound
+            .columns
+            .iter()
+            .find(|c| c.name == name)
+            .unwrap_or_else(|| panic!("missing col {name}"))
+    };
+    assert_eq!(col("days_to_triage").data_type, Some(DataType::Int));
+    assert_eq!(col("age").data_type, Some(DataType::BigInt));
+    assert_eq!(col("chosen_name").data_type, Some(DataType::VarChar(64)));
+    assert_eq!(col("has_a").data_type, Some(DataType::Boolean));
+    assert_eq!(col("tag_count").data_type, Some(DataType::BigInt));
+    assert_eq!(
+        col("all_tags").data_type,
+        Some(DataType::Array(Box::new(DataType::String)))
+    );
+    assert_eq!(col("latest_name").data_type, Some(DataType::VarChar(64)));
+    assert_eq!(col("latest_name").transform, TransformKind::Aggregate);
+    assert_eq!(col("name_len").data_type, Some(DataType::Int));
+    assert_eq!(col("ym").data_type, Some(DataType::String));
+    assert_eq!(col("score_sq").data_type, Some(DataType::Double));
+    assert_eq!(
+        col("run_ts").data_type,
+        Some(DataType::Timestamp {
+            precision: 6,
+            tz: TimestampTz::Ntz,
+        })
+    );
+}

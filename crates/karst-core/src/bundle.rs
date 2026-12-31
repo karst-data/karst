@@ -8,8 +8,9 @@ use std::fs;
 use std::path::Path;
 
 use karst_semantics::{
-    lowercase_preserving_template_vars, BoundColumn, CanonicalTableRef, CatalogProvider,
-    CatalogSnapshot, InMemoryCatalog, SemanticRelation, TransformKind,
+    lowercase_preserving_template_vars, parse_data_type, BoundColumn, CanonicalTableRef,
+    CatalogProvider, CatalogSnapshot, ColumnMeta, DataType, InMemoryCatalog, SemanticRelation,
+    StorageKind, TableMeta, TransformKind,
 };
 use karst_syntax::ast::{
     DorisBuckets, DorisDistribution, DorisKeyType, DorisStorageSpec, Expr, FileItem, HotTierSpec,
@@ -21,7 +22,7 @@ use karst_syntax::{format_file, normalize_file};
 
 use crate::dag::{build_dag, validate_project};
 use crate::fingerprint::{sha256_hex, strip_execution_only_hints};
-use crate::json::JsonValue;
+use crate::json::{parse_json, JsonValue};
 use crate::lineage::build_project_lineage;
 use crate::loader::{LoadedModel, LoadedProject};
 use crate::macros::{expand_query, MacroContext};
@@ -38,6 +39,21 @@ pub struct TableMigrationProvenance {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct MigrationProvenance {
     pub tables: BTreeMap<CanonicalTableRef, TableMigrationProvenance>,
+    pub transitive_chains: BTreeMap<CanonicalTableRef, BTreeMap<String, String>>,
+}
+
+fn canonical_lookup_key(table: &CanonicalTableRef) -> (Option<String>, Option<String>, String) {
+    (
+        table
+            .catalog
+            .as_deref()
+            .map(lowercase_preserving_template_vars),
+        table
+            .schema
+            .as_deref()
+            .map(lowercase_preserving_template_vars),
+        lowercase_preserving_template_vars(&table.table),
+    )
 }
 
 impl MigrationProvenance {
@@ -46,26 +62,296 @@ impl MigrationProvenance {
         if let Some(found) = self.tables.get(table) {
             return Some(found);
         }
-        let target_key = (
-            table
-                .catalog
-                .as_deref()
-                .map(lowercase_preserving_template_vars),
-            table
-                .schema
-                .as_deref()
-                .map(lowercase_preserving_template_vars),
-            lowercase_preserving_template_vars(&table.table),
-        );
-        self.tables.iter().find_map(|(k, v)| {
-            let key = (
-                k.catalog.as_deref().map(lowercase_preserving_template_vars),
-                k.schema.as_deref().map(lowercase_preserving_template_vars),
-                lowercase_preserving_template_vars(&k.table),
-            );
-            (key == target_key).then_some(v)
-        })
+        let target_key = canonical_lookup_key(table);
+        self.tables
+            .iter()
+            .find_map(|(k, v)| (canonical_lookup_key(k) == target_key).then_some(v))
     }
+
+    #[must_use]
+    pub fn lookup_transitive_chains(
+        &self,
+        table: &CanonicalTableRef,
+    ) -> Option<&BTreeMap<String, String>> {
+        if let Some(found) = self.transitive_chains.get(table) {
+            return Some(found);
+        }
+        let target_key = canonical_lookup_key(table);
+        self.transitive_chains
+            .iter()
+            .find_map(|(k, v)| (canonical_lookup_key(k) == target_key).then_some(v))
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct UpstreamManifestImport {
+    pub bundle_name: String,
+    pub catalog: CatalogSnapshot,
+    pub provenance: MigrationProvenance,
+    pub requires_chains: BTreeMap<String, String>,
+}
+
+fn parse_canonical_fqn_preserving_vars(
+    fqn: Option<&str>,
+    catalog: Option<&str>,
+    schema: Option<&str>,
+    name: &str,
+) -> CanonicalTableRef {
+    if let Some(raw_fqn) = fqn.map(str::trim).filter(|s| !s.is_empty()) {
+        let parts: Vec<String> = raw_fqn
+            .split('.')
+            .map(|p| lowercase_preserving_template_vars(p.trim().trim_matches('`')))
+            .filter(|s| !s.is_empty())
+            .collect();
+        match parts.as_slice() {
+            [ml, cat, sch, tbl] => {
+                return CanonicalTableRef {
+                    metalake: Some(ml.clone()),
+                    catalog: Some(cat.clone()),
+                    schema: Some(sch.clone()),
+                    table: tbl.clone(),
+                };
+            }
+            [cat, sch, tbl] => {
+                return CanonicalTableRef {
+                    metalake: None,
+                    catalog: Some(cat.clone()),
+                    schema: Some(sch.clone()),
+                    table: tbl.clone(),
+                };
+            }
+            [sch, tbl] => {
+                return CanonicalTableRef {
+                    metalake: None,
+                    catalog: catalog.map(lowercase_preserving_template_vars),
+                    schema: Some(sch.clone()),
+                    table: tbl.clone(),
+                };
+            }
+            [tbl] => {
+                return CanonicalTableRef {
+                    metalake: None,
+                    catalog: catalog.map(lowercase_preserving_template_vars),
+                    schema: schema.map(lowercase_preserving_template_vars),
+                    table: tbl.clone(),
+                };
+            }
+            _ => {}
+        }
+    }
+    CanonicalTableRef {
+        metalake: None,
+        catalog: catalog.map(lowercase_preserving_template_vars),
+        schema: schema.map(lowercase_preserving_template_vars),
+        table: lowercase_preserving_template_vars(name),
+    }
+}
+
+/// Import an upstream Karst bundle `manifest.json` as catalog metadata and transitive
+/// `requires_chains` provenance for downstream bundles.
+pub fn load_upstream_manifest_json(source: &str) -> Result<UpstreamManifestImport, String> {
+    let root = parse_json(source)?;
+    let root_obj = root
+        .as_object()
+        .ok_or_else(|| "upstream manifest root must be a JSON object".to_string())?;
+
+    let bundle_name = root_obj
+        .get("bundle")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("")
+        .to_string();
+
+    let mut requires_chains = BTreeMap::new();
+    if let Some(req_obj) = root_obj
+        .get("requires_chains")
+        .and_then(JsonValue::as_object)
+    {
+        for (chain, val) in req_obj {
+            if let Some(ver) = val.as_str() {
+                if !ver.trim().is_empty() {
+                    requires_chains.insert(chain.clone(), ver.trim().to_string());
+                }
+            }
+        }
+    }
+
+    let objects = root_obj
+        .get("objects")
+        .and_then(JsonValue::as_array)
+        .ok_or_else(|| "upstream manifest is missing `objects` array".to_string())?;
+
+    let mut catalog = CatalogSnapshot::default();
+    let mut provenance = MigrationProvenance::default();
+
+    for (idx, obj_val) in objects.iter().enumerate() {
+        let obj = obj_val
+            .as_object()
+            .ok_or_else(|| format!("upstream manifest objects[{idx}] must be an object"))?;
+
+        let lifecycle = obj
+            .get("lifecycle")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("active");
+        if lifecycle.eq_ignore_ascii_case("retired") {
+            continue;
+        }
+
+        let name = obj
+            .get("name")
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| format!("upstream manifest objects[{idx}] is missing `name`"))?;
+        let fqn = obj.get("fqn").and_then(JsonValue::as_str);
+        let cat = obj.get("catalog").and_then(JsonValue::as_str);
+        let sch = obj.get("schema").and_then(JsonValue::as_str);
+        let table_ref = parse_canonical_fqn_preserving_vars(fqn, cat, sch, name);
+
+        let mut columns = Vec::new();
+        let mut col_tags_to_apply: Vec<(String, BTreeSet<String>)> = Vec::new();
+        let mut col_enums_to_apply: Vec<(String, Vec<String>)> = Vec::new();
+
+        if let Some(cols_arr) = obj.get("output_columns").and_then(JsonValue::as_array) {
+            for (cidx, cval) in cols_arr.iter().enumerate() {
+                let cobj = cval.as_object().ok_or_else(|| {
+                    format!(
+                        "upstream manifest objects[{idx}].output_columns[{cidx}] must be an object"
+                    )
+                })?;
+                let cname = cobj
+                    .get("name")
+                    .and_then(JsonValue::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| {
+                        format!(
+                            "upstream manifest objects[{idx}].output_columns[{cidx}] is missing `name`"
+                        )
+                    })?
+                    .to_string();
+                let data_type = cobj
+                    .get("type")
+                    .and_then(JsonValue::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("UNKNOWN"))
+                    .and_then(parse_data_type)
+                    .unwrap_or(DataType::String);
+                let nullable = cobj
+                    .get("nullable")
+                    .and_then(JsonValue::as_bool)
+                    .unwrap_or(true);
+                let comment = cobj
+                    .get("comment")
+                    .and_then(JsonValue::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+
+                if let Some(tags_arr) = cobj.get("tags").and_then(JsonValue::as_array) {
+                    let tset: BTreeSet<String> = tags_arr
+                        .iter()
+                        .filter_map(JsonValue::as_str)
+                        .map(str::to_string)
+                        .collect();
+                    if !tset.is_empty() {
+                        col_tags_to_apply.push((cname.clone(), tset));
+                    }
+                }
+                if let Some(enums_arr) = cobj.get("enum_values").and_then(JsonValue::as_array) {
+                    let evals: Vec<String> = enums_arr
+                        .iter()
+                        .filter_map(JsonValue::as_str)
+                        .map(str::to_string)
+                        .collect();
+                    if !evals.is_empty() {
+                        col_enums_to_apply.push((cname.clone(), evals));
+                    }
+                }
+
+                columns.push(ColumnMeta {
+                    name: cname,
+                    data_type,
+                    nullable,
+                    comment,
+                    field_id: None,
+                });
+            }
+        }
+
+        let tags: BTreeSet<String> = obj
+            .get("tags")
+            .and_then(JsonValue::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(JsonValue::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let mut meta = TableMeta {
+            table: table_ref.clone(),
+            storage: StorageKind::DorisInternal,
+            columns,
+            partition_keys: Vec::new(),
+            properties: BTreeMap::new(),
+            tags,
+            upstream_version: None,
+        };
+
+        if let Some(desc) = obj
+            .get("description")
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            meta.set_comment(desc);
+        }
+        if let Some(dom) = obj
+            .get("domain")
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            meta.set_domain(dom);
+        }
+        if let Some(rels_arr) = obj.get("relationships").and_then(JsonValue::as_array) {
+            let rels: Vec<SemanticRelation> = rels_arr
+                .iter()
+                .filter_map(parse_semantic_relation_json)
+                .collect();
+            if !rels.is_empty() {
+                meta.set_relations(&rels);
+            }
+        }
+        for (cname, tset) in col_tags_to_apply {
+            meta.set_column_tags(&cname, &tset);
+        }
+        for (cname, evals) in col_enums_to_apply {
+            meta.set_column_enum_values(&cname, &evals);
+        }
+
+        catalog.tables.insert(table_ref.clone(), meta);
+        if !requires_chains.is_empty() {
+            provenance
+                .transitive_chains
+                .insert(table_ref, requires_chains.clone());
+        }
+    }
+
+    Ok(UpstreamManifestImport {
+        bundle_name,
+        catalog,
+        provenance,
+        requires_chains,
+    })
+}
+
+/// Read and import an upstream Karst bundle `manifest.json` file from disk.
+pub fn load_upstream_manifest_file(path: &Path) -> Result<UpstreamManifestImport, String> {
+    let raw = fs::read_to_string(path)
+        .map_err(|e| format!("failed to read upstream manifest `{}`: {e}", path.display()))?;
+    load_upstream_manifest_json(&raw).map_err(|e| {
+        format!(
+            "failed to parse upstream manifest `{}`: {e}",
+            path.display()
+        )
+    })
 }
 
 /// Compare migration version strings numerically when both parse as unsigned integers,
@@ -1455,36 +1741,45 @@ fn collect_model_chain_requirements(
     }
 
     for tbl in &collector.referenced_tables {
-        let Some(prov) = provenance.lookup(tbl) else {
-            continue;
-        };
-        let mut req_ver = prov.table_version.as_str();
-        if collector.wildcard_tables.contains(tbl) {
-            for col_ver in prov.column_versions.values() {
-                if compare_migration_versions(col_ver, req_ver) == Ordering::Greater {
-                    req_ver = col_ver.as_str();
-                }
-            }
-        } else if let Some(cols) = collector.used_columns.get(tbl) {
-            for col_name in cols {
-                if let Some(col_ver) = prov.column_versions.get(col_name) {
+        if let Some(prov) = provenance.lookup(tbl) {
+            let mut req_ver = prov.table_version.as_str();
+            if collector.wildcard_tables.contains(tbl) {
+                for col_ver in prov.column_versions.values() {
                     if compare_migration_versions(col_ver, req_ver) == Ordering::Greater {
                         req_ver = col_ver.as_str();
                     }
                 }
+            } else if let Some(cols) = collector.used_columns.get(tbl) {
+                for col_name in cols {
+                    if let Some(col_ver) = prov.column_versions.get(col_name) {
+                        if compare_migration_versions(col_ver, req_ver) == Ordering::Greater {
+                            req_ver = col_ver.as_str();
+                        }
+                    }
+                }
+            }
+            merge_required_chain(requires_chains, &prov.chain, req_ver);
+        }
+        if let Some(trans) = provenance.lookup_transitive_chains(tbl) {
+            for (chain, ver) in trans {
+                merge_required_chain(requires_chains, chain, ver);
             }
         }
-        if !req_ver.is_empty() {
-            requires_chains
-                .entry(prov.chain.clone())
-                .and_modify(|existing| {
-                    if compare_migration_versions(req_ver, existing) == Ordering::Greater {
-                        *existing = req_ver.to_string();
-                    }
-                })
-                .or_insert_with(|| req_ver.to_string());
-        }
     }
+}
+
+fn merge_required_chain(requires_chains: &mut BTreeMap<String, String>, chain: &str, ver: &str) {
+    if ver.is_empty() {
+        return;
+    }
+    requires_chains
+        .entry(chain.to_string())
+        .and_modify(|existing| {
+            if compare_migration_versions(ver, existing) == Ordering::Greater {
+                *existing = ver.to_string();
+            }
+        })
+        .or_insert_with(|| ver.to_string());
 }
 
 #[derive(Clone)]

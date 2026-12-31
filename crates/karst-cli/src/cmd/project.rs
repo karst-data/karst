@@ -8,11 +8,12 @@ use karst_catalog_gravitino::JsonValue;
 use karst_core::{
     auto_detect_tenant_schema_pattern, build_catalog_graph, build_dag, build_dry_run_plan,
     build_dry_run_plan_with_options, build_project_lineage, expand_query,
-    expand_query_with_plugins, export_openlineage_json, lint_file_doris_policy,
-    lint_model_doris_policy, load_project_with_vars, parse_karst_toml, trace_column_lineage,
-    trace_downstream_column_lineage, validate_bound_output_types, validate_project,
-    DorisPolicyConfig, ExternalMacroEvaluator, LineageHop, MacroContext, PlanOptions, PlanStep,
-    PlannedModel,
+    expand_query_with_plugins, export_openlineage_json, is_lint_diagnostic_ignored,
+    lint_file_doris_policy, lint_model_doris_policy, load_project_with_vars,
+    load_upstream_manifest_file, matches_file_glob, parse_karst_toml, parse_lint_rule_ignore,
+    trace_column_lineage, trace_downstream_column_lineage, validate_bound_output_types,
+    validate_project, DorisPolicyConfig, ExternalMacroEvaluator, LineageHop, LintRuleIgnore,
+    MacroContext, PlanOptions, PlanStep, PlannedModel,
 };
 use karst_exec::{compile_audit_sql, load_project_tests_with_vars, render_model_test_sql};
 use karst_semantics::{CanonicalTableRef, CatalogProvider};
@@ -2736,6 +2737,8 @@ pub(crate) fn cmd_lint(target: &Path, flags: &[String]) {
     let mut forbid_types: BTreeSet<String> = BTreeSet::new();
     let mut tenant_schema_pattern: Option<String> = None;
     let mut allowed_global_schemas: BTreeSet<String> = BTreeSet::new();
+    let mut ignore_files: Vec<String> = Vec::new();
+    let mut ignore_rules: Vec<LintRuleIgnore> = Vec::new();
     let mut env_override: Option<String> = None;
     let mut vars: BTreeMap<String, String> = BTreeMap::new();
 
@@ -2786,6 +2789,39 @@ pub(crate) fn cmd_lint(target: &Path, flags: &[String]) {
                     let trimmed = part.trim().to_ascii_lowercase();
                     if !trimmed.is_empty() {
                         allowed_global_schemas.insert(trimmed);
+                    }
+                }
+                i += 2;
+            }
+            "--ignore-files" => {
+                let Some(csv) = flags.get(i + 1) else {
+                    eprintln!("error: `--ignore-files` requires a comma-separated glob list");
+                    process::exit(2);
+                };
+                for part in csv.split(',') {
+                    let trimmed = part.trim();
+                    if !trimmed.is_empty() {
+                        ignore_files.push(trimmed.to_string());
+                    }
+                }
+                i += 2;
+            }
+            "--ignore-rule" => {
+                let Some(csv) = flags.get(i + 1) else {
+                    eprintln!("error: `--ignore-rule` requires `RULE:GLOB`");
+                    process::exit(2);
+                };
+                for part in csv.split(',') {
+                    let trimmed = part.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    match parse_lint_rule_ignore(trimmed) {
+                        Ok(spec) => ignore_rules.push(spec),
+                        Err(e) => {
+                            eprintln!("error: {e}");
+                            process::exit(2);
+                        }
                     }
                 }
                 i += 2;
@@ -2849,6 +2885,9 @@ pub(crate) fn cmd_lint(target: &Path, flags: &[String]) {
         sql_files.sort();
         for f in sql_files {
             let rel = f.strip_prefix(target).unwrap_or(&f).display().to_string();
+            if ignore_files.iter().any(|pat| matches_file_glob(&rel, pat)) {
+                continue;
+            }
             match fs::read_to_string(&f) {
                 Ok(src) => lint_sql_file_contents(
                     &src,
@@ -2876,6 +2915,25 @@ pub(crate) fn cmd_lint(target: &Path, flags: &[String]) {
             .and_then(|c| c.default_schema);
         match load_project_with_vars(target, env_override.as_deref(), &vars) {
             Ok(project) => {
+                for pat in &project.config.lint.ignore_files {
+                    if !pat.is_empty() {
+                        ignore_files.push(pat.clone());
+                    }
+                }
+                for spec in &project.config.lint.ignore_rules {
+                    match parse_lint_rule_ignore(spec) {
+                        Ok(parsed) => ignore_rules.push(parsed),
+                        Err(e) => {
+                            diags.push(LintDiagnostic {
+                                rule: "E000",
+                                severity: "error",
+                                file: "karst.toml".to_string(),
+                                model: None,
+                                message: e,
+                            });
+                        }
+                    }
+                }
                 let mut merged_allowed = allowed_global_schemas.clone();
                 for s in &project.config.lint.allowed_global_schemas {
                     merged_allowed.insert(s.to_ascii_lowercase());
@@ -3047,6 +3105,8 @@ pub(crate) fn cmd_lint(target: &Path, flags: &[String]) {
         eprintln!("error: `{target_label}` does not exist");
         process::exit(1);
     }
+
+    diags.retain(|d| !is_lint_diagnostic_ignored(&d.file, d.rule, &ignore_files, &ignore_rules));
 
     let error_count = diags.iter().filter(|d| d.severity == "error").count();
     let warning_count = diags.iter().filter(|d| d.severity == "warning").count();
@@ -3410,6 +3470,7 @@ pub(crate) fn cmd_catalog_export(root: &Path, flags: &[String]) {
     let mut namespace = "karst".to_string();
     let mut env_override: Option<String> = None;
     let mut vars: BTreeMap<String, String> = BTreeMap::new();
+    let mut upstream_manifests: Vec<String> = Vec::new();
     let mut out_path: Option<String> = None;
 
     let mut i = 0;
@@ -3439,6 +3500,10 @@ pub(crate) fn cmd_catalog_export(root: &Path, flags: &[String]) {
                 parse_var_arg(&pair, &mut vars);
                 i += 2;
             }
+            "--upstream-manifest" => {
+                upstream_manifests.push(next_val());
+                i += 2;
+            }
             "--out" => {
                 out_path = Some(next_val());
                 i += 2;
@@ -3457,13 +3522,38 @@ pub(crate) fn cmd_catalog_export(root: &Path, flags: &[String]) {
         process::exit(2);
     }
 
-    let project =
+    let mut project =
         load_project_with_vars(root, env_override.as_deref(), &vars).unwrap_or_else(|errs| {
             for e in errs {
                 eprintln!("{e}");
             }
             process::exit(1);
         });
+
+    let mut manifest_paths: Vec<PathBuf> = project
+        .config
+        .bundle
+        .upstream_manifests
+        .iter()
+        .map(|p| {
+            let pb = Path::new(p);
+            if pb.is_absolute() {
+                pb.to_path_buf()
+            } else {
+                root.join(pb)
+            }
+        })
+        .collect();
+    for p in &upstream_manifests {
+        manifest_paths.push(PathBuf::from(p));
+    }
+    for mpath in &manifest_paths {
+        let imp = load_upstream_manifest_file(mpath).unwrap_or_else(|e| {
+            eprintln!("upstream manifest error: {e}");
+            process::exit(1);
+        });
+        project.catalog.tables.extend(imp.catalog.tables);
+    }
 
     let dag = build_dag(&project).unwrap_or_else(|errs| {
         for e in errs {

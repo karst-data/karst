@@ -11,6 +11,101 @@ use karst_syntax::ast::{
     TableFactor, TableRef,
 };
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LintRuleIgnore {
+    pub rule: String,
+    pub file_glob: String,
+}
+
+/// Parse a `RULE:GLOB` ignore specification (for example `K_NO_SCHEDULED_MTMV:*20261204*.sql`).
+pub fn parse_lint_rule_ignore(spec: &str) -> Result<LintRuleIgnore, String> {
+    let trimmed = spec.trim();
+    let Some((raw_rule, raw_glob)) = trimmed.split_once(':') else {
+        return Err(format!(
+            "invalid ignore-rule spec `{spec}` (expected `RULE:GLOB`)"
+        ));
+    };
+    let rule = raw_rule.trim();
+    let file_glob = raw_glob.trim();
+    if rule.is_empty() || file_glob.is_empty() {
+        return Err(format!(
+            "invalid ignore-rule spec `{spec}` (expected non-empty `RULE` and `GLOB`)"
+        ));
+    }
+    Ok(LintRuleIgnore {
+        rule: rule.to_string(),
+        file_glob: file_glob.to_string(),
+    })
+}
+
+fn match_wildcard(text: &str, pattern: &str) -> bool {
+    let t: Vec<char> = text.chars().collect();
+    let p: Vec<char> = pattern.chars().collect();
+    let (mut ti, mut pi) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti = 0usize;
+
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            ti += 1;
+            pi += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_pi = Some(pi);
+            star_ti = ti;
+            pi += 1;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+/// Match a file path against a simple `*` / `?` glob pattern.
+///
+/// Paths are normalized to forward slashes with any leading `./` stripped. Patterns without `/`
+/// match either the full path or the basename; patterns containing `/` match the full path.
+#[must_use]
+pub fn matches_file_glob(file: &str, pattern: &str) -> bool {
+    let norm_file = file.replace('\\', "/");
+    let norm_file = norm_file.strip_prefix("./").unwrap_or(&norm_file);
+    let norm_pat = pattern.trim().replace('\\', "/");
+    let norm_pat = norm_pat.strip_prefix("./").unwrap_or(&norm_pat);
+    if norm_pat.is_empty() {
+        return false;
+    }
+    if norm_pat.contains('/') {
+        match_wildcard(norm_file, norm_pat)
+    } else {
+        let base = norm_file.rsplit('/').next().unwrap_or(norm_file);
+        match_wildcard(norm_file, norm_pat) || match_wildcard(base, norm_pat)
+    }
+}
+
+/// Return `true` when a diagnostic for `(file, rule)` is suppressed by `ignore_files` or
+/// `ignore_rules`.
+#[must_use]
+pub fn is_lint_diagnostic_ignored(
+    file: &str,
+    rule: &str,
+    ignore_files: &[String],
+    ignore_rules: &[LintRuleIgnore],
+) -> bool {
+    if ignore_files.iter().any(|pat| matches_file_glob(file, pat)) {
+        return true;
+    }
+    ignore_rules.iter().any(|ig| {
+        (ig.rule == "*" || rule.eq_ignore_ascii_case(&ig.rule))
+            && matches_file_glob(file, &ig.file_glob)
+    })
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct DorisPolicyConfig {
     pub enabled: bool,

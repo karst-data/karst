@@ -25,11 +25,12 @@ pub use atlas_hcl::{
     sync_catalog_from_atlas_hcl_str, AtlasHclSyncOptions,
 };
 pub use bundle::{
-    compare_migration_versions, compile_bundle, extract_model_annotations, parse_retired_toml,
+    compare_migration_versions, compile_bundle, extract_model_annotations,
+    load_upstream_manifest_file, load_upstream_manifest_json, parse_retired_toml,
     transform_kind_str, write_bundle_to_dir, BundleColumn, BundleCompileOptions, BundleManifest,
     BundleObject, ColumnLineageOrigin, CompiledBundle, CompiledSqlFile, MigrationProvenance,
     ModelCatalogAnnotations, MtmvProperties, QueryRewriterFn, RetiredObject,
-    TableMigrationProvenance, BUNDLE_API_VERSION_V1,
+    TableMigrationProvenance, UpstreamManifestImport, BUNDLE_API_VERSION_V1,
 };
 pub use catalog_file::{parse_catalog_toml, render_catalog_toml};
 pub use catalog_graph::{
@@ -61,8 +62,9 @@ pub use lineage::{
     validate_bound_output_types, LineageHop, ModelLineage, ProjectLineage,
 };
 pub use lint::{
-    auto_detect_tenant_schema_pattern, lint_file_doris_policy, lint_model_doris_policy,
-    DorisPolicyConfig, PolicyDiagnostic,
+    auto_detect_tenant_schema_pattern, is_lint_diagnostic_ignored, lint_file_doris_policy,
+    lint_model_doris_policy, matches_file_glob, parse_lint_rule_ignore, DorisPolicyConfig,
+    LintRuleIgnore, PolicyDiagnostic,
 };
 pub use loader::{
     inject_virtual_model, load_project, load_project_with_options, load_project_with_vars,

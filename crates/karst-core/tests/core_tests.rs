@@ -3815,3 +3815,247 @@ message AuditRow {
     assert_eq!(km.actual_keys, vec!["audit_id", "tenant_id"]);
     assert!(report.to_json().contains("\"unique_key_mismatch\""));
 }
+
+#[test]
+fn upstream_manifest_import_resolves_types_tags_and_transitive_chains() {
+    use std::collections::BTreeSet;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use karst_core::{
+        compile_bundle, load_project_with_options, load_upstream_manifest_json,
+        BundleCompileOptions, MigrationProvenance, TableMigrationProvenance,
+    };
+    use karst_semantics::{ColumnMeta, DataType, StorageKind, TableMeta};
+
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let base = std::env::temp_dir().join(format!("karst_upstream_manifest_{nonce}"));
+    let up_dir = base.join("upstream");
+    let down_dir = base.join("downstream");
+    std::fs::create_dir_all(up_dir.join("models")).unwrap();
+    std::fs::create_dir_all(down_dir.join("models")).unwrap();
+
+    let toml_tpl = |name: &str| {
+        format!(
+            "[project]\nname = \"{name}\"\ndefault_env = \"prod\"\n\n\
+             [defaults]\ncatalog = \"internal\"\nschema = \"tenant_${{TENANT_SLUG}}\"\n\n\
+             [paths]\nmodels = \"models\"\n\n\
+             [bundle]\nname = \"{name}\"\ntier = \"analytics\"\nplane = \"product\"\n\
+             preserve_vars = [\"TENANT_SLUG\", \"TENANT_BUCKETS\"]\n"
+        )
+    };
+    std::fs::write(up_dir.join("karst.toml"), toml_tpl("upstream-views")).unwrap();
+    std::fs::write(
+        up_dir.join("models/mv_enriched.sql"),
+        "-- @karst.col.patient_id: Canonical patient ID\n\
+         -- @karst.col_tags.patient_id: classification:phi\n\
+         MODEL (\n\
+           name internal.tenant_${TENANT_SLUG}.mv_enriched,\n\
+           kind MATERIALIZED_VIEW (refresh MANUAL)\n\
+         );\n\
+         SELECT patient_id, DATEDIFF(DATE(created_at), init_date) AS days_diff\n\
+         FROM internal.tenant_${TENANT_SLUG}.raw_events;\n",
+    )
+    .unwrap();
+
+    let preserve = BTreeSet::from(["TENANT_SLUG".to_string(), "TENANT_BUCKETS".to_string()]);
+    let up_proj =
+        load_project_with_options(&up_dir, None, &BTreeMap::new(), &preserve).expect("up loads");
+
+    let mut extra_cat = CatalogSnapshot::default();
+    let raw_ref = CanonicalTableRef {
+        metalake: None,
+        catalog: Some("internal".to_string()),
+        schema: Some("tenant_${TENANT_SLUG}".to_string()),
+        table: "raw_events".to_string(),
+    };
+    extra_cat.tables.insert(
+        raw_ref.clone(),
+        TableMeta {
+            table: raw_ref.clone(),
+            storage: StorageKind::DorisInternal,
+            columns: vec![
+                ColumnMeta {
+                    name: "patient_id".to_string(),
+                    data_type: DataType::VarChar(64),
+                    nullable: false,
+                    comment: None,
+                    field_id: None,
+                },
+                ColumnMeta {
+                    name: "created_at".to_string(),
+                    data_type: DataType::Timestamp {
+                        precision: 6,
+                        tz: karst_semantics::TimestampTz::Ntz,
+                    },
+                    nullable: false,
+                    comment: None,
+                    field_id: None,
+                },
+                ColumnMeta {
+                    name: "init_date".to_string(),
+                    data_type: DataType::Date,
+                    nullable: true,
+                    comment: None,
+                    field_id: None,
+                },
+            ],
+            partition_keys: vec![],
+            properties: BTreeMap::new(),
+            tags: BTreeSet::new(),
+            upstream_version: None,
+        },
+    );
+
+    let mut up_prov = MigrationProvenance::default();
+    up_prov.tables.insert(
+        raw_ref,
+        TableMigrationProvenance {
+            chain: "flint".to_string(),
+            table_version: "20261210000000".to_string(),
+            column_versions: BTreeMap::new(),
+        },
+    );
+    let up_bundle = compile_bundle(
+        &up_proj,
+        Some(&extra_cat),
+        Some(&up_prov),
+        &BundleCompileOptions {
+            preserve_vars: preserve.clone(),
+            ..BundleCompileOptions::default()
+        },
+    )
+    .expect("upstream compiles");
+    assert_eq!(
+        up_bundle.manifest.requires_chains.get("flint"),
+        Some(&"20261210000000".to_string())
+    );
+
+    let up_json = up_bundle.manifest.to_pretty_json();
+    let imported = load_upstream_manifest_json(&up_json).expect("import upstream manifest");
+    assert_eq!(imported.bundle_name, "upstream-views");
+
+    // Compile downstream bundle reading upstream MTMV plus an older direct table version
+    std::fs::write(down_dir.join("karst.toml"), toml_tpl("downstream-views")).unwrap();
+    std::fs::write(
+        down_dir.join("models/vw_summary.sql"),
+        "MODEL (\n\
+           name internal.tenant_${TENANT_SLUG}.vw_summary,\n\
+           kind VIEW\n\
+         );\n\
+         SELECT e.patient_id, e.days_diff\n\
+         FROM internal.tenant_${TENANT_SLUG}.mv_enriched e;\n",
+    )
+    .unwrap();
+    let down_proj = load_project_with_options(&down_dir, None, &BTreeMap::new(), &preserve)
+        .expect("down loads");
+    let mut down_prov = imported.provenance.clone();
+    down_prov.tables.insert(
+        CanonicalTableRef {
+            metalake: None,
+            catalog: Some("internal".to_string()),
+            schema: Some("tenant_${TENANT_SLUG}".to_string()),
+            table: "other_tbl".to_string(),
+        },
+        TableMigrationProvenance {
+            chain: "flint".to_string(),
+            table_version: "20261204000000".to_string(),
+            column_versions: BTreeMap::new(),
+        },
+    );
+    let down_bundle = compile_bundle(
+        &down_proj,
+        Some(&imported.catalog),
+        Some(&down_prov),
+        &BundleCompileOptions {
+            preserve_vars: preserve,
+            ..BundleCompileOptions::default()
+        },
+    )
+    .expect("downstream compiles");
+
+    let summary_obj = down_bundle
+        .manifest
+        .objects
+        .iter()
+        .find(|o| o.name == "vw_summary")
+        .expect("vw_summary");
+    let pid_col = summary_obj
+        .output_columns
+        .iter()
+        .find(|c| c.name == "patient_id")
+        .expect("patient_id");
+    assert_eq!(pid_col.data_type.as_deref(), Some("VARCHAR(64)"));
+    assert_eq!(pid_col.comment.as_deref(), Some("Canonical patient ID"));
+    assert!(pid_col.tags.contains(&"classification:phi".to_string()));
+    let diff_col = summary_obj
+        .output_columns
+        .iter()
+        .find(|c| c.name == "days_diff")
+        .expect("days_diff");
+    assert_eq!(diff_col.data_type.as_deref(), Some("INT"));
+    assert_eq!(
+        down_bundle.manifest.requires_chains.get("flint"),
+        Some(&"20261210000000".to_string())
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn lint_ignore_rule_and_file_glob_helpers() {
+    use karst_core::{is_lint_diagnostic_ignored, matches_file_glob, parse_lint_rule_ignore};
+
+    assert!(parse_lint_rule_ignore("no_colon").is_err());
+    assert!(parse_lint_rule_ignore(":foo.sql").is_err());
+    assert!(parse_lint_rule_ignore("K_NO_SELECT_STAR:").is_err());
+
+    let rule_ig = parse_lint_rule_ignore("K_NO_SCHEDULED_MTMV:*20261204*.sql").expect("valid spec");
+    assert!(matches_file_glob(
+        "migrations/20261204000001_fhir_analytics_mtmvs.sql",
+        "*20261204*.sql"
+    ));
+    assert!(matches_file_glob(
+        "./migrations/20261204000001_fhir_analytics_mtmvs.sql",
+        "migrations/20261204*.sql"
+    ));
+    assert!(!matches_file_glob(
+        "migrations/20261210000001_new.sql",
+        "*20261204*.sql"
+    ));
+
+    let ignore_files = vec!["legacy/*.sql".to_string()];
+    let ignore_rules = vec![rule_ig];
+    assert!(is_lint_diagnostic_ignored(
+        "migrations/20261204000001_fhir_analytics_mtmvs.sql",
+        "K_NO_SCHEDULED_MTMV",
+        &ignore_files,
+        &ignore_rules
+    ));
+    assert!(is_lint_diagnostic_ignored(
+        "migrations/20261204000001_fhir_analytics_mtmvs.sql",
+        "k_no_scheduled_mtmv",
+        &ignore_files,
+        &ignore_rules
+    ));
+    assert!(!is_lint_diagnostic_ignored(
+        "migrations/20261204000001_fhir_analytics_mtmvs.sql",
+        "K_NO_SELECT_STAR",
+        &ignore_files,
+        &ignore_rules
+    ));
+    assert!(!is_lint_diagnostic_ignored(
+        "migrations/20261210000001_new.sql",
+        "K_NO_SCHEDULED_MTMV",
+        &ignore_files,
+        &ignore_rules
+    ));
+    assert!(is_lint_diagnostic_ignored(
+        "legacy/old.sql",
+        "K_NO_SELECT_STAR",
+        &ignore_files,
+        &ignore_rules
+    ));
+}

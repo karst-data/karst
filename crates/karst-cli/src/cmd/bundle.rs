@@ -7,9 +7,9 @@ use karst_adapter_doris::{
     sync_catalog_from_ddl_dirs_with_options, sync_migrations_root, DdlCatalogSyncOptions,
 };
 use karst_core::{
-    check_contract, compile_bundle, load_project_with_options, parse_contract_lock_json,
-    parse_retired_toml, write_bundle_to_dir, BundleCompileOptions, CompiledBundle, ContractLock,
-    MigrationProvenance, RetiredObject,
+    check_contract, compile_bundle, load_project_with_options, load_upstream_manifest_file,
+    parse_contract_lock_json, parse_retired_toml, write_bundle_to_dir, BundleCompileOptions,
+    CompiledBundle, ContractLock, MigrationProvenance, RetiredObject,
 };
 use karst_dialects::{FilterClausePass, RewritePass};
 use karst_semantics::CatalogSnapshot;
@@ -22,6 +22,7 @@ struct BundleBuildInputs {
     preserve_vars: BTreeSet<String>,
     migrations_roots: Vec<String>,
     ddl_dirs: Vec<String>,
+    upstream_manifests: Vec<String>,
     iceberg_catalogs: BTreeSet<String>,
     selectors: Vec<String>,
     bundle_name: Option<String>,
@@ -64,6 +65,10 @@ impl BundleBuildInputs {
             }
             "--ddl-dir" => {
                 self.ddl_dirs.push(next_val());
+                Some(2)
+            }
+            "--upstream-manifest" => {
+                self.upstream_manifests.push(next_val());
                 Some(2)
             }
             "--iceberg-catalog" => {
@@ -164,6 +169,37 @@ fn compile_from_inputs(root: &Path, inputs: &BundleBuildInputs) -> CompiledBundl
         extra_catalog.tables.extend(snap.tables);
     }
 
+    let mut manifest_paths: Vec<std::path::PathBuf> = project
+        .config
+        .bundle
+        .upstream_manifests
+        .iter()
+        .map(|p| {
+            let pb = Path::new(p);
+            if pb.is_absolute() {
+                pb.to_path_buf()
+            } else {
+                root.join(pb)
+            }
+        })
+        .collect();
+    for p in &inputs.upstream_manifests {
+        manifest_paths.push(std::path::PathBuf::from(p));
+    }
+    for mpath in &manifest_paths {
+        let imp = load_upstream_manifest_file(mpath).unwrap_or_else(|e| {
+            eprintln!("upstream manifest error: {e}");
+            process::exit(1);
+        });
+        extra_catalog.tables.extend(imp.catalog.tables);
+        if !imp.provenance.transitive_chains.is_empty() {
+            provenance
+                .transitive_chains
+                .extend(imp.provenance.transitive_chains);
+            has_provenance = true;
+        }
+    }
+
     let retired: Vec<RetiredObject> = if let Some(rpath) = &inputs.retired_path {
         let raw = fs::read_to_string(rpath).unwrap_or_else(|e| {
             eprintln!("error reading `{rpath}`: {e}");
@@ -232,6 +268,7 @@ pub(crate) fn cmd_compile(root: &Path, flags: &[String]) {
         preserve_vars: BTreeSet::new(),
         migrations_roots: Vec::new(),
         ddl_dirs: Vec::new(),
+        upstream_manifests: Vec::new(),
         iceberg_catalogs: BTreeSet::new(),
         selectors: Vec::new(),
         bundle_name: None,
@@ -322,6 +359,7 @@ pub(crate) fn cmd_contract(args: &[String]) {
         preserve_vars: BTreeSet::new(),
         migrations_roots: Vec::new(),
         ddl_dirs: Vec::new(),
+        upstream_manifests: Vec::new(),
         iceberg_catalogs: BTreeSet::new(),
         selectors: Vec::new(),
         bundle_name: None,

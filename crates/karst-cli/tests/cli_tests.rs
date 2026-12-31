@@ -5385,3 +5385,203 @@ GROUP BY r.facility_id;
         Some("azra://dvv")
     );
 }
+
+#[test]
+fn cli_upstream_manifest_and_lint_ignore_flags() {
+    let tmp = TempDir::new("karst_cli_v049_features");
+
+    // --- 1. `--upstream-manifest` on compile & contract snapshot ---
+    let up_dir = tmp.path().join("up");
+    let down_dir = tmp.path().join("down");
+    let up_out = tmp.path().join("up_dist");
+    let down_out = tmp.path().join("down_dist");
+    let ddl_file = tmp.path().join("base.sql");
+    fs::create_dir_all(up_dir.join("models")).unwrap();
+    fs::create_dir_all(down_dir.join("models")).unwrap();
+    let mig_root = tmp.path().join("migs");
+    fs::create_dir_all(mig_root.join("core/migrations")).unwrap();
+
+    fs::write(
+        mig_root.join("core/migrations/20261210000001_events.sql"),
+        "CREATE TABLE IF NOT EXISTS internal.tenant_${TENANT_SLUG}.events (\n\
+           patient_id VARCHAR(64) NOT NULL,\n\
+           created_at DATETIME(6) NOT NULL,\n\
+           init_date DATE NULL\n\
+         ) DUPLICATE KEY(patient_id)\n\
+         DISTRIBUTED BY HASH(patient_id) BUCKETS ${TENANT_BUCKETS};\n",
+    )
+    .unwrap();
+    fs::write(&ddl_file, "-- placeholder\n").unwrap();
+
+    let proj_toml = "[project]\nname = \"b\"\ndefault_env = \"prod\"\n\n\
+                     [defaults]\ncatalog = \"internal\"\nschema = \"tenant_${TENANT_SLUG}\"\n\n\
+                     [paths]\nmodels = \"models\"\n\n\
+                     [bundle]\ntier = \"analytics\"\nplane = \"product\"\n\
+                     preserve_vars = [\"TENANT_SLUG\", \"TENANT_BUCKETS\"]\n";
+    fs::write(up_dir.join("karst.toml"), proj_toml).unwrap();
+    fs::write(
+        up_dir.join("models/mv_a.sql"),
+        "MODEL (\n\
+           name internal.tenant_${TENANT_SLUG}.mv_a,\n\
+           kind MATERIALIZED_VIEW (refresh MANUAL)\n\
+         );\n\
+         SELECT patient_id, DATEDIFF(DATE(created_at), init_date) AS days_diff\n\
+         FROM internal.tenant_${TENANT_SLUG}.events;\n",
+    )
+    .unwrap();
+
+    let up_compile = run_karst(&[
+        "compile",
+        up_dir.to_str().unwrap(),
+        "--bundle",
+        "--preserve-vars",
+        "TENANT_SLUG,TENANT_BUCKETS",
+        "--migrations-root",
+        mig_root.to_str().unwrap(),
+        "--out",
+        up_out.to_str().unwrap(),
+    ]);
+    assert!(
+        up_compile.status.success(),
+        "upstream compile failed: {}",
+        stderr_str(&up_compile)
+    );
+
+    fs::write(down_dir.join("karst.toml"), proj_toml).unwrap();
+    fs::write(
+        down_dir.join("models/vw_b.sql"),
+        "MODEL (\n\
+           name internal.tenant_${TENANT_SLUG}.vw_b,\n\
+           kind VIEW\n\
+         );\n\
+         SELECT patient_id, days_diff FROM internal.tenant_${TENANT_SLUG}.mv_a;\n",
+    )
+    .unwrap();
+    let up_manifest = up_out.join("manifest.json");
+    let down_compile = run_karst(&[
+        "compile",
+        down_dir.to_str().unwrap(),
+        "--bundle",
+        "--preserve-vars",
+        "TENANT_SLUG,TENANT_BUCKETS",
+        "--upstream-manifest",
+        up_manifest.to_str().unwrap(),
+        "--out",
+        down_out.to_str().unwrap(),
+    ]);
+    assert!(
+        down_compile.status.success(),
+        "downstream compile failed: {}",
+        stderr_str(&down_compile)
+    );
+    let down_manifest =
+        parse_json(&fs::read_to_string(down_out.join("manifest.json")).unwrap()).unwrap();
+    assert_eq!(
+        down_manifest
+            .get("requires_chains")
+            .and_then(|c| c.get("core"))
+            .and_then(JsonValue::as_str),
+        Some("20261210000001")
+    );
+    let snap_out = run_karst(&[
+        "contract",
+        "snapshot",
+        down_dir.to_str().unwrap(),
+        "--preserve-vars",
+        "TENANT_SLUG,TENANT_BUCKETS",
+        "--upstream-manifest",
+        up_manifest.to_str().unwrap(),
+    ]);
+    assert!(
+        snap_out.status.success(),
+        "contract snapshot failed: {}",
+        stderr_str(&snap_out)
+    );
+    assert!(
+        stdout_str(&snap_out).contains("\"INT\""),
+        "expected inferred INT in contract snapshot:\n{}",
+        stdout_str(&snap_out)
+    );
+
+    // --- 2. `--ignore-rule` and `--ignore-files` on `karst lint` ---
+    let lint_dir = tmp.path().join("lint_mig");
+    fs::create_dir_all(&lint_dir).unwrap();
+    fs::write(
+        lint_dir.join("20261204000001_old.sql"),
+        "CREATE MATERIALIZED VIEW internal.tenant_${TENANT_SLUG}.mv_old\n\
+         REFRESH AUTO ON SCHEDULE EVERY 5 MINUTE\n\
+         AS SELECT id FROM internal.tenant_${TENANT_SLUG}.events;\n",
+    )
+    .unwrap();
+    fs::write(
+        lint_dir.join("20261210000001_new.sql"),
+        "CREATE MATERIALIZED VIEW internal.tenant_${TENANT_SLUG}.mv_new\n\
+         REFRESH AUTO ON MANUAL\n\
+         AS SELECT id FROM internal.tenant_${TENANT_SLUG}.events;\n",
+    )
+    .unwrap();
+
+    // Without ignores: fails with K_NO_SCHEDULED_MTMV
+    let lint_fail = run_karst(&[
+        "lint",
+        lint_dir.to_str().unwrap(),
+        "--doris-policy",
+        "--var",
+        "TENANT_SLUG=demo",
+    ]);
+    assert!(!lint_fail.status.success());
+    assert!(stdout_str(&lint_fail).contains("K_NO_SCHEDULED_MTMV"));
+
+    // With scoped --ignore-rule: passes
+    let lint_rule_ok = run_karst(&[
+        "lint",
+        lint_dir.to_str().unwrap(),
+        "--doris-policy",
+        "--var",
+        "TENANT_SLUG=demo",
+        "--ignore-rule",
+        "K_NO_SCHEDULED_MTMV:*20261204*.sql",
+    ]);
+    assert!(
+        lint_rule_ok.status.success(),
+        "expected lint with --ignore-rule to pass: {}",
+        stdout_str(&lint_rule_ok)
+    );
+
+    // Still catches a different violation (SELECT *) in the ignored-rule file
+    fs::write(
+        lint_dir.join("20261204000001_old.sql"),
+        "CREATE MATERIALIZED VIEW internal.tenant_${TENANT_SLUG}.mv_old\n\
+         REFRESH AUTO ON SCHEDULE EVERY 5 MINUTE\n\
+         AS SELECT * FROM internal.tenant_${TENANT_SLUG}.events;\n",
+    )
+    .unwrap();
+    let lint_still_catches = run_karst(&[
+        "lint",
+        lint_dir.to_str().unwrap(),
+        "--doris-policy",
+        "--var",
+        "TENANT_SLUG=demo",
+        "--ignore-rule",
+        "K_NO_SCHEDULED_MTMV:*20261204*.sql",
+    ]);
+    assert!(!lint_still_catches.status.success());
+    assert!(stdout_str(&lint_still_catches).contains("K_NO_SELECT_STAR"));
+    assert!(!stdout_str(&lint_still_catches).contains("K_NO_SCHEDULED_MTMV"));
+
+    // With --ignore-files: skips the entire file and passes
+    let lint_file_ok = run_karst(&[
+        "lint",
+        lint_dir.to_str().unwrap(),
+        "--doris-policy",
+        "--var",
+        "TENANT_SLUG=demo",
+        "--ignore-files",
+        "*20261204*.sql",
+    ]);
+    assert!(
+        lint_file_ok.status.success(),
+        "expected lint with --ignore-files to pass: {}",
+        stdout_str(&lint_file_ok)
+    );
+}

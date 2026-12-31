@@ -894,6 +894,7 @@ fn infer_function_sig(
 ) -> (Option<DataType>, TransformKind, bool) {
     let first = args.first().and_then(Option::as_ref).cloned();
     match fn_name {
+        // Aggregates
         "COUNT" => (Some(DataType::BigInt), TransformKind::Aggregate, false),
         "SUM" => {
             let sum_ty = match first {
@@ -904,29 +905,18 @@ fn infer_function_sig(
             };
             (sum_ty, TransformKind::Aggregate, true)
         }
-        "AVG" => (Some(DataType::Double), TransformKind::Aggregate, true),
-        "MIN" | "MAX" => (first, TransformKind::Aggregate, true),
+        "AVG" | "STDDEV" | "STDDEV_SAMP" | "STDDEV_POP" | "VARIANCE" | "VAR_SAMP" | "VAR_POP"
+        | "PERCENTILE" | "PERCENTILE_APPROX" | "CORR" | "COVAR_SAMP" | "COVAR_POP" => {
+            (Some(DataType::Double), TransformKind::Aggregate, true)
+        }
+        "MIN" | "MAX" | "MAX_BY" | "MIN_BY" | "ANY_VALUE" => {
+            (first, TransformKind::Aggregate, true)
+        }
+        "GROUP_CONCAT" => (Some(DataType::String), TransformKind::Aggregate, true),
         "ARRAY_AGG" | "COLLECT_LIST" | "COLLECT_SET" => (
             first.map(|t| DataType::Array(Box::new(t))),
             TransformKind::Aggregate,
             true,
-        ),
-        "ARRAY_FLATTEN" => {
-            let flat = match first {
-                Some(DataType::Array(inner)) => Some(*inner),
-                other => other,
-            };
-            (flat, TransformKind::Expression, true)
-        }
-        "ARRAY_COMPACT" | "ARRAY_DISTINCT" | "ARRAY_SORT" | "ARRAY_REVERSE" | "ARRAY_SLICE" => {
-            (first, TransformKind::Expression, true)
-        }
-        "ARRAY" => (
-            args.iter()
-                .find_map(|a| a.clone())
-                .map(|t| DataType::Array(Box::new(t))),
-            TransformKind::Expression,
-            false,
         ),
         "BITMAP_UNION" | "TO_BITMAP" | "BITMAP_EMPTY" => {
             (Some(DataType::Bitmap), TransformKind::Aggregate, false)
@@ -939,10 +929,28 @@ fn infer_function_sig(
             TransformKind::Aggregate,
             false,
         ),
-        "ROW_NUMBER" | "RANK" | "DENSE_RANK" => {
+
+        // Window functions
+        "ROW_NUMBER" | "RANK" | "DENSE_RANK" | "NTILE" => {
             (Some(DataType::BigInt), TransformKind::Window, false)
         }
-        "UUID_V4" | "UUID_V7" => (Some(DataType::Uuid), TransformKind::Expression, false),
+        "LAG" | "LEAD" | "FIRST_VALUE" | "LAST_VALUE" => (first, TransformKind::Window, true),
+        "PERCENT_RANK" | "CUME_DIST" => (Some(DataType::Double), TransformKind::Window, false),
+
+        // Date / time functions
+        "TO_DATE" | "CURRENT_DATE" | "CURDATE" | "UTC_DATE" => {
+            (Some(DataType::Date), TransformKind::Expression, false)
+        }
+        "DATE" => (Some(DataType::Date), TransformKind::Expression, true),
+        "NOW" | "CURRENT_TIMESTAMP" | "LOCALTIME" | "LOCALTIMESTAMP" | "UTC_TIMESTAMP"
+        | "SYSDATE" => (
+            Some(DataType::Timestamp {
+                precision: 6,
+                tz: TimestampTz::Ntz,
+            }),
+            TransformKind::Expression,
+            false,
+        ),
         "DATE_TRUNC" => (
             Some(DataType::Timestamp {
                 precision: 6,
@@ -951,14 +959,126 @@ fn infer_function_sig(
             TransformKind::Expression,
             true,
         ),
-        "TO_DATE" | "CURRENT_DATE" => (Some(DataType::Date), TransformKind::Expression, false),
-        "COALESCE" | "IFNULL" => {
+        "DATEDIFF" | "YEAR" | "MONTH" | "DAY" | "DAYOFMONTH" | "DAYOFWEEK" | "DAYOFYEAR"
+        | "WEEK" | "WEEKOFYEAR" | "QUARTER" | "HOUR" | "MINUTE" | "SECOND" => {
+            (Some(DataType::Int), TransformKind::Expression, true)
+        }
+        "TIMESTAMPDIFF" | "SECONDS_DIFF" | "MINUTES_DIFF" | "HOURS_DIFF" | "DAYS_DIFF"
+        | "WEEKS_DIFF" | "MONTHS_DIFF" | "YEARS_DIFF" | "UNIX_TIMESTAMP" => {
+            (Some(DataType::BigInt), TransformKind::Expression, true)
+        }
+        "DATE_ADD" | "DATE_SUB" | "ADDDATE" | "SUBDATE" | "DAYS_ADD" | "DAYS_SUB" | "WEEKS_ADD"
+        | "WEEKS_SUB" | "MONTHS_ADD" | "MONTHS_SUB" | "YEARS_ADD" | "YEARS_SUB" | "HOURS_ADD"
+        | "HOURS_SUB" | "MINUTES_ADD" | "MINUTES_SUB" | "SECONDS_ADD" | "SECONDS_SUB" => (
+            first.or(Some(DataType::Timestamp {
+                precision: 6,
+                tz: TimestampTz::Ntz,
+            })),
+            TransformKind::Expression,
+            true,
+        ),
+        "DATE_FORMAT" | "FROM_UNIXTIME" => {
+            (Some(DataType::String), TransformKind::Expression, true)
+        }
+
+        // Collection / Array / Map functions
+        "ARRAY_FLATTEN" => {
+            let flat = match first {
+                Some(DataType::Array(inner)) => Some(*inner),
+                other => other,
+            };
+            (flat, TransformKind::Expression, true)
+        }
+        "ARRAY_COMPACT" | "ARRAY_DISTINCT" | "ARRAY_SORT" | "ARRAY_REVERSE" | "ARRAY_SLICE" => {
+            (first, TransformKind::Expression, true)
+        }
+        "ARRAY_CONCAT" | "ARRAY_UNION" | "ARRAY_INTERSECT" | "ARRAY_EXCEPT" => (
+            args.iter().find_map(|a| a.clone()),
+            TransformKind::Expression,
+            true,
+        ),
+        "ARRAY" => (
+            args.iter()
+                .find_map(|a| a.clone())
+                .map(|t| DataType::Array(Box::new(t))),
+            TransformKind::Expression,
+            false,
+        ),
+        "ARRAY_SIZE" | "CARDINALITY" | "SIZE" | "MAP_SIZE" => {
+            (Some(DataType::BigInt), TransformKind::Expression, true)
+        }
+        "ARRAY_JOIN" => (Some(DataType::String), TransformKind::Expression, true),
+        "SPLIT_BY_STRING" | "SPLIT_BY_CHAR" => (
+            Some(DataType::Array(Box::new(DataType::String))),
+            TransformKind::Expression,
+            true,
+        ),
+        "ELEMENT_AT" => {
+            let ty = match first {
+                Some(DataType::Array(inner)) => Some(*inner),
+                Some(DataType::Map(_, v)) => Some(*v),
+                _ => None,
+            };
+            (ty, TransformKind::Expression, true)
+        }
+        "MAP_KEYS" => {
+            let ty = match first {
+                Some(DataType::Map(k, _)) => Some(DataType::Array(k)),
+                _ => None,
+            };
+            (ty, TransformKind::Expression, true)
+        }
+        "MAP_VALUES" => {
+            let ty = match first {
+                Some(DataType::Map(_, v)) => Some(DataType::Array(v)),
+                _ => None,
+            };
+            (ty, TransformKind::Expression, true)
+        }
+
+        // Boolean predicates
+        "ISNULL" => (Some(DataType::Boolean), TransformKind::Expression, false),
+        "ARRAY_CONTAINS" | "ARRAY_OVERLAP" | "ARRAYS_OVERLAP" | "MAP_CONTAINS_KEY"
+        | "MAP_CONTAINS_VALUE" | "STARTS_WITH" | "ENDS_WITH" | "REGEXP_LIKE" => {
+            (Some(DataType::Boolean), TransformKind::Expression, true)
+        }
+
+        // Conditionals & multi-arg
+        "IF" => (
+            args.get(1)
+                .and_then(Option::as_ref)
+                .or_else(|| args.get(2).and_then(Option::as_ref))
+                .cloned(),
+            TransformKind::Expression,
+            true,
+        ),
+        "NULLIF" => (first, TransformKind::Expression, true),
+        "COALESCE" | "IFNULL" | "GREATEST" | "LEAST" => {
             let ty = args.iter().find_map(|a| a.clone());
             (ty, TransformKind::Expression, true)
         }
-        "CONCAT" | "LOWER" | "UPPER" | "SUBSTR" | "SUBSTRING" | "TRIM" => {
-            (Some(DataType::String), TransformKind::Expression, true)
-        }
+
+        // Strings & lengths
+        "LENGTH" | "CHAR_LENGTH" | "CHARACTER_LENGTH" | "OCTET_LENGTH" | "BIT_LENGTH" | "INSTR"
+        | "LOCATE" | "STRPOS" => (Some(DataType::Int), TransformKind::Expression, true),
+        "CONCAT" | "CONCAT_WS" | "LOWER" | "UPPER" | "SUBSTR" | "SUBSTRING" | "TRIM" | "LTRIM"
+        | "RTRIM" | "REPLACE" | "REGEXP_REPLACE" | "REGEXP_EXTRACT" | "SPLIT_PART" | "LPAD"
+        | "RPAD" | "LEFT" | "RIGHT" | "REVERSE" | "MD5" | "SHA2" | "HEX" | "TO_BASE64"
+        | "FROM_BASE64" => (Some(DataType::String), TransformKind::Expression, true),
+
+        // Numeric / math
+        "POWER" | "POW" | "SQRT" | "EXP" | "LN" | "LOG" | "LOG2" | "LOG10" | "SIN" | "COS"
+        | "TAN" => (Some(DataType::Double), TransformKind::Expression, true),
+        "CEIL" | "CEILING" | "FLOOR" => (Some(DataType::BigInt), TransformKind::Expression, true),
+        "ROUND" | "TRUNCATE" | "ABS" => (
+            first.or(Some(DataType::Double)),
+            TransformKind::Expression,
+            true,
+        ),
+
+        // Identifiers
+        "UUID_V4" | "UUID_V7" => (Some(DataType::Uuid), TransformKind::Expression, false),
+
         _ => (first, TransformKind::Expression, true),
     }
 }
