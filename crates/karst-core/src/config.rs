@@ -49,12 +49,15 @@ pub struct BundleConfig {
     pub plane: Option<String>,
     pub api_version: Option<String>,
     pub preserve_vars: Vec<String>,
+    pub upstream_manifests: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct LintConfig {
     pub tenant_schema_pattern: Option<String>,
     pub allowed_global_schemas: Vec<String>,
+    pub ignore_files: Vec<String>,
+    pub ignore_rules: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -249,12 +252,21 @@ pub fn parse_karst_toml(source: &str) -> Result<ProjectConfig, String> {
                 "preserve_vars" => {
                     cfg.bundle.preserve_vars = parse_csv_list(&val);
                 }
+                "upstream_manifests" => {
+                    cfg.bundle.upstream_manifests = parse_csv_list(&val);
+                }
                 _ => {}
             },
             "lint" => match key {
                 "tenant_schema_pattern" => cfg.lint.tenant_schema_pattern = Some(val),
                 "allowed_global_schemas" => {
                     cfg.lint.allowed_global_schemas = parse_csv_list(&val);
+                }
+                "ignore_files" => {
+                    cfg.lint.ignore_files = parse_csv_list(&val);
+                }
+                "ignore_rules" => {
+                    cfg.lint.ignore_rules = parse_csv_list(&val);
                 }
                 _ => {}
             },
