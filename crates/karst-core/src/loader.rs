@@ -54,6 +54,27 @@ pub fn load_project_with_options(
     cli_vars: &BTreeMap<String, String>,
     preserve_vars: &BTreeSet<String>,
 ) -> Result<LoadedProject, Vec<String>> {
+    load_project_internal(root, env_override, cli_vars, preserve_vars, false)
+}
+
+/// Load a `karst` project directory where explicit CLI `--var` entries take precedence over
+/// `bundle.preserve_vars` (used by `catalog-push` to render `tenant_${TENANT_SLUG}` templates
+/// such as `--var TENANT_SLUG=template`).
+pub fn load_project_with_cli_var_precedence(
+    root: &Path,
+    env_override: Option<&str>,
+    cli_vars: &BTreeMap<String, String>,
+) -> Result<LoadedProject, Vec<String>> {
+    load_project_internal(root, env_override, cli_vars, &BTreeSet::new(), true)
+}
+
+fn load_project_internal(
+    root: &Path,
+    env_override: Option<&str>,
+    cli_vars: &BTreeMap<String, String>,
+    preserve_vars: &BTreeSet<String>,
+    cli_overrides_preserve_vars: bool,
+) -> Result<LoadedProject, Vec<String>> {
     let mut errors = Vec::new();
 
     let toml_path = root.join("karst.toml");
@@ -78,10 +99,14 @@ pub fn load_project_with_options(
     let env_name = env_override.unwrap_or(&config.default_env).to_string();
     let mut effective_vars = config.effective_vars(&env_name, cli_vars);
     for key in preserve_vars {
-        effective_vars.remove(key);
+        if !(cli_overrides_preserve_vars && cli_vars.contains_key(key)) {
+            effective_vars.remove(key);
+        }
     }
     for key in &config.bundle.preserve_vars {
-        effective_vars.remove(key);
+        if !(cli_overrides_preserve_vars && cli_vars.contains_key(key)) {
+            effective_vars.remove(key);
+        }
     }
     if !effective_vars.is_empty() {
         config.default_metalake = config

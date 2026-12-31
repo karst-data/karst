@@ -5585,3 +5585,180 @@ fn cli_upstream_manifest_and_lint_ignore_flags() {
         stdout_str(&lint_file_ok)
     );
 }
+
+#[test]
+fn test_catalog_push_overrides_preserve_vars_merges_proto_and_loads_upstream_manifest() {
+    let tmp = TempDir::new("catalog-push-hardening");
+    let dir = tmp.path.clone();
+    let app_dir = dir.join("app");
+    let app_models = app_dir.join("models");
+    let app_dist = app_dir.join("dist");
+    let analytics_dir = dir.join("analytics");
+    let analytics_models = analytics_dir.join("models");
+    let proto_dir = dir.join("proto");
+    let ddl_dir = dir.join("ddl");
+    fs::create_dir_all(&app_models).unwrap();
+    fs::create_dir_all(&app_dist).unwrap();
+    fs::create_dir_all(&analytics_models).unwrap();
+    fs::create_dir_all(&proto_dir).unwrap();
+    fs::create_dir_all(&ddl_dir).unwrap();
+
+    fs::write(
+        ddl_dir.join("patients.sql"),
+        "CREATE TABLE IF NOT EXISTS internal.tenant_${TENANT_SLUG}.patients (\n\
+           patient_id BIGINT NOT NULL,\n\
+           mrn VARCHAR(64)\n\
+         ) ENGINE=OLAP;\n",
+    )
+    .unwrap();
+    fs::write(
+        proto_dir.join("patients.proto"),
+        "syntax = \"proto3\";\n\
+         package azra.clinical.v1;\n\
+         message PatientRecord {\n\
+           option (azra.common.v1.table_meta) = {\n\
+             table_name: \"patients\"\n\
+             database_scope: LAKEHOUSE_DATABASE_SCOPE_TENANT\n\
+             sync_tier: LAKEHOUSE_SYNC_TIER_WHOLE_TABLE\n\
+             writer_service: \"hl7-ingest-worker\"\n\
+           };\n\
+           int64 patient_id = 1 [(azra.common.v1.column_meta) = {\n\
+             doris_type: \"BIGINT\"\n\
+             nullable: false\n\
+           }];\n\
+           string mrn = 2 [(azra.common.v1.column_meta) = {\n\
+             doris_type: \"VARCHAR(64)\"\n\
+             nullable: true\n\
+           }];\n\
+         }\n",
+    )
+    .unwrap();
+
+    // Verify proto + DDL merge preserves proto metadata & tags instead of overwriting with bare DDL.
+    let merged_out = run_karst(&[
+        "catalog-push",
+        "--proto-dir",
+        proto_dir.to_str().unwrap(),
+        "--ddl-dir",
+        ddl_dir.to_str().unwrap(),
+        "--var",
+        "TENANT_SLUG=template",
+        "--metalake",
+        "azra",
+        "--include-schema",
+        "--dry-run",
+        "--json",
+    ]);
+    assert!(
+        merged_out.status.success(),
+        "merged catalog-push failed: stderr={} stdout={}",
+        String::from_utf8_lossy(&merged_out.stderr),
+        stdout_str(&merged_out)
+    );
+    let merged_json = stdout_str(&merged_out);
+    assert!(
+        !merged_json.contains("${TENANT_SLUG}"),
+        "expected TENANT_SLUG rendered: {merged_json}"
+    );
+    assert!(
+        merged_json.contains("\"schema\": \"tenant_template\""),
+        "{merged_json}"
+    );
+    assert!(
+        merged_json.contains("source:proto"),
+        "proto tag wiped by DDL: {merged_json}"
+    );
+    assert!(
+        merged_json.contains("\"columns\""),
+        "expected --include-schema columns: {merged_json}"
+    );
+
+    // Verify --var TENANT_SLUG=template overrides bundle.preserve_vars and upstream_manifests propagate tags.
+    fs::write(
+        app_dir.join("karst.toml"),
+        "[project]\nname = \"app\"\ndefault_env = \"prod\"\n\
+         [defaults]\ncatalog = \"internal\"\nschema = \"tenant_${TENANT_SLUG}\"\n\
+         [bundle]\npreserve_vars = [\"TENANT_SLUG\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        app_models.join("mv_patients.sql"),
+        "-- @karst.owner: platform\n\
+         -- @karst.tier: app\n\
+         -- @karst.domain: clinical-core\n\
+         -- @karst.tags: classification:phi\n\
+         -- @karst.col_tags.mrn: classification:phi\n\
+         MODEL (\n  name internal.tenant_${TENANT_SLUG}.mv_patients,\n  kind VIEW\n);\n\
+         SELECT patient_id, mrn FROM internal.tenant_${TENANT_SLUG}.patients;\n",
+    )
+    .unwrap();
+    let app_compile = run_karst(&[
+        "compile",
+        app_dir.to_str().unwrap(),
+        "--bundle",
+        "--preserve-vars",
+        "TENANT_SLUG",
+        "--ddl-dir",
+        ddl_dir.to_str().unwrap(),
+        "--out",
+        app_dist.to_str().unwrap(),
+    ]);
+    assert!(
+        app_compile.status.success(),
+        "app compile failed: {}",
+        String::from_utf8_lossy(&app_compile.stderr)
+    );
+
+    fs::write(
+        analytics_dir.join("karst.toml"),
+        "[project]\nname = \"analytics\"\ndefault_env = \"prod\"\n\
+         [defaults]\ncatalog = \"internal\"\nschema = \"tenant_${TENANT_SLUG}\"\n\
+         [bundle]\npreserve_vars = [\"TENANT_SLUG\"]\n\
+         upstream_manifests = [\"../app/dist/manifest.json\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        analytics_models.join("vw_summary.sql"),
+        "-- @karst.owner: analytics\n\
+         -- @karst.tier: analytics\n\
+         MODEL (\n  name internal.tenant_${TENANT_SLUG}.vw_summary,\n  kind VIEW\n);\n\
+         SELECT patient_id, mrn FROM internal.tenant_${TENANT_SLUG}.mv_patients;\n",
+    )
+    .unwrap();
+    let view_out = run_karst(&[
+        "catalog-push",
+        analytics_dir.to_str().unwrap(),
+        "--var",
+        "TENANT_SLUG=template",
+        "--metalake",
+        "azra",
+        "--include-schema",
+        "--dry-run",
+        "--json",
+    ]);
+    assert!(
+        view_out.status.success(),
+        "view catalog-push failed: stderr={} stdout={}",
+        String::from_utf8_lossy(&view_out.stderr),
+        stdout_str(&view_out)
+    );
+    let view_json = stdout_str(&view_out);
+    assert!(
+        !view_json.contains("${TENANT_SLUG}"),
+        "preserve_vars blocked --var TENANT_SLUG=template: {view_json}"
+    );
+    assert!(
+        view_json.contains("\"schema\": \"tenant_template\""),
+        "{view_json}"
+    );
+    assert!(view_json.contains("\"kind\": \"VIEW\""), "{view_json}");
+    assert!(
+        view_json.contains("\"owner\": \"analytics\""),
+        "{view_json}"
+    );
+    assert!(view_json.contains("\"tier\": \"analytics\""), "{view_json}");
+    assert!(
+        view_json.contains("\"classification:phi\""),
+        "expected inherited classification:phi from upstream manifest: {view_json}"
+    );
+}

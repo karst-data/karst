@@ -67,8 +67,8 @@ pub use lint::{
     LintRuleIgnore, PolicyDiagnostic,
 };
 pub use loader::{
-    inject_virtual_model, load_project, load_project_with_options, load_project_with_vars,
-    LoadedModel, LoadedProject,
+    inject_virtual_model, load_project, load_project_with_cli_var_precedence,
+    load_project_with_options, load_project_with_vars, LoadedModel, LoadedProject,
 };
 pub use macros::{
     expand_query, expand_query_with_plugins, ExternalMacroEvaluator, MacroContext, MacroRegistry,

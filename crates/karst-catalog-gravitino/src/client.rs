@@ -10,7 +10,7 @@ use karst_semantics::{
 
 use crate::http::{HttpAuth, HttpClient};
 use crate::json::{parse_json, JsonValue};
-use crate::types::parse_gravitino_type;
+use crate::types::{format_gravitino_type, parse_gravitino_type};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CatalogInfo {
@@ -100,7 +100,84 @@ impl TableUpdate {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
+pub struct ColumnSchemaSpec {
+    pub name: String,
+    pub data_type: JsonValue,
+    pub nullable: bool,
+    pub comment: Option<String>,
+}
+
+impl ColumnSchemaSpec {
+    #[must_use]
+    pub fn to_json_value(&self) -> JsonValue {
+        let mut m = BTreeMap::new();
+        m.insert("name".to_string(), JsonValue::String(self.name.clone()));
+        m.insert("type".to_string(), self.data_type.clone());
+        m.insert("nullable".to_string(), JsonValue::Bool(self.nullable));
+        if let Some(c) = &self.comment {
+            m.insert("comment".to_string(), JsonValue::String(c.clone()));
+        }
+        JsonValue::Object(m)
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PlanPushOptions {
+    pub include_schema: bool,
+    pub max_column_comment_len: Option<usize>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PushOptions {
+    pub diff: bool,
+    pub ignore_missing: bool,
+    pub max_column_comment_len: Option<usize>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PushSummary {
+    pub tags_created: usize,
+    pub tables_updated: usize,
+    pub tables_unchanged: usize,
+    pub tags_added: usize,
+    pub skipped_missing: usize,
+    pub errors: usize,
+}
+
+impl PushSummary {
+    #[must_use]
+    pub fn to_json_value(&self) -> JsonValue {
+        let mut m = BTreeMap::new();
+        m.insert(
+            "tags_created".to_string(),
+            JsonValue::Int(i64::try_from(self.tags_created).unwrap_or(i64::MAX)),
+        );
+        m.insert(
+            "tables_updated".to_string(),
+            JsonValue::Int(i64::try_from(self.tables_updated).unwrap_or(i64::MAX)),
+        );
+        m.insert(
+            "tables_unchanged".to_string(),
+            JsonValue::Int(i64::try_from(self.tables_unchanged).unwrap_or(i64::MAX)),
+        );
+        m.insert(
+            "tags_added".to_string(),
+            JsonValue::Int(i64::try_from(self.tags_added).unwrap_or(i64::MAX)),
+        );
+        m.insert(
+            "skipped_missing".to_string(),
+            JsonValue::Int(i64::try_from(self.skipped_missing).unwrap_or(i64::MAX)),
+        );
+        m.insert(
+            "errors".to_string(),
+            JsonValue::Int(i64::try_from(self.errors).unwrap_or(i64::MAX)),
+        );
+        JsonValue::Object(m)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct TableMetadataPushPlan {
     pub metalake: String,
     pub catalog: String,
@@ -109,6 +186,11 @@ pub struct TableMetadataPushPlan {
     pub updates: Vec<TableUpdate>,
     pub table_tags: Vec<String>,
     pub column_tags: BTreeMap<String, Vec<String>>,
+    pub columns: Vec<ColumnSchemaSpec>,
+    pub kind: Option<String>,
+    pub owner: Option<String>,
+    pub tier: Option<String>,
+    pub lifecycle: Option<String>,
 }
 
 impl TableMetadataPushPlan {
@@ -123,7 +205,10 @@ impl TableMetadataPushPlan {
 
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.updates.is_empty() && self.table_tags.is_empty() && self.column_tags.is_empty()
+        self.updates.is_empty()
+            && self.table_tags.is_empty()
+            && self.column_tags.is_empty()
+            && self.columns.is_empty()
     }
 
     #[must_use]
@@ -139,6 +224,21 @@ impl TableMetadataPushPlan {
         );
         m.insert("schema".to_string(), JsonValue::String(self.schema.clone()));
         m.insert("table".to_string(), JsonValue::String(self.table.clone()));
+        if let Some(kind) = &self.kind {
+            m.insert("kind".to_string(), JsonValue::String(kind.clone()));
+        }
+        if let Some(owner) = &self.owner {
+            m.insert("owner".to_string(), JsonValue::String(owner.clone()));
+        }
+        if let Some(tier) = &self.tier {
+            m.insert("tier".to_string(), JsonValue::String(tier.clone()));
+        }
+        if let Some(lifecycle) = &self.lifecycle {
+            m.insert(
+                "lifecycle".to_string(),
+                JsonValue::String(lifecycle.clone()),
+            );
+        }
         m.insert(
             "updates".to_string(),
             JsonValue::Array(self.updates.iter().map(TableUpdate::to_json).collect()),
@@ -161,8 +261,36 @@ impl TableMetadataPushPlan {
             );
         }
         m.insert("column_tags".to_string(), JsonValue::Object(ctags_obj));
+        if !self.columns.is_empty() {
+            m.insert(
+                "columns".to_string(),
+                JsonValue::Array(
+                    self.columns
+                        .iter()
+                        .map(ColumnSchemaSpec::to_json_value)
+                        .collect(),
+                ),
+            );
+        }
         JsonValue::Object(m)
     }
+}
+
+/// Truncate a string safely on a UTF-8 char boundary, appending `...` when truncated.
+fn truncate_comment(s: &str, max_chars: usize) -> (String, bool) {
+    if max_chars == 0 {
+        return (String::new(), !s.is_empty());
+    }
+    let char_count = s.chars().count();
+    if char_count <= max_chars {
+        return (s.to_string(), false);
+    }
+    if max_chars <= 3 {
+        return (s.chars().take(max_chars).collect(), true);
+    }
+    let mut out: String = s.chars().take(max_chars - 3).collect();
+    out.push_str("...");
+    (out, true)
 }
 
 /// Build a deterministic `TableMetadataPushPlan` translating a `TableMeta` (table/column
@@ -173,6 +301,24 @@ pub fn plan_table_metadata_push(
     default_catalog: Option<&str>,
     default_schema: Option<&str>,
     meta: &TableMeta,
+) -> Result<TableMetadataPushPlan, String> {
+    plan_table_metadata_push_with_options(
+        metalake,
+        default_catalog,
+        default_schema,
+        meta,
+        &PlanPushOptions::default(),
+    )
+}
+
+/// Build a deterministic `TableMetadataPushPlan` with optional column schema emission
+/// (`include_schema`) and column comment truncation (`max_column_comment_len`).
+pub fn plan_table_metadata_push_with_options(
+    metalake: &str,
+    default_catalog: Option<&str>,
+    default_schema: Option<&str>,
+    meta: &TableMeta,
+    opts: &PlanPushOptions,
 ) -> Result<TableMetadataPushPlan, String> {
     let ml = metalake.trim();
     if ml.is_empty() {
@@ -217,6 +363,39 @@ pub fn plan_table_metadata_push(
             value: dom.to_string(),
         });
     }
+    let kind = meta
+        .properties
+        .get("karst.kind")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let owner = meta
+        .properties
+        .get("karst.owner")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let tier = meta
+        .properties
+        .get("karst.tier")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let lifecycle = meta
+        .properties
+        .get("karst.lifecycle")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    for (prop, val) in [
+        ("karst.kind", kind.as_deref()),
+        ("karst.owner", owner.as_deref()),
+        ("karst.tier", tier.as_deref()),
+        ("karst.lifecycle", lifecycle.as_deref()),
+    ] {
+        if let Some(v) = val {
+            updates.push(TableUpdate::SetProperty {
+                property: prop.to_string(),
+                value: v.to_string(),
+            });
+        }
+    }
     let rels = meta.relations();
     if !rels.is_empty() {
         let encoded: Vec<String> = rels.iter().map(SemanticRelation::encode).collect();
@@ -227,16 +406,31 @@ pub fn plan_table_metadata_push(
     }
 
     let mut column_tags = BTreeMap::new();
+    let mut columns = Vec::new();
     for col in &meta.columns {
-        if let Some(ccomm) = col
+        let clean_comment = col
             .comment
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-        {
+            .map(|ccomm| {
+                if let Some(max_len) = opts.max_column_comment_len {
+                    let (trunc, did_trunc) = truncate_comment(ccomm, max_len);
+                    if did_trunc {
+                        eprintln!(
+                            "warning: truncated column comment for `{catalog}.{schema}.{}.{}` to {max_len} chars",
+                            meta.table.table, col.name
+                        );
+                    }
+                    trunc
+                } else {
+                    ccomm.to_string()
+                }
+            });
+        if let Some(ccomm) = &clean_comment {
             updates.push(TableUpdate::UpdateColumnComment {
                 field_name: vec![col.name.clone()],
-                new_comment: ccomm.to_string(),
+                new_comment: ccomm.clone(),
             });
         }
         let evals = meta.column_enum_values(&col.name);
@@ -250,6 +444,14 @@ pub fn plan_table_metadata_push(
         if !ctags.is_empty() {
             column_tags.insert(col.name.clone(), ctags);
         }
+        if opts.include_schema {
+            columns.push(ColumnSchemaSpec {
+                name: col.name.clone(),
+                data_type: format_gravitino_type(&col.data_type),
+                nullable: col.nullable,
+                comment: clean_comment,
+            });
+        }
     }
 
     let table_tags: Vec<String> = meta.tags.iter().cloned().collect();
@@ -262,6 +464,11 @@ pub fn plan_table_metadata_push(
         updates,
         table_tags,
         column_tags,
+        columns,
+        kind,
+        owner,
+        tier,
+        lifecycle,
     })
 }
 
@@ -524,12 +731,13 @@ impl GravitinoClient {
 
     /// Idempotently create a tag in `metalake` (`POST /api/metalakes/{ml}/tags`).
     /// HTTP 409 (`TagAlreadyExistsException`) is treated as success.
+    /// Returns `true` if newly created, `false` if already present (409).
     pub fn ensure_tag(
         &self,
         metalake: &str,
         name: &str,
         comment: Option<&str>,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         let url = format!("{}/api/metalakes/{metalake}/tags", self.base_url);
         let mut body = BTreeMap::new();
         body.insert("name".to_string(), JsonValue::String(name.to_string()));
@@ -541,7 +749,7 @@ impl GravitinoClient {
             .http
             .request("POST", &url, &[], Some(payload.as_bytes()))?;
         if resp.status == 409 {
-            return Ok(());
+            return Ok(false);
         }
         if resp.status >= 400 {
             return Err(format!(
@@ -550,11 +758,12 @@ impl GravitinoClient {
                 String::from_utf8_lossy(&resp.body)
             ));
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Associate and/or disassociate tags on a Gravitino metadata object
     /// (`object_type`: `"table"` or `"column"`, `full_name`: `cat.sch.tbl` or `cat.sch.tbl.col`).
+    /// HTTP 409 (`TagAlreadyAssociatedException`) is treated as idempotent success.
     pub fn associate_object_tags(
         &self,
         metalake: &str,
@@ -589,6 +798,9 @@ impl GravitinoClient {
         let resp = self
             .http
             .request("POST", &url, &[], Some(payload.as_bytes()))?;
+        if resp.status == 409 {
+            return Ok(());
+        }
         if resp.status >= 400 {
             return Err(format!(
                 "Gravitino POST `{url}` returned HTTP {}: {}",
@@ -607,6 +819,18 @@ impl GravitinoClient {
     /// Execute a batch of `TableMetadataPushPlan`s against Gravitino `:8090`, ensuring each
     /// distinct metalake tag once before updating table/column comments, properties, and tag links.
     pub fn push_metadata_plans(&self, plans: &[TableMetadataPushPlan]) -> Result<(), String> {
+        let _ = self.push_metadata_plans_with_options(plans, &PushOptions::default())?;
+        Ok(())
+    }
+
+    /// Execute a batch of `TableMetadataPushPlan`s with diffing, 404 skipping, and optional
+    /// column comment truncation.
+    pub fn push_metadata_plans_with_options(
+        &self,
+        plans: &[TableMetadataPushPlan],
+        opts: &PushOptions,
+    ) -> Result<PushSummary, String> {
+        let mut summary = PushSummary::default();
         let mut tags_by_metalake: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
         for p in plans {
             tags_by_metalake
@@ -616,23 +840,139 @@ impl GravitinoClient {
         }
         for (ml, tags) in tags_by_metalake {
             for tag in tags {
-                self.ensure_tag(ml, &tag, None)?;
+                if self.ensure_tag(ml, &tag, None)? {
+                    summary.tags_created += 1;
+                }
             }
         }
         for p in plans {
-            if !p.updates.is_empty() {
-                self.update_table(&p.metalake, &p.catalog, &p.schema, &p.table, &p.updates)?;
+            let mut updates_to_apply: Vec<TableUpdate> = p
+                .updates
+                .iter()
+                .map(|u| match u {
+                    TableUpdate::UpdateColumnComment {
+                        field_name,
+                        new_comment,
+                    } => {
+                        if let Some(max_len) = opts.max_column_comment_len {
+                            let (trunc, _) = truncate_comment(new_comment, max_len);
+                            TableUpdate::UpdateColumnComment {
+                                field_name: field_name.clone(),
+                                new_comment: trunc,
+                            }
+                        } else {
+                            u.clone()
+                        }
+                    }
+                    other => other.clone(),
+                })
+                .collect();
+
+            let mut live_meta: Option<TableMeta> = None;
+            if opts.diff {
+                match self.get_table(
+                    &p.metalake,
+                    &p.catalog,
+                    &p.schema,
+                    &p.table,
+                    StorageKind::DorisInternal,
+                ) {
+                    Ok(meta) => {
+                        updates_to_apply = filter_diff_updates(&updates_to_apply, &meta);
+                        live_meta = Some(meta);
+                    }
+                    Err(e) if opts.ignore_missing && is_http_404(&e) => {
+                        summary.skipped_missing += 1;
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                }
             }
+
+            if !updates_to_apply.is_empty() {
+                match self.update_table(
+                    &p.metalake,
+                    &p.catalog,
+                    &p.schema,
+                    &p.table,
+                    &updates_to_apply,
+                ) {
+                    Ok(()) => summary.tables_updated += 1,
+                    Err(e) if opts.ignore_missing && is_http_404(&e) => {
+                        summary.skipped_missing += 1;
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                }
+            } else if opts.diff {
+                summary.tables_unchanged += 1;
+            }
+
             let tbl_fqn = format!("{}.{}.{}", p.catalog, p.schema, p.table);
             if !p.table_tags.is_empty() {
-                self.associate_object_tags(&p.metalake, "table", &tbl_fqn, &p.table_tags, &[])?;
+                let to_add = if opts.diff {
+                    match self.list_table_tags(&p.metalake, &p.catalog, &p.schema, &p.table) {
+                        Ok(existing) => p
+                            .table_tags
+                            .iter()
+                            .filter(|t| !existing.contains(*t))
+                            .cloned()
+                            .collect::<Vec<_>>(),
+                        Err(e) if opts.ignore_missing && is_http_404(&e) => {
+                            summary.skipped_missing += 1;
+                            continue;
+                        }
+                        Err(e) => return Err(e),
+                    }
+                } else {
+                    p.table_tags.clone()
+                };
+                if !to_add.is_empty() {
+                    match self.associate_object_tags(&p.metalake, "table", &tbl_fqn, &to_add, &[]) {
+                        Ok(()) => summary.tags_added += to_add.len(),
+                        Err(e) if opts.ignore_missing && is_http_404(&e) => {
+                            summary.skipped_missing += 1;
+                            continue;
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
             }
+
+            let live_cols: Option<BTreeSet<&str>> = live_meta
+                .as_ref()
+                .map(|m| m.columns.iter().map(|c| c.name.as_str()).collect());
             for (col, ctags) in &p.column_tags {
+                if let Some(ref cols) = live_cols {
+                    if !cols.contains(col.as_str()) {
+                        continue;
+                    }
+                }
                 let col_fqn = format!("{tbl_fqn}.{col}");
-                self.associate_object_tags(&p.metalake, "column", &col_fqn, ctags, &[])?;
+                let to_add = if opts.diff {
+                    match self.list_column_tags(&p.metalake, &p.catalog, &p.schema, &p.table, col) {
+                        Ok(existing) => ctags
+                            .iter()
+                            .filter(|t| !existing.contains(*t))
+                            .cloned()
+                            .collect::<Vec<_>>(),
+                        Err(e) if opts.ignore_missing && is_http_404(&e) => continue,
+                        Err(e) => return Err(e),
+                    }
+                } else {
+                    ctags.clone()
+                };
+                if !to_add.is_empty() {
+                    match self.associate_object_tags(&p.metalake, "column", &col_fqn, &to_add, &[])
+                    {
+                        Ok(()) => summary.tags_added += to_add.len(),
+                        Err(e) if opts.ignore_missing && is_http_404(&e) => continue,
+                        Err(e) => return Err(e),
+                    }
+                }
             }
         }
-        Ok(())
+        Ok(summary)
     }
 
     /// Endpoint 5: `PUT /api/metalakes/{ml}/catalogs/{cat}/schemas/{sch}/tables/{tbl}`
@@ -1057,4 +1397,62 @@ fn extract_partition_keys(val: Option<&JsonValue>) -> Vec<String> {
         }
     }
     keys
+}
+
+fn is_http_404(err: &str) -> bool {
+    err.contains("returned HTTP 404")
+}
+
+fn filter_diff_updates(updates: &[TableUpdate], live: &TableMeta) -> Vec<TableUpdate> {
+    let live_comment = live.comment();
+    let live_col_comments: BTreeMap<&str, Option<&str>> = live
+        .columns
+        .iter()
+        .map(|c| {
+            (
+                c.name.as_str(),
+                c.comment
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty()),
+            )
+        })
+        .collect();
+
+    let mut out = Vec::new();
+    for upd in updates {
+        match upd {
+            TableUpdate::UpdateComment(new_c) => {
+                if live_comment != Some(new_c.as_str()) {
+                    out.push(upd.clone());
+                }
+            }
+            TableUpdate::SetProperty { property, value } => {
+                if live.properties.get(property).map(String::as_str) != Some(value.as_str()) {
+                    out.push(upd.clone());
+                }
+            }
+            TableUpdate::RemoveProperty(property) => {
+                if live.properties.contains_key(property) {
+                    out.push(upd.clone());
+                }
+            }
+            TableUpdate::UpdateColumnComment {
+                field_name,
+                new_comment,
+            } => {
+                if field_name.len() == 1 {
+                    let col = field_name[0].as_str();
+                    if let Some(live_c) = live_col_comments.get(col) {
+                        if *live_c != Some(new_comment.as_str()) {
+                            out.push(upd.clone());
+                        }
+                    }
+                } else {
+                    out.push(upd.clone());
+                }
+            }
+        }
+    }
+    out
 }
