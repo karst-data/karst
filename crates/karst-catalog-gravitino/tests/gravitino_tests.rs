@@ -823,3 +823,178 @@ fn push_metadata_plans_ensures_tags_updates_comments_and_associates_column_tags(
         .body
         .contains("\"tagsToAdd\":[\"classification:phi\"]"));
 }
+
+#[test]
+fn push_metadata_plans_with_options_diff_409_404_and_truncation() {
+    use karst_catalog_gravitino::{
+        format_gravitino_type, plan_table_metadata_push_with_options, PlanPushOptions, PushOptions,
+    };
+    use karst_semantics::{ColumnMeta, TableMeta};
+
+    let long_comment = "A".repeat(300);
+    let mut meta = TableMeta {
+        table: CanonicalTableRef {
+            metalake: Some("azra".to_string()),
+            catalog: Some("internal".to_string()),
+            schema: Some("tenant_template".to_string()),
+            table: "patients".to_string(),
+        },
+        storage: StorageKind::DorisInternal,
+        columns: vec![
+            ColumnMeta {
+                name: "patient_id".to_string(),
+                data_type: DataType::BigInt,
+                nullable: false,
+                comment: Some(long_comment),
+                field_id: None,
+            },
+            ColumnMeta {
+                name: "tags_arr".to_string(),
+                data_type: DataType::Array(Box::new(DataType::String)),
+                nullable: true,
+                comment: None,
+                field_id: None,
+            },
+        ],
+        partition_keys: Vec::new(),
+        properties: Default::default(),
+        tags: ["classification:phi".to_string()].into_iter().collect(),
+        upstream_version: None,
+    };
+    meta.set_comment("Canonical patients table");
+    meta.set_domain("clinical-core");
+    meta.add_column_tag("patient_id", "classification:phi");
+
+    let plan = plan_table_metadata_push_with_options(
+        "azra",
+        None,
+        None,
+        &meta,
+        &PlanPushOptions {
+            include_schema: true,
+            max_column_comment_len: Some(256),
+        },
+    )
+    .expect("plan_with_options");
+    assert_eq!(plan.columns.len(), 2);
+    assert_eq!(
+        plan.columns[0].data_type,
+        format_gravitino_type(&DataType::BigInt)
+    );
+    assert_eq!(
+        plan.columns[0].comment.as_ref().unwrap().chars().count(),
+        256
+    );
+    assert!(plan.columns[0].comment.as_ref().unwrap().ends_with("..."));
+    let json = plan.to_json_value().to_json_string();
+    assert!(json.contains("\"columns\":["));
+    assert!(json.contains("\"type\":\"long\""));
+    assert!(json.contains("\"type\":\"list\""));
+
+    let mut missing = meta.clone();
+    missing.table.table = "unmaterialized".to_string();
+    let missing_plan = plan_table_metadata_push_with_options(
+        "azra",
+        None,
+        None,
+        &missing,
+        &PlanPushOptions::default(),
+    )
+    .expect("missing plan");
+
+    let trunc_256 = format!("{}...", "A".repeat(253));
+    let live_table_json = format!(
+        r#"{{"table":{{"name":"patients","comment":"Canonical patients table","properties":{{"karst.domain":"clinical-core"}},"columns":[{{"name":"patient_id","type":"long","nullable":false,"comment":"{trunc_256}"}},{{"name":"tags_arr","type":{{"type":"list","elementType":"string","containsNull":true}},"nullable":true}}]}}}}"#
+    );
+
+    let (base_url, captured) = spawn_mock_http_server(vec![
+        (
+            "POST",
+            "/api/metalakes/azra/tags",
+            MockRoute {
+                status: 409,
+                chunked: false,
+                body: r#"{"code":1001,"type":"TagAlreadyExistsException"}"#.to_string(),
+            },
+        ),
+        (
+            "GET",
+            "/api/metalakes/azra/catalogs/internal/schemas/tenant_template/tables/patients",
+            MockRoute {
+                status: 200,
+                chunked: false,
+                body: live_table_json,
+            },
+        ),
+        (
+            "GET",
+            "/api/metalakes/azra/objects/table/internal.tenant_template.patients/tags?details=true",
+            MockRoute {
+                status: 200,
+                chunked: false,
+                body: r#"{"tags":[{"name":"classification:phi"}]}"#.to_string(),
+            },
+        ),
+        (
+            "GET",
+            "/api/metalakes/azra/objects/column/internal.tenant_template.patients.patient_id/tags?details=true",
+            MockRoute {
+                status: 200,
+                chunked: false,
+                body: r#"{"tags":[{"name":"classification:phi"}]}"#.to_string(),
+            },
+        ),
+        (
+            "GET",
+            "/api/metalakes/azra/catalogs/internal/schemas/tenant_template/tables/unmaterialized",
+            MockRoute {
+                status: 404,
+                chunked: false,
+                body: r#"{"code":1003,"type":"NoSuchTableException"}"#.to_string(),
+            },
+        ),
+    ]);
+
+    let client = GravitinoClient::new(base_url, HttpAuth::Simple("karst-catalog-sync".to_string()));
+    // Associate returning 409 must be treated as idempotent success.
+    let (url_409, _) = spawn_mock_http_server(vec![(
+        "POST",
+        "/api/metalakes/azra/objects/table/internal.tenant_template.patients/tags",
+        MockRoute {
+            status: 409,
+            chunked: false,
+            body: r#"{"type":"TagAlreadyAssociatedException"}"#.to_string(),
+        },
+    )]);
+    GravitinoClient::new(url_409, HttpAuth::None)
+        .associate_object_tags(
+            "azra",
+            "table",
+            "internal.tenant_template.patients",
+            &["classification:phi".to_string()],
+            &[],
+        )
+        .expect("409 on associate_object_tags should be idempotent");
+
+    let summary = client
+        .push_metadata_plans_with_options(
+            &[plan, missing_plan],
+            &PushOptions {
+                diff: true,
+                ignore_missing: true,
+                max_column_comment_len: Some(256),
+            },
+        )
+        .expect("push with options");
+    assert_eq!(summary.tables_updated, 0);
+    assert_eq!(summary.tables_unchanged, 1);
+    assert_eq!(summary.tags_added, 0);
+    assert_eq!(summary.skipped_missing, 1);
+    assert_eq!(summary.tags_created, 0);
+
+    let log = captured.lock().unwrap();
+    assert!(
+        log.iter().all(|r| r.method != "PUT"),
+        "expected zero PUT calls when live table matches plan"
+    );
+}

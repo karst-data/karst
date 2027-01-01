@@ -7,19 +7,20 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use karst_adapter_doris::{
     detect_doris_drift, detect_doris_drift_from_ddl, stream_load,
-    sync_catalog_from_ddl_dirs_with_options, sync_doris_schema, DdlCatalogSyncOptions, DriftStatus,
-    StreamLoadConfig, StreamLoadFormat, TlsConfig, TlsMode,
+    sync_catalog_from_ddl_dirs_with_options, sync_doris_schema, sync_migrations_root,
+    DdlCatalogSyncOptions, DriftStatus, StreamLoadConfig, StreamLoadFormat, TlsConfig, TlsMode,
 };
 use karst_catalog_gravitino::{
-    plan_table_metadata_push, GravitinoClient, HttpAuth, JsonValue, TableMetadataPushPlan,
+    plan_table_metadata_push_with_options, GravitinoClient, HttpAuth, JsonValue, PlanPushOptions,
+    PushOptions, PushSummary, TableMetadataPushPlan,
 };
 use karst_core::{
     build_dag, build_dry_run_plan, build_dry_run_plan_with_options, build_project_lineage,
     diff_catalog_snapshots_with_ignore, diff_table_against_contract, expand_query,
-    load_project_with_vars, parse_catalog_toml, parse_core_json, render_catalog_toml,
-    sync_catalog_from_atlas_hcl_dirs, sync_catalog_from_proto_dirs, AtlasHclSyncOptions,
-    ContractDriftReport, ExternalMacroEvaluator, MacroContext, PlanOptions,
-    ProtoCatalogSyncOptions,
+    load_project_with_cli_var_precedence, load_project_with_vars, load_upstream_manifest_file,
+    parse_catalog_toml, parse_core_json, render_catalog_toml, sync_catalog_from_atlas_hcl_dirs,
+    sync_catalog_from_proto_dirs, AtlasHclSyncOptions, ContractDriftReport, ExternalMacroEvaluator,
+    MacroContext, PlanOptions, ProtoCatalogSyncOptions,
 };
 use karst_exec::{
     cancel_temporal_step, cancel_temporal_step_by_tag, execute_temporal_step,
@@ -30,7 +31,7 @@ use karst_semantics::{
     CanonicalTableRef, CatalogSnapshot, ColumnMeta, DataType, StorageKind, TableMeta,
 };
 use karst_state::open_state_store;
-use karst_syntax::ast::StorageSpec;
+use karst_syntax::ast::{ModelKind, StorageSpec};
 
 use crate::common::*;
 
@@ -336,6 +337,8 @@ pub(crate) fn cmd_catalog_push(flags: &[String]) {
     let mut ddl_dirs: Vec<String> = Vec::new();
     let mut atlas_hcl_dirs: Vec<String> = Vec::new();
     let mut proto_dirs: Vec<String> = Vec::new();
+    let mut upstream_manifests: Vec<String> = Vec::new();
+    let mut migrations_roots: Vec<String> = Vec::new();
     let mut vars: BTreeMap<String, String> = BTreeMap::new();
     let mut env_override: Option<String> = None;
     let mut metalake: Option<String> = None;
@@ -344,6 +347,10 @@ pub(crate) fn cmd_catalog_push(flags: &[String]) {
     let mut iceberg_catalogs: BTreeSet<String> = BTreeSet::new();
     let mut jdbc_catalog: Option<String> = None;
     let mut include_sources = false;
+    let mut include_schema = false;
+    let mut diff_mode = false;
+    let mut ignore_missing = false;
+    let mut max_column_comment_len: Option<usize> = None;
     let mut dry_run = false;
     let mut json_output = false;
     let mut user: Option<String> = None;
@@ -393,6 +400,35 @@ pub(crate) fn cmd_catalog_push(flags: &[String]) {
             }
             "--proto-dir" => {
                 proto_dirs.push(next_val());
+                i += 2;
+            }
+            "--upstream-manifest" => {
+                upstream_manifests.push(next_val());
+                i += 2;
+            }
+            "--migrations-root" => {
+                migrations_roots.push(next_val());
+                i += 2;
+            }
+            "--include-schema" => {
+                include_schema = true;
+                i += 1;
+            }
+            "--diff" => {
+                diff_mode = true;
+                i += 1;
+            }
+            "--ignore-missing" => {
+                ignore_missing = true;
+                i += 1;
+            }
+            "--max-column-comment-len" => {
+                let raw = next_val();
+                let parsed = raw.parse::<usize>().unwrap_or_else(|_| {
+                    eprintln!("error: invalid `--max-column-comment-len` value `{raw}`");
+                    process::exit(2);
+                });
+                max_column_comment_len = Some(parsed);
                 i += 2;
             }
             "--env" => {
@@ -499,18 +535,182 @@ pub(crate) fn cmd_catalog_push(flags: &[String]) {
     let mut project_default_catalog: Option<String> = None;
     let mut project_default_schema: Option<String> = None;
     let mut targets: BTreeMap<CanonicalTableRef, TableMeta> = BTreeMap::new();
+    let mut offline_snapshot: BTreeMap<CanonicalTableRef, TableMeta> = BTreeMap::new();
+    let mut offline_loaded = false;
+
+    let load_offline_into = |dst: &mut BTreeMap<CanonicalTableRef, TableMeta>,
+                             ml: Option<&str>,
+                             doris_cat: &str,
+                             def_schema: Option<&str>,
+                             eff_vars: &BTreeMap<String, String>| {
+        if !proto_dirs.is_empty() {
+            let ice_cat = iceberg_catalogs
+                .iter()
+                .next()
+                .cloned()
+                .unwrap_or_else(|| "azra_lake".to_string());
+            let proto_opts = ProtoCatalogSyncOptions {
+                default_metalake: ml.map(str::to_string),
+                doris_catalog: doris_cat.to_string(),
+                iceberg_catalog: ice_cat,
+                default_schema: def_schema.map(str::to_string),
+            };
+            let path_refs: Vec<&Path> = proto_dirs.iter().map(Path::new).collect();
+            let snap = sync_catalog_from_proto_dirs(&path_refs, eff_vars, &proto_opts)
+                .unwrap_or_else(|errs| {
+                    for e in errs {
+                        eprintln!("proto catalog-push error: {e}");
+                    }
+                    process::exit(1);
+                });
+            merge_catalog_tables(dst, snap.tables);
+        }
+
+        if !migrations_roots.is_empty() {
+            let opts = DdlCatalogSyncOptions {
+                default_metalake: ml.map(str::to_string),
+                default_catalog: Some(doris_cat.to_string()),
+                default_schema: def_schema.map(str::to_string),
+                iceberg_catalogs: iceberg_catalogs.clone(),
+            };
+            for mroot in &migrations_roots {
+                let (snap, _) = sync_migrations_root(Path::new(mroot), eff_vars, &opts)
+                    .unwrap_or_else(|errs| {
+                        for e in errs {
+                            eprintln!("migrations-root catalog-push error: {e}");
+                        }
+                        process::exit(1);
+                    });
+                merge_catalog_tables(dst, snap.tables);
+            }
+        }
+
+        if !ddl_dirs.is_empty() {
+            let opts = DdlCatalogSyncOptions {
+                default_metalake: ml.map(str::to_string),
+                default_catalog: Some(doris_cat.to_string()),
+                default_schema: def_schema.map(str::to_string),
+                iceberg_catalogs: iceberg_catalogs.clone(),
+            };
+            let path_refs: Vec<&Path> = ddl_dirs.iter().map(Path::new).collect();
+            let snap = sync_catalog_from_ddl_dirs_with_options(&path_refs, eff_vars, &opts)
+                .unwrap_or_else(|errs| {
+                    for e in errs {
+                        eprintln!("ddl catalog-push error: {e}");
+                    }
+                    process::exit(1);
+                });
+            merge_catalog_tables(dst, snap.tables);
+        }
+
+        if !atlas_hcl_dirs.is_empty() {
+            let hcl_opts = AtlasHclSyncOptions {
+                default_metalake: ml.map(str::to_string),
+                default_catalog: Some(
+                    jdbc_catalog
+                        .clone()
+                        .unwrap_or_else(|| "clinical_oltp".to_string()),
+                ),
+                default_schema: def_schema.map(str::to_string),
+                tenant_schema_prefix: None,
+                storage: StorageKind::Jdbc,
+            };
+            let path_refs: Vec<&Path> = atlas_hcl_dirs.iter().map(Path::new).collect();
+            let snap = sync_catalog_from_atlas_hcl_dirs(&path_refs, eff_vars, &hcl_opts)
+                .unwrap_or_else(|errs| {
+                    for e in errs {
+                        eprintln!("atlas-hcl catalog-push error: {e}");
+                    }
+                    process::exit(1);
+                });
+            merge_catalog_tables(dst, snap.tables);
+        }
+    };
 
     if let Some(proj_path) = &project_dir {
-        let project = load_project_with_vars(Path::new(proj_path), env_override.as_deref(), &vars)
-            .unwrap_or_else(|errs| {
-                for e in errs {
-                    eprintln!("{e}");
-                }
-                process::exit(1);
-            });
+        let proj_root = Path::new(proj_path);
+        let mut project =
+            load_project_with_cli_var_precedence(proj_root, env_override.as_deref(), &vars)
+                .unwrap_or_else(|errs| {
+                    for e in errs {
+                        eprintln!("{e}");
+                    }
+                    process::exit(1);
+                });
         project_default_metalake.clone_from(&project.config.default_metalake);
         project_default_catalog.clone_from(&project.config.default_catalog);
         project_default_schema.clone_from(&project.config.default_schema);
+
+        let eff_ml = metalake
+            .as_deref()
+            .or(project.config.default_metalake.as_deref());
+        let eff_doris_cat = catalog
+            .as_deref()
+            .or(project.config.default_catalog.as_deref())
+            .unwrap_or("internal");
+        let eff_def_schema = schema
+            .as_deref()
+            .or(project.config.default_schema.as_deref());
+
+        // Populate upstream manifests + offline DDL/proto/migrations into project.catalog BEFORE
+        // running lineage propagation so views inherit real types, comments, and PHI/Part-2/RLS tags.
+        let mut manifest_paths: Vec<std::path::PathBuf> = project
+            .config
+            .bundle
+            .upstream_manifests
+            .iter()
+            .map(|p| {
+                let pb = Path::new(p);
+                if pb.is_absolute() {
+                    pb.to_path_buf()
+                } else {
+                    proj_root.join(pb)
+                }
+            })
+            .collect();
+        for p in &upstream_manifests {
+            manifest_paths.push(std::path::PathBuf::from(p));
+        }
+        for mpath in &manifest_paths {
+            let imp = load_upstream_manifest_file(mpath).unwrap_or_else(|e| {
+                eprintln!("upstream manifest catalog-push error: {e}");
+                process::exit(1);
+            });
+            let mut rendered_tables = BTreeMap::new();
+            for (_, mut tmeta) in imp.catalog.tables {
+                if !project.effective_vars.is_empty() {
+                    tmeta.table.metalake = tmeta.table.metalake.map(|s| {
+                        karst_syntax::interpolate_template_vars(&s, &project.effective_vars)
+                    });
+                    tmeta.table.catalog = tmeta.table.catalog.map(|s| {
+                        karst_syntax::interpolate_template_vars(&s, &project.effective_vars)
+                    });
+                    tmeta.table.schema = tmeta.table.schema.map(|s| {
+                        karst_syntax::interpolate_template_vars(&s, &project.effective_vars)
+                    });
+                    tmeta.table.table = karst_syntax::interpolate_template_vars(
+                        &tmeta.table.table,
+                        &project.effective_vars,
+                    );
+                }
+                rendered_tables.insert(tmeta.table.clone(), tmeta);
+            }
+            merge_catalog_tables(&mut project.catalog.tables, rendered_tables);
+        }
+
+        if has_offline || !migrations_roots.is_empty() {
+            let mut merged_vars = project.effective_vars.clone();
+            merged_vars.extend(vars.clone());
+            load_offline_into(
+                &mut offline_snapshot,
+                eff_ml,
+                eff_doris_cat,
+                eff_def_schema,
+                &merged_vars,
+            );
+            offline_loaded = true;
+            merge_catalog_tables(&mut project.catalog.tables, offline_snapshot.clone());
+        }
 
         let dag = build_dag(&project).unwrap_or_else(|errs| {
             for e in errs {
@@ -539,15 +739,24 @@ pub(crate) fn cmd_catalog_push(flags: &[String]) {
         let lineage = build_project_lineage(&project, &dag, &expanded_queries);
 
         if include_sources {
-            for (tref, tmeta) in &project.catalog.tables {
-                targets.insert(tref.clone(), tmeta.clone());
-            }
+            merge_catalog_tables(&mut targets, project.catalog.tables.clone());
         }
 
         for m in &project.models {
             let storage = match &m.def.header.storage {
                 Some(StorageSpec::Iceberg(_)) => StorageKind::Iceberg,
                 _ => StorageKind::DorisInternal,
+            };
+            let anns = karst_core::extract_model_annotations(m);
+            let kind_str = match m.def.header.kind {
+                ModelKind::View => "VIEW",
+                ModelKind::MaterializedView { .. } => "MATERIALIZED_VIEW",
+                ModelKind::Full
+                | ModelKind::IncrementalByTimeRange { .. }
+                | ModelKind::IncrementalByUniqueKey { .. }
+                | ModelKind::ScdType2 { .. } => "TABLE",
+                ModelKind::Seed => "SEED",
+                ModelKind::External => "EXTERNAL",
             };
             if let Some(lin) = lineage.models.get(&m.canonical_name) {
                 let cols: Vec<ColumnMeta> = lin
@@ -570,6 +779,30 @@ pub(crate) fn cmd_catalog_push(flags: &[String]) {
                     tags: lin.tags.clone(),
                     upstream_version: None,
                 };
+                tmeta
+                    .properties
+                    .insert("karst.kind".to_string(), kind_str.to_string());
+                if let Some(owner) = lin.owner.as_deref().or(anns.owner.as_deref()) {
+                    if !owner.trim().is_empty() {
+                        tmeta
+                            .properties
+                            .insert("karst.owner".to_string(), owner.trim().to_string());
+                    }
+                }
+                if let Some(tier) = anns.tier.as_deref() {
+                    if !tier.trim().is_empty() {
+                        tmeta
+                            .properties
+                            .insert("karst.tier".to_string(), tier.trim().to_string());
+                    }
+                }
+                if let Some(lifecycle) = anns.lifecycle.as_deref() {
+                    if !lifecycle.trim().is_empty() {
+                        tmeta
+                            .properties
+                            .insert("karst.lifecycle".to_string(), lifecycle.trim().to_string());
+                    }
+                }
                 if let Some(desc) = &lin.description {
                     tmeta.set_comment(desc.clone());
                 }
@@ -585,7 +818,7 @@ pub(crate) fn cmd_catalog_push(flags: &[String]) {
                 for (col_name, cenums) in &lin.column_enums {
                     tmeta.set_column_enum_values(col_name, cenums);
                 }
-                targets.insert(m.canonical_name.clone(), tmeta);
+                merge_single_table_meta(&mut targets, tmeta);
             }
         }
     }
@@ -601,77 +834,33 @@ pub(crate) fn cmd_catalog_push(flags: &[String]) {
     let eff_schema = schema.or(project_default_schema);
 
     if has_offline {
-        let doris_cat = eff_catalog.as_deref().unwrap_or("internal").to_string();
-        if !proto_dirs.is_empty() {
-            let ice_cat = iceberg_catalogs
-                .iter()
-                .next()
-                .cloned()
-                .unwrap_or_else(|| "azra_lake".to_string());
-            let proto_opts = ProtoCatalogSyncOptions {
-                default_metalake: Some(resolved_metalake.clone()),
-                doris_catalog: doris_cat.clone(),
-                iceberg_catalog: ice_cat,
-                default_schema: eff_schema.clone(),
-            };
-            let path_refs: Vec<&Path> = proto_dirs.iter().map(Path::new).collect();
-            let snap = sync_catalog_from_proto_dirs(&path_refs, &vars, &proto_opts).unwrap_or_else(
-                |errs| {
-                    for e in errs {
-                        eprintln!("proto catalog-push error: {e}");
-                    }
-                    process::exit(1);
-                },
+        if offline_loaded {
+            merge_catalog_tables(&mut targets, offline_snapshot);
+        } else {
+            let doris_cat = eff_catalog.as_deref().unwrap_or("internal");
+            load_offline_into(
+                &mut targets,
+                Some(resolved_metalake.as_str()),
+                doris_cat,
+                eff_schema.as_deref(),
+                &vars,
             );
-            targets.extend(snap.tables);
-        }
-
-        if !ddl_dirs.is_empty() {
-            let opts = DdlCatalogSyncOptions {
-                default_metalake: Some(resolved_metalake.clone()),
-                default_catalog: Some(doris_cat),
-                default_schema: eff_schema.clone(),
-                iceberg_catalogs,
-            };
-            let path_refs: Vec<&Path> = ddl_dirs.iter().map(Path::new).collect();
-            let snap = sync_catalog_from_ddl_dirs_with_options(&path_refs, &vars, &opts)
-                .unwrap_or_else(|errs| {
-                    for e in errs {
-                        eprintln!("ddl catalog-push error: {e}");
-                    }
-                    process::exit(1);
-                });
-            targets.extend(snap.tables);
-        }
-
-        if !atlas_hcl_dirs.is_empty() {
-            let hcl_opts = AtlasHclSyncOptions {
-                default_metalake: Some(resolved_metalake.clone()),
-                default_catalog: Some(jdbc_catalog.unwrap_or_else(|| "clinical_oltp".to_string())),
-                default_schema: eff_schema.clone(),
-                tenant_schema_prefix: None,
-                storage: StorageKind::Jdbc,
-            };
-            let path_refs: Vec<&Path> = atlas_hcl_dirs.iter().map(Path::new).collect();
-            let snap = sync_catalog_from_atlas_hcl_dirs(&path_refs, &vars, &hcl_opts)
-                .unwrap_or_else(|errs| {
-                    for e in errs {
-                        eprintln!("atlas-hcl catalog-push error: {e}");
-                    }
-                    process::exit(1);
-                });
-            targets.extend(snap.tables);
         }
     }
 
+    let plan_opts = PlanPushOptions {
+        include_schema,
+        max_column_comment_len,
+    };
     let mut plans: Vec<TableMetadataPushPlan> = Vec::new();
     let mut required_tags: BTreeSet<String> = BTreeSet::new();
     for tmeta in targets.values() {
-        let plan = plan_table_metadata_push(
+        let plan = plan_table_metadata_push_with_options(
             &resolved_metalake,
             eff_catalog.as_deref(),
             eff_schema.as_deref(),
             tmeta,
+            &plan_opts,
         )
         .unwrap_or_else(|e| {
             eprintln!("catalog-push planning error: {e}");
@@ -691,6 +880,7 @@ pub(crate) fn cmd_catalog_push(flags: &[String]) {
         ))
     });
 
+    let mut push_summary: Option<PushSummary> = None;
     if !dry_run {
         let url = gravitino_url.expect("checked gravitino_url above");
         let auth = if let Some(tok_url) = oauth_token_url {
@@ -719,9 +909,17 @@ pub(crate) fn cmd_catalog_push(flags: &[String]) {
             ca_cert_path: ca_cert,
             ..TlsConfig::default()
         });
-        if let Err(e) = client.push_metadata_plans(&plans) {
-            eprintln!("catalog-push error: {e}");
-            process::exit(1);
+        let push_opts = PushOptions {
+            diff: diff_mode,
+            ignore_missing,
+            max_column_comment_len,
+        };
+        match client.push_metadata_plans_with_options(&plans, &push_opts) {
+            Ok(sum) => push_summary = Some(sum),
+            Err(e) => {
+                eprintln!("catalog-push error: {e}");
+                process::exit(1);
+            }
         }
     }
 
@@ -735,6 +933,9 @@ pub(crate) fn cmd_catalog_push(flags: &[String]) {
         "table_count".to_string(),
         JsonValue::Int(i64::try_from(plans.len()).unwrap_or(i64::MAX)),
     );
+    if let Some(sum) = push_summary {
+        root.insert("summary".to_string(), sum.to_json_value());
+    }
     root.insert(
         "required_tags".to_string(),
         JsonValue::Array(required_tags.into_iter().map(JsonValue::String).collect()),
@@ -769,6 +970,151 @@ pub(crate) fn cmd_catalog_push(flags: &[String]) {
             plans.len()
         );
     }
+}
+
+fn merge_catalog_tables(
+    dst: &mut BTreeMap<CanonicalTableRef, TableMeta>,
+    incoming: BTreeMap<CanonicalTableRef, TableMeta>,
+) {
+    for (_, meta) in incoming {
+        merge_single_table_meta(dst, meta);
+    }
+}
+
+fn merge_single_table_meta(dst: &mut BTreeMap<CanonicalTableRef, TableMeta>, incoming: TableMeta) {
+    use karst_semantics::{
+        col_enum_values_property_key, col_tags_property_key, PROP_TABLE_COMMENT, PROP_TABLE_DOMAIN,
+        PROP_TABLE_RELATIONS,
+    };
+
+    let Some(existing) = dst.get_mut(&incoming.table) else {
+        dst.insert(incoming.table.clone(), incoming);
+        return;
+    };
+
+    // Merge properties, unioning relations, column tags, and enum values.
+    let existing_rels = existing.relations();
+    let incoming_rels = incoming.relations();
+    let TableMeta {
+        tags: inc_tags,
+        partition_keys: inc_partition_keys,
+        upstream_version: inc_upstream_version,
+        properties: inc_properties,
+        columns: inc_columns,
+        ..
+    } = incoming;
+
+    // Union table-level tags (never wipe existing tags from richer proto metadata).
+    existing.tags.extend(inc_tags);
+
+    if existing.partition_keys.is_empty() && !inc_partition_keys.is_empty() {
+        existing.partition_keys = inc_partition_keys;
+    }
+    if existing.upstream_version.is_none() {
+        existing.upstream_version = inc_upstream_version;
+    }
+
+    if !existing_rels.is_empty() || !incoming_rels.is_empty() {
+        let mut merged_rels = existing_rels;
+        for r in incoming_rels {
+            if !merged_rels.contains(&r) {
+                merged_rels.push(r);
+            }
+        }
+        existing.set_relations(&merged_rels);
+    }
+
+    for (k, v) in inc_properties {
+        if k == PROP_TABLE_RELATIONS {
+            continue;
+        }
+        if k == PROP_TABLE_COMMENT || k == PROP_TABLE_DOMAIN {
+            let has_non_empty = existing
+                .properties
+                .get(&k)
+                .is_some_and(|s| !s.trim().is_empty());
+            if !has_non_empty && !v.trim().is_empty() {
+                existing.properties.insert(k, v);
+            }
+            continue;
+        }
+        if k.starts_with("karst.col.") && k.ends_with(".tags") {
+            let mut merged: BTreeSet<String> = existing
+                .properties
+                .get(&k)
+                .map(|raw| {
+                    raw.split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            for t in v.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                merged.insert(t.to_string());
+            }
+            if !merged.is_empty() {
+                let joined: Vec<String> = merged.into_iter().collect();
+                existing.properties.insert(k, joined.join(", "));
+            }
+            continue;
+        }
+        if k.starts_with("karst.col.") && k.ends_with(".enum_values") {
+            let mut merged: Vec<String> = existing
+                .properties
+                .get(&k)
+                .map(|raw| {
+                    raw.split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            for val in v.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                if !merged.iter().any(|e| e == val) {
+                    merged.push(val.to_string());
+                }
+            }
+            if !merged.is_empty() {
+                existing.properties.insert(k, merged.join(", "));
+            }
+            continue;
+        }
+        existing.properties.entry(k).or_insert(v);
+    }
+
+    // Merge columns by case-insensitive name, keeping non-empty comments and richer types.
+    let mut index_by_lower: BTreeMap<String, usize> = existing
+        .columns
+        .iter()
+        .enumerate()
+        .map(|(idx, c)| (c.name.to_ascii_lowercase(), idx))
+        .collect();
+    for inc_col in inc_columns {
+        let lower = inc_col.name.to_ascii_lowercase();
+        if let Some(&idx) = index_by_lower.get(&lower) {
+            let cur = &mut existing.columns[idx];
+            if cur.comment.as_deref().is_none_or(|s| s.trim().is_empty()) {
+                if let Some(c) = inc_col.comment.filter(|s| !s.trim().is_empty()) {
+                    cur.comment = Some(c);
+                }
+            }
+            if cur.data_type == DataType::String && inc_col.data_type != DataType::String {
+                cur.data_type = inc_col.data_type;
+            }
+            if cur.field_id.is_none() {
+                cur.field_id = inc_col.field_id;
+            }
+        } else {
+            let new_idx = existing.columns.len();
+            existing.columns.push(inc_col);
+            index_by_lower.insert(lower, new_idx);
+        }
+    }
+
+    // Guard unused imports if helper keys change.
+    let _ = (col_tags_property_key, col_enum_values_property_key);
 }
 
 #[allow(clippy::too_many_arguments)]

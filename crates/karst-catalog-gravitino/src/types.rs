@@ -112,3 +112,68 @@ fn parse_primitive_string(raw: &str) -> Result<DataType, String> {
     parse_data_type(lower_no_unsigned)
         .ok_or_else(|| format!("unrecognized Gravitino primitive type `{raw}`"))
 }
+
+/// Convert a canonical `karst_semantics::DataType` into its Gravitino JSON type representation
+/// (primitive string or complex `{ "type": "list" | "map" | "struct", ... }` object).
+#[must_use]
+pub fn format_gravitino_type(ty: &DataType) -> JsonValue {
+    use std::collections::BTreeMap;
+
+    match ty {
+        DataType::Boolean => JsonValue::String("boolean".to_string()),
+        DataType::TinyInt => JsonValue::String("byte".to_string()),
+        DataType::SmallInt => JsonValue::String("short".to_string()),
+        DataType::Int => JsonValue::String("integer".to_string()),
+        DataType::BigInt | DataType::LargeInt => JsonValue::String("long".to_string()),
+        DataType::Float => JsonValue::String("float".to_string()),
+        DataType::Double => JsonValue::String("double".to_string()),
+        DataType::Decimal { precision, scale } => {
+            JsonValue::String(format!("decimal({precision}, {scale})"))
+        }
+        DataType::String | DataType::Json | DataType::Variant => {
+            JsonValue::String("string".to_string())
+        }
+        DataType::VarChar(n) => JsonValue::String(format!("varchar({n})")),
+        DataType::Char(n) => JsonValue::String(format!("char({n})")),
+        DataType::Binary | DataType::Bitmap | DataType::Hll | DataType::QuantileState => {
+            JsonValue::String("binary".to_string())
+        }
+        DataType::Date => JsonValue::String("date".to_string()),
+        DataType::Timestamp { tz, .. } => match tz {
+            TimestampTz::Ntz => JsonValue::String("timestamp".to_string()),
+            TimestampTz::Utc => JsonValue::String("timestamp_tz".to_string()),
+        },
+        DataType::Uuid => JsonValue::String("uuid".to_string()),
+        DataType::Array(elem) => {
+            let mut m = BTreeMap::new();
+            m.insert("type".to_string(), JsonValue::String("list".to_string()));
+            m.insert("elementType".to_string(), format_gravitino_type(elem));
+            m.insert("containsNull".to_string(), JsonValue::Bool(true));
+            JsonValue::Object(m)
+        }
+        DataType::Map(k, v) => {
+            let mut m = BTreeMap::new();
+            m.insert("type".to_string(), JsonValue::String("map".to_string()));
+            m.insert("keyType".to_string(), format_gravitino_type(k));
+            m.insert("valueType".to_string(), format_gravitino_type(v));
+            m.insert("valueContainsNull".to_string(), JsonValue::Bool(true));
+            JsonValue::Object(m)
+        }
+        DataType::Struct(fields) => {
+            let mut m = BTreeMap::new();
+            m.insert("type".to_string(), JsonValue::String("struct".to_string()));
+            let f_arr = fields
+                .iter()
+                .map(|(name, fty)| {
+                    let mut fm = BTreeMap::new();
+                    fm.insert("name".to_string(), JsonValue::String(name.clone()));
+                    fm.insert("type".to_string(), format_gravitino_type(fty));
+                    fm.insert("nullable".to_string(), JsonValue::Bool(true));
+                    JsonValue::Object(fm)
+                })
+                .collect();
+            m.insert("fields".to_string(), JsonValue::Array(f_arr));
+            JsonValue::Object(m)
+        }
+    }
+}
